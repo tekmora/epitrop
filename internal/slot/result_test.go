@@ -285,6 +285,12 @@ func TestReadResultDecodesTheClaimFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadResult() error = %v, want nil", err)
 	}
+	checkDecodedClaimHeads(t, result)
+	checkDecodedClaimLists(t, result)
+}
+
+func checkDecodedClaimHeads(t *testing.T, result Result) {
+	t.Helper()
 	t.Run("Capability", func(t *testing.T) {
 		if want := "thermal.steady-state"; result.Capability != want {
 			t.Fatalf("Capability = %q, want %q", result.Capability, want)
@@ -302,6 +308,10 @@ func TestReadResultDecodesTheClaimFields(t *testing.T) {
 			t.Fatalf("Verifier = %+v, want %+v", result.Verifier, want)
 		}
 	})
+}
+
+func checkDecodedClaimLists(t *testing.T, result Result) {
+	t.Helper()
 	t.Run("Applicability", func(t *testing.T) {
 		want := [...]string{"The wall is homogeneous.", "The boundary temperatures are constant."}
 		if len(result.Applicability) != len(want) || [2]string(result.Applicability) != want {
