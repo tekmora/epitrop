@@ -1,0 +1,1 @@
+{"id":"result-claim-range-without-max","rule":"slot-result","direction":"violation","document":"{\"unit\":\"epitrop:unit-1\",\"outcome\":\"failed\",\"summary\":\"The run failed.\",\"validity_domain\":[{\"quantity\":\"outdoor_temperature\",\"unit\":\"degC\",\"min\":-20}]}","files":{},"expect":{"result":"refused","says":"max"}}

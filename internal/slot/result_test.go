@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	golusorisschema "github.com/golusoris/golusoris/jsonschema"
 )
 
 const testUnit = "epitrop:unit-1"
@@ -335,4 +337,135 @@ func TestResultSchemaRequiresOnlyTheFirstFields(t *testing.T) {
 			t.Errorf("properties missing %q", fields[i])
 		}
 	}
+}
+
+func compileResultSchema(t *testing.T) *golusorisschema.Schema {
+	t.Helper()
+	schema, err := golusorisschema.Compile("result.schema.json", ResultSchema())
+	if err != nil {
+		t.Fatalf("Compile(result.schema.json) = %v, want nil", err)
+	}
+	return schema
+}
+
+func claimDocument(t *testing.T, field string, value any) []byte {
+	t.Helper()
+	document, err := json.Marshal(map[string]any{
+		"unit": testUnit, "outcome": "failed", "summary": "The run failed.", field: value,
+	})
+	if err != nil {
+		t.Fatalf("Marshal(%s claim) = %v, want nil", field, err)
+	}
+	return document
+}
+
+func TestResultSchemaRefusesExtraClaimFields(t *testing.T) {
+	schema := compileResultSchema(t)
+	cases := []struct {
+		name  string
+		field string
+		value any
+		extra string
+	}{
+		{"method/valid", "method", map[string]any{"name": "m", "version": "1"}, ""},
+		{"method/author", "method", map[string]any{"name": "m", "version": "1", "author": "x"}, "author"},
+		{"verifier/valid", "verifier", map[string]any{"name": "v", "verdict": "pass"}, ""},
+		{"verifier/score", "verifier", map[string]any{"name": "v", "verdict": "pass", "score": 1}, "score"},
+		{"validity_domain/valid", "validity_domain", []map[string]any{{"quantity": "q", "unit": "u", "min": 0, "max": 1}}, ""},
+		{"validity_domain/step", "validity_domain", []map[string]any{{"quantity": "q", "unit": "u", "min": 0, "max": 1, "step": 0.5}}, "step"},
+	}
+	for i := 0; i < len(cases); i++ {
+		tc := cases[i]
+		t.Run(tc.name, func(t *testing.T) {
+			err := schema.Validate(claimDocument(t, tc.field, tc.value))
+			if tc.extra == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.extra) {
+				t.Fatalf("Validate() = %v, want refusal naming %q", err, tc.extra)
+			}
+		})
+	}
+}
+
+func checkClaimBound(t *testing.T, schema *golusorisschema.Schema, limit int, build func(int) (string, any)) {
+	t.Helper()
+	cases := []struct {
+		name  string
+		size  int
+		valid bool
+	}{
+		{"at_limit", limit, true},
+		{"over_limit", limit + 1, false},
+		{"empty", 0, false},
+	}
+	for i := 0; i < len(cases); i++ {
+		tc := cases[i]
+		t.Run(tc.name, func(t *testing.T) {
+			field, value := build(tc.size)
+			err := schema.Validate(claimDocument(t, field, value))
+			if (err == nil) != tc.valid {
+				t.Fatalf("Validate(%s, size %d) = %v, want valid = %t", field, tc.size, err, tc.valid)
+			}
+		})
+	}
+}
+
+func TestResultSchemaBoundsTheClaimFields(t *testing.T) {
+	schema := compileResultSchema(t)
+	cases := []struct {
+		name  string
+		limit int
+		build func(s string) (field string, value any)
+	}{
+		{"capability", 128, func(s string) (string, any) {
+			return "capability", s
+		}},
+		{"method.name", 128, func(s string) (string, any) {
+			return "method", map[string]string{"name": s, "version": "1"}
+		}},
+		{"method.version", 64, func(s string) (string, any) {
+			return "method", map[string]string{"name": "m", "version": s}
+		}},
+		{"method.reference", 512, func(s string) (string, any) {
+			return "method", map[string]string{"name": "m", "version": "1", "reference": s}
+		}},
+		{"verifier.name", 256, func(s string) (string, any) {
+			return "verifier", map[string]string{"name": s, "verdict": "pass"}
+		}},
+		{"applicability.item", 512, func(s string) (string, any) {
+			return "applicability", []string{s}
+		}},
+		{"validity_domain.quantity", 128, func(s string) (string, any) {
+			return "validity_domain", []ValidityRange{{Quantity: s, Unit: "u", Min: 0, Max: 1}}
+		}},
+		{"validity_domain.unit", 32, func(s string) (string, any) {
+			return "validity_domain", []ValidityRange{{Quantity: "q", Unit: s, Min: 0, Max: 1}}
+		}},
+	}
+	for i := 0; i < len(cases); i++ {
+		tc := cases[i]
+		t.Run(tc.name, func(t *testing.T) {
+			checkClaimBound(t, schema, tc.limit, func(n int) (string, any) {
+				return tc.build(strings.Repeat("a", n))
+			})
+		})
+	}
+	t.Run("validity_domain.count", func(t *testing.T) {
+		checkClaimBound(t, schema, 32, func(n int) (string, any) {
+			items := make([]ValidityRange, n)
+			for i := 0; i < len(items); i++ {
+				items[i] = ValidityRange{Quantity: "q", Unit: "u", Min: 0, Max: 1}
+			}
+			return "validity_domain", items
+		})
+	})
+	t.Run("applicability.newline", func(t *testing.T) {
+		if err := schema.Validate(claimDocument(t, "applicability", []string{"a\nb"})); err == nil {
+			t.Fatal("Validate() accepted an applicability item containing a newline")
+		}
+	})
 }
