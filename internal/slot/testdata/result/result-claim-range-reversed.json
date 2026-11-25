@@ -1,0 +1,1 @@
+{"id":"result-claim-range-reversed","rule":"slot-result","direction":"violation","document":"{\"unit\":\"epitrop:unit-1\",\"outcome\":\"failed\",\"summary\":\"The run stopped after checking the thermal model.\",\"validity_domain\":[{\"quantity\":\"outdoor_temperature\",\"unit\":\"degC\",\"min\":40,\"max\":-20}]}","files":{},"expect":{"result":"refused","says":"validity_domain"}}

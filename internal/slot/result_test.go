@@ -262,3 +262,77 @@ func TestResultSchemaIsACopy(t *testing.T) {
 		t.Fatal("ResultSchema() handed out its own bytes, want a copy each time")
 	}
 }
+
+func TestReadResultDecodesTheClaimFields(t *testing.T) {
+	const document = `{
+		"unit": "epitrop:unit-1",
+		"outcome": "done",
+		"head": "0123456789abcdef0123456789abcdef01234567",
+		"summary": "Checked steady-state heat transfer through a wall.",
+		"capability": "thermal.steady-state",
+		"method": {"name": "finite-volume", "version": "1.0", "reference": "docs/methods/finite-volume.md"},
+		"verifier": {"name": "go test ./thermal/...", "verdict": "pass"},
+		"applicability": ["The wall is homogeneous.", "The boundary temperatures are constant."],
+		"validity_domain": [
+			{"quantity": "outdoor_temperature", "unit": "degC", "min": -20, "max": 40},
+			{"quantity": "wall_thickness", "unit": "m", "min": 0.1, "max": 0.5}
+		]
+	}`
+	ws := writeWorkspace(t, document, nil)
+	result, err := ReadResult(ws, testUnit)
+	if err != nil {
+		t.Fatalf("ReadResult() error = %v, want nil", err)
+	}
+	t.Run("Capability", func(t *testing.T) {
+		if want := "thermal.steady-state"; result.Capability != want {
+			t.Fatalf("Capability = %q, want %q", result.Capability, want)
+		}
+	})
+	t.Run("Method", func(t *testing.T) {
+		want := Method{Name: "finite-volume", Version: "1.0", Reference: "docs/methods/finite-volume.md"}
+		if result.Method == nil || *result.Method != want {
+			t.Fatalf("Method = %+v, want %+v", result.Method, want)
+		}
+	})
+	t.Run("Verifier", func(t *testing.T) {
+		want := Verifier{Name: "go test ./thermal/...", Verdict: VerdictPass}
+		if result.Verifier == nil || *result.Verifier != want {
+			t.Fatalf("Verifier = %+v, want %+v", result.Verifier, want)
+		}
+	})
+	t.Run("Applicability", func(t *testing.T) {
+		want := [...]string{"The wall is homogeneous.", "The boundary temperatures are constant."}
+		if len(result.Applicability) != len(want) || [2]string(result.Applicability) != want {
+			t.Fatalf("Applicability = %q, want %q", result.Applicability, want)
+		}
+	})
+	t.Run("ValidityDomain", func(t *testing.T) {
+		want := [...]ValidityRange{
+			{Quantity: "outdoor_temperature", Unit: "degC", Min: -20, Max: 40},
+			{Quantity: "wall_thickness", Unit: "m", Min: 0.1, Max: 0.5},
+		}
+		if len(result.ValidityDomain) != len(want) || [2]ValidityRange(result.ValidityDomain) != want {
+			t.Fatalf("ValidityDomain = %+v, want %+v", result.ValidityDomain, want)
+		}
+	})
+}
+
+func TestResultSchemaRequiresOnlyTheFirstFields(t *testing.T) {
+	var schema struct {
+		Required   []string                   `json:"required"`
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	if err := json.Unmarshal(ResultSchema(), &schema); err != nil {
+		t.Fatalf("Unmarshal(ResultSchema()) = %v, want nil", err)
+	}
+	want := [...]string{"unit", "outcome", "summary"}
+	if len(schema.Required) != len(want) || [3]string(schema.Required) != want {
+		t.Fatalf("required = %q, want %q", schema.Required, want)
+	}
+	fields := [...]string{"capability", "method", "verifier", "applicability", "validity_domain"}
+	for i := 0; i < len(fields); i++ {
+		if _, ok := schema.Properties[fields[i]]; !ok {
+			t.Errorf("properties missing %q", fields[i])
+		}
+	}
+}

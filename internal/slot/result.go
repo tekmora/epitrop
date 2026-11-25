@@ -35,6 +35,13 @@ const (
 	OutcomeFailed  = "failed"
 )
 
+// The verdicts a verifier may give.
+const (
+	VerdictPass         = "pass"
+	VerdictFail         = "fail"
+	VerdictInconclusive = "inconclusive"
+)
+
 const (
 	// MaxResultBytes bounds result.json.
 	MaxResultBytes = 64 << 10
@@ -56,12 +63,17 @@ var ErrResult = errors.New("slot: the run's result is not valid")
 
 // Result is what a run leaves in ResultFile.
 type Result struct {
-	Unit      string     `json:"unit"`
-	Outcome   string     `json:"outcome"`
-	Head      string     `json:"head,omitempty"`
-	Summary   string     `json:"summary"`
-	Evidence  []Evidence `json:"evidence,omitempty"`
-	Questions []string   `json:"questions,omitempty"`
+	Unit           string          `json:"unit"`
+	Outcome        string          `json:"outcome"`
+	Head           string          `json:"head,omitempty"`
+	Summary        string          `json:"summary"`
+	Evidence       []Evidence      `json:"evidence,omitempty"`
+	Questions      []string        `json:"questions,omitempty"`
+	Capability     string          `json:"capability,omitempty"`
+	Method         *Method         `json:"method,omitempty"`
+	Verifier       *Verifier       `json:"verifier,omitempty"`
+	Applicability  []string        `json:"applicability,omitempty"`
+	ValidityDomain []ValidityRange `json:"validity_domain,omitempty"`
 }
 
 // Evidence names one file under EvidenceDir, with the digest and line count the run claims
@@ -72,6 +84,27 @@ type Evidence struct {
 	Lines  int    `json:"lines"`
 }
 
+// Method identifies how the run produced its claim.
+type Method struct {
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Reference string `json:"reference,omitempty"`
+}
+
+// Verifier names the check of the claim and records its verdict.
+type Verifier struct {
+	Name    string `json:"name"`
+	Verdict string `json:"verdict"`
+}
+
+// ValidityRange is a closed interval for one input quantity in the given unit.
+type ValidityRange struct {
+	Quantity string  `json:"quantity"`
+	Unit     string  `json:"unit"`
+	Min      float64 `json:"min"`
+	Max      float64 `json:"max"`
+}
+
 // ReadResult reads and checks the result of the run for unit in workspace. Every refusal
 // wraps ErrResult.
 //
@@ -80,6 +113,7 @@ type Evidence struct {
 // entry has to be a regular file inside EvidenceDir, reached without leaving it through a
 // symlink or a dot-dot, of at most MaxEvidenceBytes, with the digest and the line count the
 // result claims: what the runner records is then what the run wrote.
+// A validity range whose min is above its max is refused.
 func ReadResult(workspace string, unit string) (Result, error) {
 	result, _, err := readResult(workspace, unit)
 	return result, err
@@ -105,6 +139,9 @@ func readResult(workspace string, unit string) (Result, []byte, error) {
 	if result.Outcome == OutcomeDone && result.Head == "" {
 		return Result{}, nil, fmt.Errorf("%w: outcome done needs the head commit", ErrResult)
 	}
+	if err = checkValidityDomain(result.ValidityDomain); err != nil {
+		return Result{}, nil, err
+	}
 	if err = checkEvidence(workspace, result.Evidence); err != nil {
 		return Result{}, nil, err
 	}
@@ -127,6 +164,15 @@ func decodeResult(body []byte) (Result, error) {
 		return Result{}, fmt.Errorf("%w: %w", ErrResult, err)
 	}
 	return result, nil
+}
+
+func checkValidityDomain(domain []ValidityRange) error {
+	for i := 0; i < len(domain); i++ {
+		if domain[i].Min > domain[i].Max {
+			return fmt.Errorf("%w: validity_domain entry %d (%s): min %g is above max %g", ErrResult, i, domain[i].Quantity, domain[i].Min, domain[i].Max)
+		}
+	}
+	return nil
 }
 
 // checkEvidence checks every evidence entry against the file it names. The paths are checked

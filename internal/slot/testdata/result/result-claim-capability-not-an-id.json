@@ -1,0 +1,1 @@
+{"id":"result-claim-capability-not-an-id","rule":"slot-result","direction":"violation","document":"{\"unit\":\"epitrop:unit-1\",\"outcome\":\"failed\",\"summary\":\"The run stopped after checking the thermal model.\",\"capability\":\"Thermal Steady State\"}","files":{},"expect":{"result":"refused","says":"capability"}}
