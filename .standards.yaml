@@ -87,7 +87,7 @@ release:
 exceptions:
   - rule: job-timeout
     path: .github/workflows/praetor-api.yml
-    reason: "The managed API compatibility job sets timeout-minutes 60, above its 30-minute job-timeout bound; the file is locked to the Praetor engine, so the bound arrives with the engine's template (MEL category C)."
+    reason: "The managed API compatibility job sets timeout-minutes 60, above its 30-minute job-timeout bound; the file is locked to the Praetor engine, so the bound arrives with the engine's template. Renewed 2026-12-04: engine main (3826b6eae47a) still renders timeout-minutes 60 at tools/apicompat/assets.go line 91, and engine PR 1843, which carries the bound, is open at f2eadde7706f (MEL category C, 10 days)."
     category: C
-    entered: "2026-11-21"
-    expires: "2026-12-01"
+    entered: "2026-12-04"
+    expires: "2026-12-14"
