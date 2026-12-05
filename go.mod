@@ -3,7 +3,7 @@ module github.com/tekmora/epitrop
 go 1.27.4
 
 require (
-	github.com/adhocore/gronx v1.20.11
+	github.com/adhocore/gronx v1.20.14
 	github.com/gofrs/flock v0.13.2
 	github.com/golusoris/golusoris v0.22.6
 	github.com/golusoris/golusoris/core v0.12.4
