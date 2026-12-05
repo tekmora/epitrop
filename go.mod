@@ -8,7 +8,7 @@ require (
 	github.com/golusoris/golusoris v0.22.6
 	github.com/golusoris/golusoris/core v0.12.4
 	github.com/jonboulle/clockwork v0.5.0
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/prometheus/client_golang v1.25.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
