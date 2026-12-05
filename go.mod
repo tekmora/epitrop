@@ -5,8 +5,8 @@ go 1.27.4
 require (
 	github.com/adhocore/gronx v1.20.11
 	github.com/gofrs/flock v0.13.2
-	github.com/golusoris/golusoris v0.22.4
-	github.com/golusoris/golusoris/core v0.12.3
+	github.com/golusoris/golusoris v0.22.6
+	github.com/golusoris/golusoris/core v0.12.4
 	github.com/jonboulle/clockwork v0.5.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/prometheus/client_golang v1.25.0
