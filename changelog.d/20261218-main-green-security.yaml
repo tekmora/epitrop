@@ -1,0 +1,2 @@
+type: security
+title: 'Builds use Go 1.27.5 and golang.org/x/net v0.64.0, fixing the standard-library and IDNA advisories govulncheck reports; the locked spectral CLI takes glob 14.0.6 (GHSA-c6wh-w8c3-cv3g); the OpenRouter schema pin follows the upstream document; the lapsed job-timeout exception is removed, since the pinned engine passes the check without it'
