@@ -8,5 +8,10 @@
   },
   "dependencies": {
     "@stoplight/spectral-cli": "6.17.1"
+  },
+  "overrides": {
+    "@rollup/plugin-commonjs": {
+      "glob": "14.0.6"
+    }
   }
 }
