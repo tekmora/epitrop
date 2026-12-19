@@ -78,7 +78,7 @@
       }
     },
     "applicability": {
-      "description": "Each line states one condition under which the claim holds.",
+      "description": "Each item states one condition under which the claim holds; an item that holds a line feed is refused.",
       "type": "array",
       "minItems": 1,
       "maxItems": 32,
