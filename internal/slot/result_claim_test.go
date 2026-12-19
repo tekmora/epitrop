@@ -257,6 +257,8 @@ func TestResultSchemaPinsTheClaimShapes(t *testing.T) {
 	}{
 		{"capability dotted", "capability", "a.b-c_d9", true},
 		{"capability class edges", "capability", "z0.a9", true},
+		{"capability class edges reversed", "capability", "9.z0", true},
+		{"applicability carriage return", "applicability", []string{"a\rb"}, true},
 		{"capability head past z", "capability", "{a", false},
 		{"capability head before a", "capability", "`a", false},
 		{"capability head before 0", "capability", "/a", false},
@@ -302,11 +304,60 @@ func TestRangeEndpointBounds(t *testing.T) {
 		{"0." + strings.Repeat("0", 61) + "1", true},
 		{"0." + strings.Repeat("0", 62) + "1", false},
 		{"1e", false},
+		{"1E401", false},
+		{"0E-401", false},
 	}
 	for i := 0; i < len(cases); i++ {
 		tc := cases[i]
 		if _, err := rangeEndpoint(json.Number(tc.token)); (err == nil) != tc.valid {
 			t.Errorf("rangeEndpoint(%q) = %v, want valid = %t", tc.token, err, tc.valid)
 		}
+	}
+}
+
+// TestReadResultKeepsFloat64Endpoints checks the decoded endpoints against float64 constants, as
+// the architecture note states them: 1e-400 reads back as 0 and 9007199254740993 as
+// 9007199254740992, while 0.1 keeps its float64 value.
+func TestReadResultKeepsFloat64Endpoints(t *testing.T) {
+	const document = `{"unit": "epitrop:unit-1", "outcome": "failed", "summary": "The run failed.",
+		"validity_domain": [
+			{"quantity": "q", "unit": "u", "min": 1e-400, "max": 0.1},
+			{"quantity": "q", "unit": "u", "min": 9007199254740993, "max": 9007199254740993}
+		]}`
+	result, err := ReadResult(writeWorkspace(t, document, nil), testUnit)
+	if err != nil {
+		t.Fatalf("ReadResult() error = %v, want nil", err)
+	}
+	got := [4]float64{
+		float64(result.ValidityDomain[0].Min), float64(result.ValidityDomain[0].Max),
+		float64(result.ValidityDomain[1].Min), float64(result.ValidityDomain[1].Max),
+	}
+	want := [4]float64{0, 0.1, 9007199254740992, 9007199254740992}
+	if got != want {
+		t.Fatalf("decoded endpoints = %v, want %v", got, want)
+	}
+}
+
+// TestResultSchemaVerdictsAreTheConstants checks that the schema's verdict enum is exactly the
+// three exported verdicts, in order.
+func TestResultSchemaVerdictsAreTheConstants(t *testing.T) {
+	var schema struct {
+		Properties struct {
+			Verifier struct {
+				Properties struct {
+					Verdict struct {
+						Enum []string `json:"enum"`
+					} `json:"verdict"`
+				} `json:"properties"`
+			} `json:"verifier"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(ResultSchema(), &schema); err != nil {
+		t.Fatalf("Unmarshal(result schema) = %v, want nil", err)
+	}
+	got := schema.Properties.Verifier.Properties.Verdict.Enum
+	want := []string{VerdictPass, VerdictFail, VerdictInconclusive}
+	if !slices.Equal(got, want) {
+		t.Fatalf("verdict enum = %q, want %q", got, want)
 	}
 }
