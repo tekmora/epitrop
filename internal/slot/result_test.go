@@ -501,3 +501,35 @@ func TestResultSchemaRequiresEachRangeMember(t *testing.T) {
 		}
 	}
 }
+
+// TestResultSchemaPinsTheClaimShapes checks the capability pattern, every verdict and the name
+// each method and verifier needs, on the schema itself.
+func TestResultSchemaPinsTheClaimShapes(t *testing.T) {
+	schema := compileResultSchema(t)
+	cases := []struct {
+		name  string
+		field string
+		value any
+		valid bool
+	}{
+		{"capability dotted", "capability", "a.b-c_d9", true},
+		{"capability leading separator", "capability", "-a", false},
+		{"capability trailing separator", "capability", "a-", false},
+		{"capability double separator", "capability", "a..b", false},
+		{"capability upper case", "capability", "Thermal", false},
+		{"verdict pass", "verifier", map[string]string{"name": "v", "verdict": "pass"}, true},
+		{"verdict fail", "verifier", map[string]string{"name": "v", "verdict": "fail"}, true},
+		{"verdict inconclusive", "verifier", map[string]string{"name": "v", "verdict": "inconclusive"}, true},
+		{"verifier without name", "verifier", map[string]string{"verdict": "pass"}, false},
+		{"method without name", "method", map[string]string{"version": "1"}, false},
+	}
+	for i := 0; i < len(cases); i++ {
+		tc := cases[i]
+		t.Run(tc.name, func(t *testing.T) {
+			err := schema.Validate(claimDocument(t, tc.field, tc.value))
+			if (err == nil) != tc.valid {
+				t.Fatalf("Validate(%s = %v) = %v, want valid = %t", tc.field, tc.value, err, tc.valid)
+			}
+		})
+	}
+}

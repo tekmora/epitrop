@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	golusorisschema "github.com/golusoris/golusoris/jsonschema"
@@ -48,6 +49,11 @@ const (
 	MaxResultBytes = 64 << 10
 	// MaxEvidenceBytes bounds one evidence file.
 	MaxEvidenceBytes = 8 << 20
+	// MaxRangeNumberBytes bounds how a validity range endpoint is written, in bytes.
+	MaxRangeNumberBytes = 64
+	// MaxRangeExponent bounds the magnitude of a validity range endpoint's exponent. Together
+	// with MaxRangeNumberBytes it keeps the exact comparison of the endpoints small.
+	MaxRangeExponent = 400
 )
 
 //go:embed result.schema.json
@@ -179,8 +185,8 @@ type rangeTokens struct {
 }
 
 // checkValidityDomain refuses a range whose min is above its max, comparing the exact values of
-// the tokens in body. An endpoint big.Rat cannot hold exactly (an exponent of 1e7 or more) is
-// refused, not compared on its rounded value.
+// the tokens in body. An endpoint longer than MaxRangeNumberBytes or with an exponent beyond
+// MaxRangeExponent is refused before it is compared.
 func checkValidityDomain(body []byte, domain []ValidityRange) error {
 	var tokens rangeTokens
 	if err := json.Unmarshal(body, &tokens); err != nil {
@@ -190,16 +196,42 @@ func checkValidityDomain(body []byte, domain []ValidityRange) error {
 		return fmt.Errorf("%w: validity_domain: %d ranges decoded, %d read as tokens", ErrResult, len(domain), len(tokens.ValidityDomain))
 	}
 	for i := 0; i < len(domain); i++ {
-		lo, loOK := new(big.Rat).SetString(tokens.ValidityDomain[i].Min.String())
-		hi, hiOK := new(big.Rat).SetString(tokens.ValidityDomain[i].Max.String())
-		if !loOK || !hiOK {
-			return fmt.Errorf("%w: validity_domain entry %d (%s): min %s and max %s cannot be compared exactly", ErrResult, i, domain[i].Quantity, tokens.ValidityDomain[i].Min, tokens.ValidityDomain[i].Max)
+		lo, err := rangeEndpoint(tokens.ValidityDomain[i].Min)
+		if err != nil {
+			return fmt.Errorf("%w: validity_domain entry %d (%s): min: %w", ErrResult, i, domain[i].Quantity, err)
+		}
+		hi, err := rangeEndpoint(tokens.ValidityDomain[i].Max)
+		if err != nil {
+			return fmt.Errorf("%w: validity_domain entry %d (%s): max: %w", ErrResult, i, domain[i].Quantity, err)
 		}
 		if lo.Cmp(hi) > 0 {
 			return fmt.Errorf("%w: validity_domain entry %d (%s): min %s is above max %s", ErrResult, i, domain[i].Quantity, tokens.ValidityDomain[i].Min, tokens.ValidityDomain[i].Max)
 		}
 	}
 	return nil
+}
+
+// rangeEndpoint reads one endpoint token as an exact rational, within MaxRangeNumberBytes and
+// MaxRangeExponent.
+func rangeEndpoint(token json.Number) (*big.Rat, error) {
+	text := token.String()
+	if len(text) > MaxRangeNumberBytes {
+		return nil, fmt.Errorf("the number is written with %d bytes, above %d", len(text), MaxRangeNumberBytes)
+	}
+	if mark := strings.IndexAny(text, "eE"); mark >= 0 {
+		exponent, err := strconv.Atoi(text[mark+1:])
+		if err != nil {
+			return nil, fmt.Errorf("exponent of %s: %w", text, err)
+		}
+		if exponent > MaxRangeExponent || exponent < -MaxRangeExponent {
+			return nil, fmt.Errorf("exponent of %s is beyond %d", text, MaxRangeExponent)
+		}
+	}
+	value, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return nil, fmt.Errorf("%s is no number", text)
+	}
+	return value, nil
 }
 
 // checkEvidence checks every evidence entry against the file it names. The paths are checked
