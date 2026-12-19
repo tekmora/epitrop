@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,7 +114,8 @@ type ValidityRange struct {
 // entry has to be a regular file inside EvidenceDir, reached without leaving it through a
 // symlink or a dot-dot, of at most MaxEvidenceBytes, with the digest and the line count the
 // result claims: what the runner records is then what the run wrote.
-// A validity range whose min is above its max is refused.
+// A validity range whose min is above its max is refused; the endpoints are compared exactly
+// as written, not after rounding to float64.
 func ReadResult(workspace string, unit string) (Result, error) {
 	result, _, err := readResult(workspace, unit)
 	return result, err
@@ -139,7 +141,7 @@ func readResult(workspace string, unit string) (Result, []byte, error) {
 	if result.Outcome == OutcomeDone && result.Head == "" {
 		return Result{}, nil, fmt.Errorf("%w: outcome done needs the head commit", ErrResult)
 	}
-	if err = checkValidityDomain(result.ValidityDomain); err != nil {
+	if err = checkValidityDomain(body, result.ValidityDomain); err != nil {
 		return Result{}, nil, err
 	}
 	if err = checkEvidence(workspace, result.Evidence); err != nil {
@@ -166,10 +168,35 @@ func decodeResult(body []byte) (Result, error) {
 	return result, nil
 }
 
-func checkValidityDomain(domain []ValidityRange) error {
+// rangeTokens holds each validity range's endpoints as their JSON number tokens. The order of
+// the endpoints is checked on these, not on the float64 values: 9007199254740993 and
+// 9007199254740992 decode to the same float64, and a reversed range would pass as a point.
+type rangeTokens struct {
+	ValidityDomain []struct {
+		Min json.Number `json:"min"`
+		Max json.Number `json:"max"`
+	} `json:"validity_domain"`
+}
+
+// checkValidityDomain refuses a range whose min is above its max, comparing the exact values of
+// the tokens in body. An endpoint big.Rat cannot hold exactly (an exponent of 1e7 or more) is
+// refused, not compared on its rounded value.
+func checkValidityDomain(body []byte, domain []ValidityRange) error {
+	var tokens rangeTokens
+	if err := json.Unmarshal(body, &tokens); err != nil {
+		return fmt.Errorf("%w: validity_domain: %w", ErrResult, err)
+	}
+	if len(tokens.ValidityDomain) != len(domain) {
+		return fmt.Errorf("%w: validity_domain: %d ranges decoded, %d read as tokens", ErrResult, len(domain), len(tokens.ValidityDomain))
+	}
 	for i := 0; i < len(domain); i++ {
-		if domain[i].Min > domain[i].Max {
-			return fmt.Errorf("%w: validity_domain entry %d (%s): min %g is above max %g", ErrResult, i, domain[i].Quantity, domain[i].Min, domain[i].Max)
+		lo, loOK := new(big.Rat).SetString(tokens.ValidityDomain[i].Min.String())
+		hi, hiOK := new(big.Rat).SetString(tokens.ValidityDomain[i].Max.String())
+		if !loOK || !hiOK {
+			return fmt.Errorf("%w: validity_domain entry %d (%s): min %s and max %s cannot be compared exactly", ErrResult, i, domain[i].Quantity, tokens.ValidityDomain[i].Min, tokens.ValidityDomain[i].Max)
+		}
+		if lo.Cmp(hi) > 0 {
+			return fmt.Errorf("%w: validity_domain entry %d (%s): min %s is above max %s", ErrResult, i, domain[i].Quantity, tokens.ValidityDomain[i].Min, tokens.ValidityDomain[i].Max)
 		}
 	}
 	return nil

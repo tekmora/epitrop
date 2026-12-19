@@ -1,2 +1,2 @@
 type: added
-title: '`internal/slot/result.schema.json` takes optional `capability`, `method`, `verifier`, `applicability` and `validity_domain` fields, so a slot run can state what its work claims and where it holds; `ReadResult` refuses a validity range whose min is above its max'
+title: '`internal/slot/result.schema.json` takes optional `capability`, `method`, `verifier`, `applicability` and `validity_domain` fields, so a slot run can state what its work claims and where it holds; `ReadResult` refuses a validity range whose min is above its max, compared exactly on the numbers as written'

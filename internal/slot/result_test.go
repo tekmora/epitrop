@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -411,6 +412,7 @@ func checkClaimBound(t *testing.T, schema *golusorisschema.Schema, limit int, bu
 		{"at_limit", limit, true},
 		{"over_limit", limit + 1, false},
 		{"empty", 0, false},
+		{"one", 1, true},
 	}
 	for i := 0; i < len(cases); i++ {
 		tc := cases[i]
@@ -471,6 +473,11 @@ func TestResultSchemaBoundsTheClaimFields(t *testing.T) {
 				items[i] = ValidityRange{Quantity: "q", Unit: "u", Min: 0, Max: 1}
 			}
 			return "validity_domain", items
+		})
+	})
+	t.Run("applicability.count", func(t *testing.T) {
+		checkClaimBound(t, schema, 32, func(n int) (string, any) {
+			return "applicability", slices.Repeat([]string{"a"}, n)
 		})
 	})
 	t.Run("applicability.newline", func(t *testing.T) {
