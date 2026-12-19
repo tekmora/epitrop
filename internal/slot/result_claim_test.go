@@ -256,6 +256,7 @@ func TestResultSchemaPinsTheClaimShapes(t *testing.T) {
 		valid bool
 	}{
 		{"capability dotted", "capability", "a.b-c_d9", true},
+		{"capability class edges", "capability", "z0.a9", true},
 		{"capability leading separator", "capability", "-a", false},
 		{"capability trailing separator", "capability", "a-", false},
 		{"capability double separator", "capability", "a..b", false},
