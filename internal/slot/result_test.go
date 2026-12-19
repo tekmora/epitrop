@@ -533,3 +533,28 @@ func TestResultSchemaPinsTheClaimShapes(t *testing.T) {
 		})
 	}
 }
+
+// TestRangeEndpointBounds checks the endpoint bounds directly: through ReadResult a positive
+// exponent above MaxRangeExponent is already refused by the float64 decode.
+func TestRangeEndpointBounds(t *testing.T) {
+	cases := []struct {
+		token string
+		valid bool
+	}{
+		{"1e400", true},
+		{"1E+400", true},
+		{"1e-400", true},
+		{"1e401", false},
+		{"1e+401", false},
+		{"1e-401", false},
+		{"0." + strings.Repeat("0", 61) + "1", true},
+		{"0." + strings.Repeat("0", 62) + "1", false},
+		{"1e", false},
+	}
+	for i := 0; i < len(cases); i++ {
+		tc := cases[i]
+		if _, err := rangeEndpoint(json.Number(tc.token)); (err == nil) != tc.valid {
+			t.Errorf("rangeEndpoint(%q) = %v, want valid = %t", tc.token, err, tc.valid)
+		}
+	}
+}
