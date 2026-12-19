@@ -317,22 +317,24 @@ func TestRangeEndpointBounds(t *testing.T) {
 
 // TestReadResultKeepsFloat64Endpoints checks the decoded endpoints against float64 constants, as
 // the architecture note states them: 1e-400 reads back as 0 and 9007199254740993 as
-// 9007199254740992, while 0.1 keeps its float64 value.
+// 9007199254740992, while 0.1 keeps its float64 value at either end.
 func TestReadResultKeepsFloat64Endpoints(t *testing.T) {
 	const document = `{"unit": "epitrop:unit-1", "outcome": "failed", "summary": "The run failed.",
 		"validity_domain": [
 			{"quantity": "q", "unit": "u", "min": 1e-400, "max": 0.1},
-			{"quantity": "q", "unit": "u", "min": 9007199254740993, "max": 9007199254740993}
+			{"quantity": "q", "unit": "u", "min": 9007199254740993, "max": 9007199254740993},
+			{"quantity": "q", "unit": "u", "min": 0.1, "max": 0.1}
 		]}`
 	result, err := ReadResult(writeWorkspace(t, document, nil), testUnit)
 	if err != nil {
 		t.Fatalf("ReadResult() error = %v, want nil", err)
 	}
-	got := [4]float64{
+	got := [6]float64{
 		float64(result.ValidityDomain[0].Min), float64(result.ValidityDomain[0].Max),
 		float64(result.ValidityDomain[1].Min), float64(result.ValidityDomain[1].Max),
+		float64(result.ValidityDomain[2].Min), float64(result.ValidityDomain[2].Max),
 	}
-	want := [4]float64{0, 0.1, 9007199254740992, 9007199254740992}
+	want := [6]float64{0, 0.1, 9007199254740992, 9007199254740992, 0.1, 0.1}
 	if got != want {
 		t.Fatalf("decoded endpoints = %v, want %v", got, want)
 	}
