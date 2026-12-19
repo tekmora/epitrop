@@ -1,0 +1,1 @@
+{"id":"result-claim-verifier-extra-field","rule":"slot-result","direction":"violation","document":"{\"unit\":\"epitrop:unit-1\",\"outcome\":\"failed\",\"summary\":\"The run failed.\",\"verifier\":{\"name\":\"go test ./thermal/...\",\"verdict\":\"pass\",\"score\":1}}","files":{},"expect":{"result":"refused","says":"score"}}

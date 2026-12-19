@@ -1,0 +1,1 @@
+{"id":"result-claim-empty-applicability","rule":"slot-result","direction":"violation","document":"{\"unit\":\"epitrop:unit-1\",\"outcome\":\"failed\",\"summary\":\"The run stopped after checking the thermal model.\",\"applicability\":[]}","files":{},"expect":{"result":"refused","says":"applicability"}}

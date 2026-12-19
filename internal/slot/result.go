@@ -12,8 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	golusorisschema "github.com/golusoris/golusoris/jsonschema"
@@ -35,11 +37,24 @@ const (
 	OutcomeFailed  = "failed"
 )
 
+// The verdicts a verifier may give.
+const (
+	VerdictPass         = "pass"
+	VerdictFail         = "fail"
+	VerdictInconclusive = "inconclusive"
+)
+
 const (
 	// MaxResultBytes bounds result.json.
 	MaxResultBytes = 64 << 10
 	// MaxEvidenceBytes bounds one evidence file.
 	MaxEvidenceBytes = 8 << 20
+	// MaxRangeNumberBytes bounds how a validity range endpoint is written, in bytes.
+	MaxRangeNumberBytes = 64
+	// MaxRangeExponent bounds the magnitude of the exponent a validity range endpoint is written
+	// with, either way. Together with MaxRangeNumberBytes it keeps the exact comparison of the
+	// endpoints small.
+	MaxRangeExponent = 400
 )
 
 //go:embed result.schema.json
@@ -56,12 +71,17 @@ var ErrResult = errors.New("slot: the run's result is not valid")
 
 // Result is what a run leaves in ResultFile.
 type Result struct {
-	Unit      string     `json:"unit"`
-	Outcome   string     `json:"outcome"`
-	Head      string     `json:"head,omitempty"`
-	Summary   string     `json:"summary"`
-	Evidence  []Evidence `json:"evidence,omitempty"`
-	Questions []string   `json:"questions,omitempty"`
+	Unit           string          `json:"unit"`
+	Outcome        string          `json:"outcome"`
+	Head           string          `json:"head,omitempty"`
+	Summary        string          `json:"summary"`
+	Evidence       []Evidence      `json:"evidence,omitempty"`
+	Questions      []string        `json:"questions,omitempty"`
+	Capability     string          `json:"capability,omitempty"`
+	Method         *Method         `json:"method,omitempty"`
+	Verifier       *Verifier       `json:"verifier,omitempty"`
+	Applicability  []string        `json:"applicability,omitempty"`
+	ValidityDomain []ValidityRange `json:"validity_domain,omitempty"`
 }
 
 // Evidence names one file under EvidenceDir, with the digest and line count the run claims
@@ -72,6 +92,27 @@ type Evidence struct {
 	Lines  int    `json:"lines"`
 }
 
+// Method identifies how the run produced its claim.
+type Method struct {
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	Reference string `json:"reference,omitempty"`
+}
+
+// Verifier names the check of the claim and records its verdict.
+type Verifier struct {
+	Name    string `json:"name"`
+	Verdict string `json:"verdict"`
+}
+
+// ValidityRange is a closed interval for one input quantity in the given unit.
+type ValidityRange struct {
+	Quantity string  `json:"quantity"`
+	Unit     string  `json:"unit"`
+	Min      float64 `json:"min"`
+	Max      float64 `json:"max"`
+}
+
 // ReadResult reads and checks the result of the run for unit in workspace. Every refusal
 // wraps ErrResult.
 //
@@ -80,6 +121,10 @@ type Evidence struct {
 // entry has to be a regular file inside EvidenceDir, reached without leaving it through a
 // symlink or a dot-dot, of at most MaxEvidenceBytes, with the digest and the line count the
 // result claims: what the runner records is then what the run wrote.
+// A validity range whose min is above its max is refused; the endpoints are compared exactly
+// as written, not after rounding to float64. An endpoint written with more than
+// MaxRangeNumberBytes, with a written exponent beyond MaxRangeExponent either way, or outside
+// the float64 range is refused as well.
 func ReadResult(workspace string, unit string) (Result, error) {
 	result, _, err := readResult(workspace, unit)
 	return result, err
@@ -105,6 +150,9 @@ func readResult(workspace string, unit string) (Result, []byte, error) {
 	if result.Outcome == OutcomeDone && result.Head == "" {
 		return Result{}, nil, fmt.Errorf("%w: outcome done needs the head commit", ErrResult)
 	}
+	if err = checkValidityDomain(body, result.ValidityDomain); err != nil {
+		return Result{}, nil, err
+	}
 	if err = checkEvidence(workspace, result.Evidence); err != nil {
 		return Result{}, nil, err
 	}
@@ -127,6 +175,66 @@ func decodeResult(body []byte) (Result, error) {
 		return Result{}, fmt.Errorf("%w: %w", ErrResult, err)
 	}
 	return result, nil
+}
+
+// rangeTokens holds each validity range's endpoints as their JSON number tokens. The order of
+// the endpoints is checked on these, not on the float64 values: 9007199254740993 and
+// 9007199254740992 decode to the same float64, and a reversed range would pass as a point.
+type rangeTokens struct {
+	ValidityDomain []struct {
+		Min json.Number `json:"min"`
+		Max json.Number `json:"max"`
+	} `json:"validity_domain"`
+}
+
+// checkValidityDomain refuses a range whose min is above its max, comparing the exact values of
+// the tokens in body. An endpoint longer than MaxRangeNumberBytes or with an exponent beyond
+// MaxRangeExponent is refused before it is compared.
+func checkValidityDomain(body []byte, domain []ValidityRange) error {
+	var tokens rangeTokens
+	if err := json.Unmarshal(body, &tokens); err != nil {
+		return fmt.Errorf("%w: validity_domain: %w", ErrResult, err)
+	}
+	if len(tokens.ValidityDomain) != len(domain) {
+		return fmt.Errorf("%w: validity_domain: %d ranges decoded, %d read as tokens", ErrResult, len(domain), len(tokens.ValidityDomain))
+	}
+	for i := 0; i < len(domain); i++ {
+		lo, err := rangeEndpoint(tokens.ValidityDomain[i].Min)
+		if err != nil {
+			return fmt.Errorf("%w: validity_domain entry %d (%s): min: %w", ErrResult, i, domain[i].Quantity, err)
+		}
+		hi, err := rangeEndpoint(tokens.ValidityDomain[i].Max)
+		if err != nil {
+			return fmt.Errorf("%w: validity_domain entry %d (%s): max: %w", ErrResult, i, domain[i].Quantity, err)
+		}
+		if lo.Cmp(hi) > 0 {
+			return fmt.Errorf("%w: validity_domain entry %d (%s): min %s is above max %s", ErrResult, i, domain[i].Quantity, tokens.ValidityDomain[i].Min, tokens.ValidityDomain[i].Max)
+		}
+	}
+	return nil
+}
+
+// rangeEndpoint reads one endpoint token as an exact rational, within MaxRangeNumberBytes and
+// MaxRangeExponent.
+func rangeEndpoint(token json.Number) (*big.Rat, error) {
+	text := token.String()
+	if len(text) > MaxRangeNumberBytes {
+		return nil, fmt.Errorf("the number is written with %d bytes, above %d", len(text), MaxRangeNumberBytes)
+	}
+	if mark := strings.IndexAny(text, "eE"); mark >= 0 {
+		exponent, err := strconv.Atoi(text[mark+1:])
+		if err != nil {
+			return nil, fmt.Errorf("exponent of %s: %w", text, err)
+		}
+		if exponent > MaxRangeExponent || exponent < -MaxRangeExponent {
+			return nil, fmt.Errorf("exponent of %s is beyond %d", text, MaxRangeExponent)
+		}
+	}
+	value, ok := new(big.Rat).SetString(text)
+	if !ok {
+		return nil, fmt.Errorf("%s is no number", text)
+	}
+	return value, nil
 }
 
 // checkEvidence checks every evidence entry against the file it names. The paths are checked

@@ -1,0 +1,1 @@
+{"id":"result-claim-unknown-verdict","rule":"slot-result","direction":"violation","document":"{\"unit\":\"epitrop:unit-1\",\"outcome\":\"failed\",\"summary\":\"The run stopped after checking the thermal model.\",\"verifier\":{\"name\":\"go test ./thermal/...\",\"verdict\":\"probably\"}}","files":{},"expect":{"result":"refused","says":"verdict"}}

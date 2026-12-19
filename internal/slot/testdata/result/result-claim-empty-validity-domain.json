@@ -1,0 +1,1 @@
+{"id":"result-claim-empty-validity-domain","rule":"slot-result","direction":"violation","document":"{\"unit\":\"epitrop:unit-1\",\"outcome\":\"failed\",\"summary\":\"The run failed.\",\"validity_domain\":[]}","files":{},"expect":{"result":"refused","says":"validity_domain"}}

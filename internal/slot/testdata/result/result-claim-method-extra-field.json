@@ -1,0 +1,1 @@
+{"id":"result-claim-method-extra-field","rule":"slot-result","direction":"violation","document":"{\"unit\":\"epitrop:unit-1\",\"outcome\":\"failed\",\"summary\":\"The run failed.\",\"method\":{\"name\":\"finite-volume\",\"version\":\"1.0\",\"author\":\"x\"}}","files":{},"expect":{"result":"refused","says":"author"}}
