@@ -51,10 +51,9 @@ const (
 	MaxEvidenceBytes = 8 << 20
 	// MaxRangeNumberBytes bounds how a validity range endpoint is written, in bytes.
 	MaxRangeNumberBytes = 64
-	// MaxRangeExponent bounds the magnitude of a validity range endpoint's exponent. Together
-	// with MaxRangeNumberBytes it keeps the exact comparison of the endpoints small. Through
-	// ReadResult only the negative side is reached: a positive exponent above it is beyond
-	// float64, and the decode refuses the result first.
+	// MaxRangeExponent bounds the magnitude of the exponent a validity range endpoint is written
+	// with, either way. Together with MaxRangeNumberBytes it keeps the exact comparison of the
+	// endpoints small.
 	MaxRangeExponent = 400
 )
 
@@ -123,7 +122,9 @@ type ValidityRange struct {
 // symlink or a dot-dot, of at most MaxEvidenceBytes, with the digest and the line count the
 // result claims: what the runner records is then what the run wrote.
 // A validity range whose min is above its max is refused; the endpoints are compared exactly
-// as written, not after rounding to float64.
+// as written, not after rounding to float64. An endpoint written with more than
+// MaxRangeNumberBytes, with a written exponent beyond MaxRangeExponent either way, or outside
+// the float64 range is refused as well.
 func ReadResult(workspace string, unit string) (Result, error) {
 	result, _, err := readResult(workspace, unit)
 	return result, err
