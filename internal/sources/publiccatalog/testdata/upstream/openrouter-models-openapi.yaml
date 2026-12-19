@@ -1,7 +1,7 @@
 # Provenance:
 # Source URL: https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties.md
 # Pinned revision: OpenAPI info.version 1.0.0
-# Full document sha256: 57a88a76f5ed741795bace5214aba0fcbc7f1869a66c7ea3999c0a6d5cd50fd9
+# Full document sha256: 09d9e3a9dd7ba0a2606635f8387bb91eb43609f1ce45e633da1d928277a4eca5
 # Extraction date: 2026-10-09
 # SPDX licence: MIT
 # Copyright holder: OpenRouter
@@ -32,6 +32,19 @@ paths:
       tags:
         - Models
       summary: List all models and their properties
+      description: >-
+        Lists the models available to the caller with their pricing, context
+        length, modalities, and supported parameters, plus presets when the
+        caller is authenticated. An unfiltered call returns every text-output
+        model (often several hundred KB of JSON or more; set `output_modalities`
+        to list models with other outputs); use `limit` and `offset` to cap the
+        result and filters such as `q`, `output_modalities`, `input_modalities`,
+        or `supported_parameters` to narrow it (`sort` only reorders), or call
+        `GET /api/v1/model/{author}/{slug}` to inspect a single catalog model.
+        `category` is a usage shortlist, not a catalog filter: it returns only
+        the top 20 models in that category by past-week token usage, never
+        presets, and cannot be combined with `limit`, `offset`, or
+        `supported_parameters`.
       operationId: getModels
       parameters:
         - description: >-
@@ -162,6 +175,7 @@ paths:
               - openness-high-to-low
               - multilingual-high-to-low
               - decision-high-to-low
+              - coding-agent-high-to-low
               - design-arena-elo-high-to-low
             type: string
         - description: Return results as RSS feed
@@ -201,12 +215,14 @@ paths:
             model's `endpoints` field. Comma-separated; a model must serve every
             listed path. Valid values: /api/v1/chat/completions,
             /api/v1/completions, /api/v1/messages, /api/v1/responses,
-            /api/v1/embeddings, /api/v1/rerank, /api/alpha/decisions,
+            /api/v1/embeddings, /api/v1/rerank, /api/v1/decisions,
             /api/alpha/extractions, /api/v1/videos, /api/v1/audio/speech,
-            /api/v1/audio/transcriptions, /api/v1/images, /api/v1/batches. When
-            set without `output_modalities`, models of every output modality are
-            considered (the companion `/api/alpha/extractions` route is served
-            by text and decisions models alike).
+            /api/v1/audio/transcriptions, /api/v1/images, /api/v1/batches. Alias
+            paths (/api/alpha/decisions, /api/v1/images/generations) are also
+            accepted and match their documented path. When set without
+            `output_modalities`, models of every output modality are considered
+            (the companion `/api/alpha/extractions` route is served by text and
+            decisions models alike).
           in: query
           name: endpoints
           required: false
@@ -216,12 +232,14 @@ paths:
               each model's `endpoints` field. Comma-separated; a model must
               serve every listed path. Valid values: /api/v1/chat/completions,
               /api/v1/completions, /api/v1/messages, /api/v1/responses,
-              /api/v1/embeddings, /api/v1/rerank, /api/alpha/decisions,
+              /api/v1/embeddings, /api/v1/rerank, /api/v1/decisions,
               /api/alpha/extractions, /api/v1/videos, /api/v1/audio/speech,
               /api/v1/audio/transcriptions, /api/v1/images, /api/v1/batches.
-              When set without `output_modalities`, models of every output
-              modality are considered (the companion `/api/alpha/extractions`
-              route is served by text and decisions models alike).
+              Alias paths (/api/alpha/decisions, /api/v1/images/generations) are
+              also accepted and match their documented path. When set without
+              `output_modalities`, models of every output modality are
+              considered (the companion `/api/alpha/extractions` route is served
+              by text and decisions models alike).
             type: string
         - description: >-
             Minimum context length (tokens). Models with smaller context are
@@ -682,31 +700,29 @@ paths:
               - number
               - 'null'
         - description: >-
-            Minimum Artificial Analysis Multilingual Index score (0-1); unscored
-            models are excluded.
+            Minimum Artificial Analysis Multilingual Index score (0-100);
+            unscored models are excluded.
           in: query
           name: min_multilingual_index
           required: false
           schema:
             description: >-
-              Minimum Artificial Analysis Multilingual Index score (0-1);
+              Minimum Artificial Analysis Multilingual Index score (0-100);
               unscored models are excluded.
-            maximum: 1
             minimum: 0
             type:
               - number
               - 'null'
         - description: >-
-            Maximum Artificial Analysis Multilingual Index score (0-1); unscored
-            models are excluded.
+            Maximum Artificial Analysis Multilingual Index score (0-100);
+            unscored models are excluded.
           in: query
           name: max_multilingual_index
           required: false
           schema:
             description: >-
-              Maximum Artificial Analysis Multilingual Index score (0-1);
+              Maximum Artificial Analysis Multilingual Index score (0-100);
               unscored models are excluded.
-            maximum: 1
             minimum: 0
             type:
               - number
@@ -735,6 +751,34 @@ paths:
             description: >-
               Maximum Artificial Analysis Decision Index score (0-100); unscored
               models are excluded.
+            minimum: 0
+            type:
+              - number
+              - 'null'
+        - description: >-
+            Minimum Artificial Analysis Coding Agent Index score (0-100);
+            unscored models are excluded.
+          in: query
+          name: min_coding_agent_index
+          required: false
+          schema:
+            description: >-
+              Minimum Artificial Analysis Coding Agent Index score (0-100);
+              unscored models are excluded.
+            minimum: 0
+            type:
+              - number
+              - 'null'
+        - description: >-
+            Maximum Artificial Analysis Coding Agent Index score (0-100);
+            unscored models are excluded.
+          in: query
+          name: max_coding_agent_index
+          required: false
+          schema:
+            description: >-
+              Maximum Artificial Analysis Coding Agent Index score (0-100);
+              unscored models are excluded.
             minimum: 0
             type:
               - number
@@ -910,6 +954,12 @@ components:
         id:
           description: Unique identifier for the model
           type: string
+        is_open_weight:
+          description: >-
+            Whether the model has publicly released weights. A preset reports
+            true only when every listed model is known to be open-weight;
+            routing presets report false.
+          type: boolean
         knowledge_cutoff:
           description: >-
             The date up to which the model was trained on data. ISO 8601 date
@@ -988,7 +1038,10 @@ components:
         - output_modalities
       type: object
     PublicPricing:
-      description: Pricing information for the model
+      description: >-
+        Pricing information for the model. A prompt and completion of "-1" mean
+        the model has no fixed price of its own: routers such as openrouter/auto
+        bill each request at the prices of the models they call.
       properties:
         audio:
           description: Price in USD per audio input token
@@ -1040,10 +1093,11 @@ components:
             Conditional overrides of the base pricing (e.g. long-context or
             time-based pricing). An entry applies when all of its condition
             fields (e.g. min_prompt_tokens, or the utc_start/utc_end time
-            window) match the request; among applicable entries, later entries
-            win per key; price keys absent from an entry inherit the base price.
-            The top-level pricing keys always reflect the price that applies
-            under default conditions.
+            window) match the request; applicable entries without
+            min_prompt_tokens apply in order, then only the applicable entry
+            with the highest min_prompt_tokens; price keys absent from an entry
+            inherit the base price. The top-level pricing keys always reflect
+            the price that applies under default conditions.
           items:
             $ref: '#/components/schemas/PricingOverride'
           type: array
@@ -1051,7 +1105,13 @@ components:
           description: Price in USD per token for prompt (input) processing
           type: string
         request:
-          description: Price in USD per request
+          description: >-
+            Price in USD per request. For rerank endpoints priced by search
+            unit, this is the price in USD per search unit. How search units are
+            counted depends on the provider. For Amazon Bedrock rerank,
+            OpenRouter counts 500-token chunks (512-token chunks for Amazon
+            Rerank) based on the estimated token count of each query-document
+            pair, with up to 100 chunks per search unit.
           type: string
         web_search:
           description: Price in USD per web search
@@ -1287,6 +1347,11 @@ components:
             When true, reasoning cannot be disabled and effort "none" is
             rejected.
           type: boolean
+        persistent:
+          description: >-
+            Present and `true` when the model supports Persistent reasoning in
+            Codex. This is a separate mode, not a `reasoning.effort` value.
+          type: boolean
         supported_efforts:
           description: >-
             Allowed reasoning effort values for this model, in descending effort
@@ -1384,9 +1449,10 @@ components:
       description: >-
         A conditional override of the base pricing. An entry applies only when
         all of its condition fields (e.g. min_prompt_tokens, or the
-        utc_start/utc_end time window) match the request; among applicable
-        entries, later entries win per price key; price keys absent from an
-        entry inherit the base price.
+        utc_start/utc_end time window) match the request; applicable entries
+        without min_prompt_tokens apply in order, then only the applicable entry
+        with the highest min_prompt_tokens; price keys absent from an entry
+        inherit the base price.
       properties:
         audio:
           description: Overridden price in USD per audio input token
@@ -1561,6 +1627,18 @@ components:
           type:
             - number
             - 'null'
+        coding_agent_index:
+          description: >-
+            Artificial Analysis Coding Agent Index score, on a 0-100 scale: the
+            model's best across the configurations Artificial Analysis
+            evaluated. Higher is better. Each configuration pairs the model with
+            a coding agent and reasoning effort; the score is the best across
+            them. Null when Artificial Analysis has not published a score for
+            the model.
+          format: double
+          type:
+            - number
+            - 'null'
         coding_index:
           deprecated: true
           description: >-
@@ -1659,8 +1737,8 @@ components:
             - 'null'
         multilingual_index:
           description: >-
-            Artificial Analysis Multilingual Index score, as a fraction from 0
-            to 1: the model's best across the configurations Artificial Analysis
+            Artificial Analysis Multilingual Index score, on a 0-100 scale: the
+            model's best across the configurations Artificial Analysis
             evaluated. Higher is better. Null when Artificial Analysis has not
             published a score for the model.
           format: double
@@ -1702,6 +1780,7 @@ components:
         - openness_index
         - multilingual_index
         - decision_index
+        - coding_agent_index
       type: object
     BadRequestResponseErrorData:
       description: Error data for BadRequestResponse

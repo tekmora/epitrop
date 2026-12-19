@@ -1,0 +1,2 @@
+type: changed
+title: 'The Praetor audit excuses the managed API compatibility job''s 60-minute timeout until 2026-12-14, since the engine template still renders 60 and the workflow is locked to the engine (#436)'
