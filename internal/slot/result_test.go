@@ -480,6 +480,16 @@ func TestResultSchemaBoundsTheClaimFields(t *testing.T) {
 			return "applicability", slices.Repeat([]string{"a"}, n)
 		})
 	})
+	t.Run("validity_domain.member_missing", func(t *testing.T) {
+		members := []string{"quantity", "unit", "min", "max"}
+		for i := 0; i < len(members); i++ {
+			item := map[string]any{"quantity": "q", "unit": "u", "min": 0, "max": 1}
+			delete(item, members[i])
+			if err := schema.Validate(claimDocument(t, "validity_domain", []any{item})); err == nil {
+				t.Fatalf("Validate() accepted a validity range without %s", members[i])
+			}
+		}
+	})
 	t.Run("applicability.newline", func(t *testing.T) {
 		if err := schema.Validate(claimDocument(t, "applicability", []string{"a\nb"})); err == nil {
 			t.Fatal("Validate() accepted an applicability item containing a newline")
