@@ -85,7 +85,7 @@
       "items": { "type": "string", "minLength": 1, "maxLength": 512, "pattern": "^[^\\n]+$" }
     },
     "validity_domain": {
-      "description": "Each input range gives the quantity, its unit and the closed interval from min to max over which the claim was checked. The runner also refuses a range whose min is above its max, and an endpoint written with more than 64 bytes or with an exponent beyond 400 either way; JSON Schema cannot state these.",
+      "description": "Each input range gives the quantity, its unit and the closed interval from min to max over which the claim was checked. The runner also refuses a range whose min is above its max, an endpoint written with more than 64 bytes or with an exponent below -400, and an endpoint beyond the float64 range; JSON Schema cannot state these.",
       "type": "array",
       "minItems": 1,
       "maxItems": 32,

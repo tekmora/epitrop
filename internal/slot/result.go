@@ -52,7 +52,9 @@ const (
 	// MaxRangeNumberBytes bounds how a validity range endpoint is written, in bytes.
 	MaxRangeNumberBytes = 64
 	// MaxRangeExponent bounds the magnitude of a validity range endpoint's exponent. Together
-	// with MaxRangeNumberBytes it keeps the exact comparison of the endpoints small.
+	// with MaxRangeNumberBytes it keeps the exact comparison of the endpoints small. Through
+	// ReadResult only the negative side is reached: a positive exponent above it is beyond
+	// float64, and the decode refuses the result first.
 	MaxRangeExponent = 400
 )
 
