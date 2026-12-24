@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -2082,25 +2081,9 @@ func countEvents(t *testing.T, dir string, typ string) int {
 			t.Errorf("close events root %s: %v", events, err)
 		}
 	}()
-	count := 0
-	err = fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
-			return walkErr
-		}
-		body, err := root.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		if strings.Contains(string(body), `"type":"`+typ+`"`) {
-			count++
-		}
-		return nil
-	})
-	if os.IsNotExist(err) {
-		return 0
-	}
+	count, err := countEventsFS(root.FS(), typ)
 	if err != nil {
-		t.Fatalf("WalkDir(events) = %v, want nil", err)
+		t.Fatalf("countEventsFS(%s) = %v, want nil", events, err)
 	}
 	return count
 }

@@ -1,0 +1,2 @@
+type: changed
+title: 'The CI, container, event log load, platforms, release dry run and schemas workflows also run when a draft pull request is marked ready; `tools/workflowguard` fails for a pull request workflow that leaves the event out'

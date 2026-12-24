@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
 
 permissions:
@@ -138,7 +139,7 @@ jobs:
       # internal/sources/*/testdata/upstream with .spectral.yaml; warnings fail too. The CLI is
       # locked in tools/spectral; the self-test plants a document without info and with a
       # dangling reference and must see both reported.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7.2.0
         with:
           node-version-file: .node-version
           cache: npm
@@ -170,8 +171,8 @@ jobs:
       # Dependency vulnerabilities stay with govulncheck above.
       - name: Install trivy
         env:
-          TRIVY_VERSION: 0.75.0
-          TRIVY_SHA256: c6e65abddb348e25f10549df887045629cf28cc72453cd1c63acb717316b3f3f
+          TRIVY_VERSION: 0.77.0
+          TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
         run: |
           mkdir -p "$RUNNER_TEMP/trivy"
           curl -fsSL --max-time 120 -o "$RUNNER_TEMP/trivy.tar.gz" \
