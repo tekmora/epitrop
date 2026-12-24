@@ -162,6 +162,17 @@ release_watch:
       sources:
         - github: example-org/example-upstream
         - huggingface_org: ExampleOrg
+        # Models by filter instead of every model of an organization. It needs org,
+        # pipeline_tag or both; every other field is optional.
+        - huggingface:
+            pipeline_tag: text-ranking
+            order: trending # or newest, the default
+            max_parameters: 4000000000
+            licenses:
+              - apache-2.0
+              - mit
+            # Least time between two polls; without it every pass polls the source.
+            interval_hours: 168
       sinks:
         - github_issue:
             repo: example-org/example-consumer

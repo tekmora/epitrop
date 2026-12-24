@@ -159,6 +159,9 @@ func DeliverNtfy(ctx context.Context, client *Client, state *State, sink *config
 	url := fmt.Sprintf("%s/%s", client.NtfyBaseURL(), sink.Topic)
 	title := fmt.Sprintf("Upstream release: %s %s", item.SourceName, item.TagOrModel)
 	content := title + "\n\n" + item.URL
+	if len(item.Unknown) > 0 {
+		content += "\n\nunknown: " + strings.Join(item.Unknown, ", ")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(content))
 	if err != nil {
 		return false, fmt.Errorf("build ntfy request: %w", err)

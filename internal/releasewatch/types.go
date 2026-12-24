@@ -27,12 +27,14 @@ var (
 )
 
 type ReleaseItem struct {
-	ID          string
-	SourceType  string
-	SourceName  string
-	TagOrModel  string
-	URL         string
-	Notes       string
+	ID         string
+	SourceType string
+	SourceName string
+	TagOrModel string
+	URL        string
+	Notes      string
+	// Unknown names what a filtered source could not check about the item.
+	Unknown     []string
 	PublishedAt time.Time
 }
 

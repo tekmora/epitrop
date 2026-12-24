@@ -20,7 +20,10 @@ func FetchSource(ctx context.Context, client *Client, src config.ReleaseWatchSou
 	if src.HuggingFaceOrg != "" {
 		return fetchHuggingFaceSource(ctx, client, src.HuggingFaceOrg)
 	}
-	return nil, fmt.Errorf("source specifies neither github nor huggingface_org")
+	if src.HuggingFace != nil {
+		return fetchFilteredModels(ctx, client, src.HuggingFace)
+	}
+	return nil, fmt.Errorf("source specifies none of github, huggingface_org and huggingface")
 }
 
 func fetchGitHubSource(ctx context.Context, client *Client, repo string) ([]ReleaseItem, error) {

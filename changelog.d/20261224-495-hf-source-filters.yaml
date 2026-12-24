@@ -1,0 +1,2 @@
+type: added
+title: 'A `release_watch` source can follow Hugging Face models by filter: `huggingface` takes `org`, `pipeline_tag`, `order` (newest or trending), `max_parameters`, `licenses` and `interval_hours`. A model whose parameter count or license Hugging Face does not state is still reported, with the missing value named unknown (#495)'
