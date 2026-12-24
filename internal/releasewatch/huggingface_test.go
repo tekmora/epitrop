@@ -170,6 +170,31 @@ func TestFilteredSourceReportsUnknowns(t *testing.T) {
 	}
 }
 
+// A repository with only GGUF files has its count in another field, and the limit applies to it.
+func TestFilteredSourceReadsTheGGUFCount(t *testing.T) {
+	gguf := func(id, weights string) string {
+		return fmt.Sprintf(`{"id":%q,"createdAt":"2026-12-01T00:00:00Z","pipeline_tag":"text-ranking","tags":["license:mit"],%s}`, id, weights)
+	}
+	hub := &fakeHub{models: "[" + strings.Join([]string{
+		gguf("a/gguf-large", `"gguf":{"total":1001}`),
+		gguf("a/gguf-fits", `"gguf":{"total":1000}`),
+		gguf("a/both", `"safetensors":{"total":999},"gguf":{"total":1001}`),
+	}, ",") + "]"}
+	svc, stdout := hubService(t, hub, hubConfig(t, rerankSource()))
+	mustPass(t, svc)
+	if len(hub.issues) != 2 {
+		t.Fatalf("filed %d issues, want 2: %s", len(hub.issues), stdout)
+	}
+	for i, want := range []string{"parameters: 999\n", "parameters: 1000 (one GGUF file)\n"} {
+		if !strings.Contains(hub.issues[i].Body, want) {
+			t.Errorf("issue %d = %q, want %q", i, hub.issues[i].Body, want)
+		}
+	}
+	if want := "3 listed, 2 matched (0 with an unknown"; !strings.Contains(stdout.String(), want) {
+		t.Errorf("log = %q, want %q", stdout, want)
+	}
+}
+
 func TestFilteredSourceWithoutLimitsPassesEveryModel(t *testing.T) {
 	hub := &fakeHub{models: "[" + model("a/big", "text-generation", 1<<40, `"license:other"`) + "]"}
 	svc, _ := hubService(t, hub, hubConfig(t, config.HuggingFaceSource{Org: "a"}))
@@ -201,7 +226,7 @@ func TestLicenseAllowed(t *testing.T) {
 }
 
 func TestFilteredSourceQuery(t *testing.T) {
-	expand := []string{"createdAt", "pipeline_tag", "safetensors", "tags"}
+	expand := []string{"createdAt", "gguf", "pipeline_tag", "safetensors", "tags"}
 	cases := []struct {
 		src  config.HuggingFaceSource
 		want url.Values
@@ -277,7 +302,7 @@ func TestFilteredSourceSaysWhenTheListWasFull(t *testing.T) {
 func TestFilteredSourceFailures(t *testing.T) {
 	for name, tc := range map[string]struct{ body, want string }{
 		"not json":  {`<html>`, "parse huggingface models JSON for text-ranking"},
-		"too large": {`["` + strings.Repeat("x", maxSourceResponseBytes) + `"]`, "fetch huggingface models for text-ranking"},
+		"too large": {`["` + strings.Repeat("x", maxFilteredResponseBytes) + `"]`, "fetch huggingface models for text-ranking"},
 	} {
 		src := rerankSource()
 		src.IntervalHours = 24
@@ -432,6 +457,36 @@ func TestSeedStartsTheInterval(t *testing.T) {
 	mustPass(t, svc)
 	if len(hub.queries) != 1 || len(hub.issues) != 0 {
 		t.Errorf("after a seed: %d polls and %d issues, want 1 and 0", len(hub.queries), len(hub.issues))
+	}
+}
+
+func TestFailedSeedDoesNotStartTheInterval(t *testing.T) {
+	src := rerankSource()
+	src.IntervalHours = 24
+	hub := &fakeHub{models: `{`}
+	svc, _ := hubService(t, hub, hubConfig(t, src))
+	if err := svc.Seed(context.Background()); err == nil {
+		t.Fatal("Seed = nil, want the failed source")
+	}
+	hub.models = `[]`
+	mustPass(t, svc)
+	if len(hub.queries) != 2 {
+		t.Errorf("polled %d times, want the pass after a failed seed to poll again", len(hub.queries))
+	}
+}
+
+func TestUnsavedPollTimeFailsThePass(t *testing.T) {
+	src := rerankSource()
+	src.IntervalHours = 24
+	svc, _ := hubService(t, &fakeHub{models: `[]`}, hubConfig(t, src))
+	// A file where the state directory should be fails the save on every platform.
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc.state.stateDir = file
+	if err := svc.RunPass(context.Background()); err == nil || !strings.Contains(err.Error(), "poll-time:hf:text-ranking") {
+		t.Errorf("RunPass = %v, want the unsaved poll time", err)
 	}
 }
 

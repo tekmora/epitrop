@@ -738,7 +738,7 @@
                         },
                         "max_parameters": {
                           "type": "integer",
-                          "description": "Highest parameter count that passes; 0 sets no limit.",
+                          "description": "Highest parameter count that passes; 0 sets no limit. A model whose count Hugging Face does not state passes.",
                           "default": 0,
                           "minimum": 0,
                           "maximum": 9007199254740991

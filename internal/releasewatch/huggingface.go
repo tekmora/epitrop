@@ -17,29 +17,42 @@ import (
 const (
 	// filteredModelsPerPoll is the number of models one poll of a filtered source reads.
 	filteredModelsPerPoll = 100
-	licenseTagPrefix      = "license:"
-	unknownValue          = "unknown"
+	// maxFilteredResponseBytes bounds one poll: 100 models with GGUF data, which holds a chat
+	// template each, came to 1.9 MB at most on 2026-12-24.
+	maxFilteredResponseBytes = 8 * 1024 * 1024
+	licenseTagPrefix         = "license:"
+	unknownValue             = "unknown"
 )
 
 // filteredModelPayload is a model as the list endpoint returns it for the expand fields
-// filteredModelsURL names. The license is read from the tags: expanding cardData returns
-// every model card's metadata, which passes maxSourceResponseBytes for some kinds.
+// filteredModelsURL names. The license is read from the tags, which hold it without every
+// model card's metadata.
 type filteredModelPayload struct {
 	ID          string    `json:"id"`
 	CreatedAt   time.Time `json:"createdAt"`
 	PipelineTag string    `json:"pipeline_tag"`
 	Tags        []string  `json:"tags"`
-	Safetensors *struct {
-		Total int64 `json:"total"`
-	} `json:"safetensors"`
+	Safetensors *weights  `json:"safetensors"`
+	GGUF        *weights  `json:"gguf"`
 }
 
-// parameters returns the parameter count, or 0 when Hugging Face does not know it.
+// weights is what Hugging Face read from the model's files of one format.
+type weights struct {
+	Total int64 `json:"total"`
+}
+
+func (w *weights) known() bool { return w != nil && w.Total > 0 }
+
+// parameters returns the parameter count, or 0 when Hugging Face does not state it. A
+// repository without safetensors has the count of its GGUF file.
 func (m filteredModelPayload) parameters() int64 {
-	if m.Safetensors == nil || m.Safetensors.Total < 0 {
-		return 0
+	switch {
+	case m.Safetensors.known():
+		return m.Safetensors.Total
+	case m.GGUF.known():
+		return m.GGUF.Total
 	}
-	return m.Safetensors.Total
+	return 0
 }
 
 // licenses returns the license ids of the model, none when its license is unknown.
@@ -109,6 +122,10 @@ func modelFacts(m filteredModelPayload) string {
 	}
 	if n := m.parameters(); n > 0 {
 		parameters = strconv.FormatInt(n, 10)
+		if !m.Safetensors.known() {
+			// Hugging Face reads one GGUF file, which can be a small companion of the model.
+			parameters += " (one GGUF file)"
+		}
 	}
 	if license == "" {
 		license = unknownValue
@@ -121,7 +138,7 @@ func filteredModelsURL(base string, src *config.HuggingFaceSource) string {
 		"sort":      {"createdAt"},
 		"direction": {"-1"},
 		"limit":     {strconv.Itoa(filteredModelsPerPoll)},
-		"expand[]":  {"createdAt", "pipeline_tag", "safetensors", "tags"},
+		"expand[]":  {"createdAt", "gguf", "pipeline_tag", "safetensors", "tags"},
 	}
 	if src.Order == config.HuggingFaceOrderTrending {
 		q.Set("sort", "trendingScore")
@@ -141,7 +158,7 @@ func fetchFilteredModels(ctx context.Context, client *Client, src *config.Huggin
 	if err != nil {
 		return nil, fmt.Errorf("build huggingface models request for %s: %w", name, err)
 	}
-	status, _, body, err := client.DoRequest(ctx, req, 30*time.Second, maxSourceResponseBytes)
+	status, _, body, err := client.DoRequest(ctx, req, 30*time.Second, maxFilteredResponseBytes)
 	if err != nil {
 		return nil, fmt.Errorf("fetch huggingface models for %s: %w", name, err)
 	}
