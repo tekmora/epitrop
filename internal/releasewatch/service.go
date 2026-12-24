@@ -205,57 +205,69 @@ func (s *Service) recordPoll(routeName string, src config.ReleaseWatchSource, no
 }
 
 func (s *Service) processSourceItems(ctx context.Context, route config.ReleaseWatchRoute, items []ReleaseItem, tally *passTally, maxActions int) error {
-	unseen := s.filterAndOrderUnseen(route.Name, items)
-	tally.newItems += len(unseen)
-	perCap := s.cfg.ReleaseWatch.PerSourceCap
-	if perCap <= 0 {
-		perCap = config.DefaultPerSourceCap
-	}
-	if len(unseen) > perCap {
-		for i := perCap; i < len(unseen); i++ {
-			s.client.Logf("release-watch: deferred %s (cap)\n", unseen[i].ID)
-		}
-		tally.deferred += len(unseen) - perCap
-		unseen = unseen[:perCap]
-	}
-
-	for i := 0; i < len(unseen); i++ {
-		item := unseen[i]
-		if tally.filed >= maxActions {
+	todo, unseen := s.itemsToDeliver(route.Name, items)
+	tally.newItems += unseen
+	perCap := s.perSourceCap()
+	used := 0
+	failures := sinkFailures{count: make(map[string]int, len(route.Sinks)), limit: perCap}
+	for i := 0; i < len(todo); i++ {
+		item := todo[i]
+		isNew := i < unseen
+		if used >= perCap || tally.filed >= maxActions || (!isNew && !s.canRetry(route, item, failures)) {
 			s.client.Logf("release-watch: deferred %s (cap)\n", item.ID)
 			tally.deferred++
 			continue
 		}
-		filed, err := s.deliverItem(ctx, route, item)
-		if err != nil {
-			if errors.Is(err, ErrThrottled) {
-				return ErrThrottled
-			}
-			s.client.Logf("release-watch: delivery %s failed: %v\n", item.ID, err)
-			tally.failed = append(tally.failed, fmt.Sprintf("delivery:%s", item.ID))
-			continue
+		filed, err := s.deliverItem(ctx, route, item, failures)
+		if isNew || filed || err == nil {
+			used++
 		}
-		if filed {
-			tally.filed++
+		if err = s.tallyDelivery(tally, item, filed, err); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// filterAndOrderUnseen returns the items to deliver, oldest first: those not seen yet and
-// those only some sinks of the route have.
-func (s *Service) filterAndOrderUnseen(routeName string, items []ReleaseItem) []ReleaseItem {
+// tallyDelivery counts one delivery and logs its failure. It returns only an error that ends
+// the pass.
+func (s *Service) tallyDelivery(tally *passTally, item ReleaseItem, filed bool, err error) error {
+	if filed {
+		tally.filed++
+	}
+	if errors.Is(err, ErrThrottled) {
+		return ErrThrottled
+	}
+	if err != nil {
+		s.client.Logf("release-watch: delivery %s failed: %v\n", item.ID, err)
+		tally.failed = append(tally.failed, fmt.Sprintf("delivery:%s", item.ID))
+	}
+	return nil
+}
+
+func (s *Service) perSourceCap() int {
+	if limit := s.cfg.ReleaseWatch.PerSourceCap; limit > 0 {
+		return limit
+	}
+	return config.DefaultPerSourceCap
+}
+
+// itemsToDeliver returns the items to deliver and how many of them are new. New items come
+// first, so a sink that stays down does not use up the per-source cap of the others; then
+// the items only some sinks of the route have. Each group runs from the end of the list to its
+// start: oldest first, or most trending first for a source in that order.
+func (s *Service) itemsToDeliver(routeName string, items []ReleaseItem) ([]ReleaseItem, int) {
 	unseen := make([]ReleaseItem, 0, len(items))
-	for i := 0; i < len(items); i++ {
-		if !s.state.Has(items[i].ID) || s.state.Pending(items[i].ID, routeName) != nil {
+	var half []ReleaseItem
+	for i := len(items) - 1; i >= 0; i-- {
+		switch {
+		case !s.state.Has(items[i].ID):
 			unseen = append(unseen, items[i])
+		case s.state.Pending(items[i].ID, routeName) != nil:
+			half = append(half, items[i])
 		}
 	}
-	// Items arrive newest first from API; reverse to oldest first
-	for i, j := 0, len(unseen)-1; i < j; i, j = i+1, j-1 {
-		unseen[i], unseen[j] = unseen[j], unseen[i]
-	}
-	return unseen
+	return append(unseen, half...), len(unseen)
 }
 
 func (s *Service) Seed(ctx context.Context) error {

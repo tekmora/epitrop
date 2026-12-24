@@ -4,8 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -127,17 +131,234 @@ func TestUnsavedDeliveryIsNotRepeated(t *testing.T) {
 	twoSinks(cfg, false)
 	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
 	svc, _ := hubService(t, hub, cfg)
-	file := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	hub.onPush = func() { svc.state.stateDir = file }
-	if err := svc.RunPass(context.Background()); err == nil {
-		t.Fatal("RunPass passed, want the failed save")
+	broken := unwritableDir(t)
+	hub.onPush = func() { svc.state.stateDir = broken }
+	if err := svc.RunPass(context.Background()); !strings.Contains(fmt.Sprint(err), "delivery:hf:a/m") {
+		t.Fatalf("RunPass = %v, want the failed save", err)
 	}
 	mustPass(t, svc)
 	if len(hub.pushes) != 1 {
 		t.Errorf("%d pushes, want 1", len(hub.pushes))
+	}
+}
+
+// An issue that exists already and a failed save leave the item open for the other sink.
+func TestUnsavedExistingIssueKeepsTheOtherSinkOpen(t *testing.T) {
+	cfg := hubConfig(t, rerankSource())
+	twoSinks(cfg, false)
+	hub := &fakeHub{
+		models: "[" + model("a/m", "text-ranking", 1, apache) + "]",
+		listed: `[{"number":1,"body":"<!-- release-watch: hf:a/m -->"}]`,
+	}
+	svc, _ := hubService(t, hub, cfg)
+	svc.state.stateDir = unwritableDir(t)
+	if err := svc.RunPass(context.Background()); !strings.Contains(fmt.Sprint(err), "delivery:hf:a/m") {
+		t.Fatalf("RunPass = %v, want the failed save", err)
+	}
+	svc.state.stateDir = cfg.ReleaseWatch.StateDir
+	mustPass(t, svc)
+	if len(hub.issues) != 0 || len(hub.pushes) != 1 {
+		t.Errorf("%d issues and %d pushes, want 0 and 1", len(hub.issues), len(hub.pushes))
+	}
+}
+
+// unwritableDir is a file where a state directory should be: every save fails on every platform.
+func unwritableDir(t *testing.T) string {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+// A sink that stays down does not keep new items from the sink that works, whichever of the
+// two the route names first.
+func TestDownSinkDoesNotHoldUpTheOthers(t *testing.T) {
+	for _, ntfyFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ntfy first %t", ntfyFirst), func(t *testing.T) { checkDownSink(t, ntfyFirst) })
+	}
+}
+
+func checkDownSink(t *testing.T, ntfyFirst bool) {
+	t.Helper()
+	cfg := hubConfig(t, rerankSource())
+	twoSinks(cfg, ntfyFirst)
+	older := []string{model("a/3", "text-ranking", 1, apache), model("a/2", "text-ranking", 1, apache), model("a/1", "text-ranking", 1, apache)}
+	newer := []string{model("a/6", "text-ranking", 1, apache), model("a/5", "text-ranking", 1, apache), model("a/4", "text-ranking", 1, apache)}
+	hub := &fakeHub{models: "[" + strings.Join(older, ",") + "]", failIssues: true}
+	svc, stdout := hubService(t, hub, cfg)
+	if err := svc.RunPass(context.Background()); err == nil {
+		t.Fatal("RunPass passed, want the failed issues")
+	}
+	if !strings.Contains(stdout.String(), "releases 3 new, 3 filed, 0 deferred") {
+		t.Errorf("log = %s, want what the working sink took counted as filed", stdout)
+	}
+	hub.models = "[" + strings.Join(append(newer, older...), ",") + "]"
+	if err := svc.RunPass(context.Background()); err == nil {
+		t.Fatal("RunPass passed, want the failed issues")
+	}
+	if len(hub.pushes) != 6 {
+		t.Errorf("%d pushes, want 6: %q", len(hub.pushes), hub.pushes)
+	}
+	hub.failIssues = false
+	stdout.Reset()
+	mustPass(t, svc)
+	mustPass(t, svc)
+	if len(hub.issues) != 6 || len(hub.pushes) != 6 {
+		t.Errorf("%d issues and %d pushes, want 6 each", len(hub.issues), len(hub.pushes))
+	}
+	if !strings.Contains(stdout.String(), "releases 0 new, 3 filed, 3 deferred") {
+		t.Errorf("log = %s, want retried items not counted as new", stdout)
+	}
+}
+
+// The rate-limit throttle of one sink neither keeps an item from the other sink nor hides
+// that the other sink failed.
+func TestThrottledSinkBesideAnother(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		ntfyFirst, failPushes bool
+	}{
+		{"works, throttled first", false, false},
+		{"works, throttled last", true, false},
+		{"down, throttled first", false, true},
+		{"down, throttled last", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkThrottledSink(t, tc.ntfyFirst, tc.failPushes) })
+	}
+}
+
+func checkThrottledSink(t *testing.T, ntfyFirst, failPushes bool) {
+	t.Helper()
+	cfg := hubConfig(t, rerankSource())
+	twoSinks(cfg, ntfyFirst)
+	models := "[" + model("a/2", "text-ranking", 1, apache) + "," + model("a/1", "text-ranking", 1, apache) + "]"
+	hub := &fakeHub{models: models, remaining: "1", failPushes: failPushes}
+	svc, stdout := hubService(t, hub, cfg)
+	// The throttle covers the address of GitHub, so ntfy needs its own.
+	ntfy := httptest.NewServer(hub)
+	t.Cleanup(ntfy.Close)
+	base, err := url.Parse(ntfy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.client.ntfyBaseURL = base
+	err = svc.RunPass(context.Background())
+	if named := strings.Contains(fmt.Sprint(err), "delivery:hf:a/1, delivery:hf:a/2"); named != failPushes {
+		t.Errorf("RunPass = %v, want both failed deliveries named: %t\n%s", err, failPushes, stdout)
+	}
+	if !failPushes && (len(hub.pushes) != 2 || !strings.Contains(stdout.String(), "2 new, 2 filed")) {
+		t.Errorf("%d pushes beside a throttled sink, log = %s, want 2 pushed and counted", len(hub.pushes), stdout)
+	}
+	hub.remaining, hub.failPushes = "", false
+	mustPass(t, svc)
+	if len(hub.issues) != 2 || len(hub.pushes) != 2 {
+		t.Errorf("%d issues and %d pushes, want 2 each", len(hub.issues), len(hub.pushes))
+	}
+}
+
+// Two sinks that are down leave the item new; no sink is recorded as having it.
+func TestAllSinksDownLeavesTheItemNew(t *testing.T) {
+	cfg := hubConfig(t, rerankSource())
+	twoSinks(cfg, false)
+	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]", failIssues: true, failPushes: true}
+	svc, stdout := hubService(t, hub, cfg)
+	if err := svc.RunPass(context.Background()); err == nil {
+		t.Fatal("RunPass passed, want the failed delivery")
+	}
+	for _, cause := range []string{"create issue in owner/consumer returned HTTP 500", "returned HTTP 502"} {
+		if !strings.Contains(stdout.String(), cause) {
+			t.Errorf("log = %s, want the cause of each sink: %s", stdout, cause)
+		}
+	}
+	hub.failIssues, hub.failPushes = false, false
+	mustPass(t, svc)
+	if state := seenFile(t, cfg); len(hub.issues) != 1 || len(hub.pushes) != 1 || strings.Contains(state, `"pending"`) {
+		t.Errorf("%d issues, %d pushes, state = %s, want one each and nothing pending", len(hub.issues), len(hub.pushes), state)
+	}
+}
+
+func TestOpenSinks(t *testing.T) {
+	issue := func(repo string, labels ...string) config.ReleaseWatchSink {
+		return config.ReleaseWatchSink{GitHubIssue: &config.GitHubIssueSink{Repo: repo, Labels: labels}}
+	}
+	ntfy := func(topic string, priority int) config.ReleaseWatchSink {
+		return config.ReleaseWatchSink{Ntfy: &config.NtfySink{Topic: topic, Priority: priority}}
+	}
+	type sinks = []config.ReleaseWatchSink
+	cases := []struct {
+		name     string
+		before   sinks
+		done     []int // the sinks of before that have the item
+		now      sinks
+		wantOpen []int // the sinks of now that are still open
+	}{
+		{"none done", sinks{issue("o/a"), ntfy("t", 3)}, nil, sinks{issue("o/a"), ntfy("t", 3)}, []int{0, 1}},
+		{"another repository", sinks{issue("o/a", "x"), issue("o/b", "x")}, []int{0}, sinks{issue("o/a", "x"), issue("o/b", "x")}, []int{1}},
+		{"another topic", sinks{ntfy("t", 3), ntfy("u", 3)}, []int{1}, sinks{ntfy("t", 3), ntfy("u", 3)}, []int{0}},
+		{"repository replaced", sinks{issue("o/a")}, []int{0}, sinks{issue("o/b")}, []int{0}},
+		{"topic replaced", sinks{ntfy("t", 3)}, []int{0}, sinks{ntfy("u", 3)}, []int{0}},
+		{"changed labels", sinks{issue("o/a", "x")}, []int{0}, sinks{issue("o/a", "y"), ntfy("t", 3)}, []int{1}},
+		{"one topic twice, first done", sinks{ntfy("t", 3), ntfy("t", 5)}, []int{0}, sinks{ntfy("t", 3), ntfy("t", 5)}, []int{1}},
+		{"one topic twice, second done", sinks{ntfy("t", 3), ntfy("t", 5)}, []int{1}, sinks{ntfy("t", 3), ntfy("t", 5)}, []int{0}},
+		{"one repository three times", sinks{issue("o/a", "x"), issue("o/a", "y"), issue("o/a", "z")}, []int{0, 2}, sinks{issue("o/a", "x"), issue("o/a", "y"), issue("o/a", "z")}, []int{1}},
+		{"all done", sinks{issue("o/a"), ntfy("t", 3)}, []int{0, 1}, sinks{issue("o/a"), ntfy("t", 3)}, nil},
+	}
+	for _, tc := range cases {
+		all := openSinks(tc.before, nil)
+		var done []string
+		for _, i := range tc.done {
+			done = append(done, all[i].key)
+		}
+		var got, want sinks
+		for _, o := range openSinks(tc.now, done) {
+			got = append(got, o.sink)
+		}
+		for _, i := range tc.wantOpen {
+			want = append(want, tc.now[i])
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: open = %+v, want %+v", tc.name, got, want)
+		}
+	}
+}
+
+// Two sinks with one topic each get the item once, whichever of them failed first.
+func TestTwoSinksWithOneTopic(t *testing.T) {
+	for _, failing := range []string{"5", "3"} {
+		cfg := hubConfig(t, rerankSource())
+		cfg.ReleaseWatch.Routes[0].Sinks = []config.ReleaseWatchSink{
+			{Ntfy: &config.NtfySink{Topic: "topic", Priority: 5}},
+			{Ntfy: &config.NtfySink{Topic: "topic", Priority: 3}},
+		}
+		svc, _ := hubService(t, &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}, cfg)
+		down := failing
+		var got []string
+		ntfy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			priority := r.Header.Get("Priority")
+			if priority == down {
+				http.Error(w, "down", http.StatusBadGateway)
+				return
+			}
+			got = append(got, priority)
+		}))
+		t.Cleanup(ntfy.Close)
+		base, err := url.Parse(ntfy.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.client.ntfyBaseURL = base
+		if err = svc.RunPass(context.Background()); err == nil {
+			t.Errorf("priority %s down: RunPass = nil, want the failed delivery", failing)
+		}
+		down = ""
+		mustPass(t, svc)
+		mustPass(t, svc)
+		slices.Sort(got)
+		if !slices.Equal(got, []string{"3", "5"}) {
+			t.Errorf("priority %s down first: delivered priorities %v, want 3 and 5 once each", failing, got)
+		}
 	}
 }
 

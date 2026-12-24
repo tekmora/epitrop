@@ -4,17 +4,45 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"slices"
-	"strings"
+	"strconv"
 
 	"github.com/tekmora/epitrop/internal/config"
 )
 
-// deliverItem delivers the item to every sink of the route that does not have it yet and
-// reports whether it filed anything. The first sink that takes the item marks it seen, so
-// until the last one has it the state holds which sinks are done; each delivery saves both
-// together. A failure leaves the rest to the next pass.
-func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRoute, item ReleaseItem) (bool, error) {
+// errUnsaved is the cause of a delivery whose sink has the item while the state file does
+// not say so.
+var errUnsaved = errors.New("sink has the item, but the seen-set was not saved")
+
+// markDelivered saves that a sink has the item.
+func markDelivered(state *State, id string) error {
+	state.MarkSeen(id)
+	if err := state.Save(); err != nil {
+		return fmt.Errorf("%w: %w", errUnsaved, err)
+	}
+	return nil
+}
+
+// sinkFailures counts the failed deliveries of one source in one pass by the key of the sink.
+// A sink that failed limit times gets nothing more of that source in the pass. A retry that
+// fails at every sink uses up no room under the caps, so this is what bounds those.
+type sinkFailures struct {
+	count map[string]int
+	limit int
+}
+
+func (f sinkFailures) spent(sink openSink) bool {
+	return f.count[sink.key] >= f.limit
+}
+
+// deliverItem delivers the item to every sink of the route that does not have it yet and has
+// failures left. It reports whether it filed anything, also when a sink failed. The first sink
+// that takes the item marks it seen, so until every sink has it the state holds which ones are
+// done; each delivery saves both together. A sink that fails is left to a later pass and does
+// not keep the item from the sinks after it.
+func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRoute, item ReleaseItem, failures sinkFailures) (bool, error) {
 	done := s.state.Pending(item.ID, route.Name)
 	open := openSinks(route.Sinks, done)
 	if len(open) == 0 {
@@ -22,43 +50,87 @@ func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRout
 		s.state.SetPending(item.ID, route.Name, nil)
 		return false, s.state.Save()
 	}
-	anyFiled := false
+	anyFiled, missed := false, false
+	var failed error
 	for i := 0; i < len(open); i++ {
-		next := append(slices.Clone(done), sinkKey(open[i]))
-		if i == len(open)-1 {
+		if failures.spent(open[i]) {
+			missed = true
+			continue
+		}
+		next := append(slices.Clone(done), open[i].key)
+		if i == len(open)-1 && !missed {
 			next = nil
 		}
 		s.state.SetPending(item.ID, route.Name, next)
-		filed, err := s.deliverToSink(ctx, open[i], item)
+		filed, err := s.deliverToSink(ctx, open[i].sink, item)
+		anyFiled = anyFiled || filed
+		if errors.Is(err, errUnsaved) {
+			// The sink has the item and is not sent it again only because saving failed.
+			return anyFiled, joinFailure(failed, err)
+		}
 		if err != nil {
-			// A sink that has the item and only failed to save is not sent it again.
-			if !filed {
-				s.state.SetPending(item.ID, route.Name, done)
-			}
-			return false, err
+			missed = true
+			failures.count[open[i].key]++
+			s.state.SetPending(item.ID, route.Name, done)
+			failed = joinFailure(failed, err)
+			continue
 		}
 		done = next
-		anyFiled = anyFiled || filed
 	}
-	return anyFiled, nil
+	return anyFiled, failed
 }
 
-// openSinks returns the sinks whose key is not in done.
-func openSinks(sinks []config.ReleaseWatchSink, done []string) []config.ReleaseWatchSink {
-	open := make([]config.ReleaseWatchSink, 0, len(sinks))
+// canRetry reports whether a half delivered item is worth another delivery in this pass: one
+// of the sinks it is open for has failures left. An item with no open sink only has its record
+// removed.
+func (s *Service) canRetry(route config.ReleaseWatchRoute, item ReleaseItem, failures sinkFailures) bool {
+	open := openSinks(route.Sinks, s.state.Pending(item.ID, route.Name))
+	return len(open) == 0 || slices.ContainsFunc(open, func(o openSink) bool { return !failures.spent(o) })
+}
+
+// joinFailure adds the failure of one sink to those before it. A throttle ends the pass
+// without failing it, so it gives way to any other cause; otherwise it would hide that one.
+func joinFailure(failed, err error) error {
+	if failed == nil || errors.Is(failed, ErrThrottled) {
+		return err
+	}
+	if errors.Is(err, ErrThrottled) {
+		return failed
+	}
+	return errors.Join(failed, err)
+}
+
+// openSink is a sink that does not have the item yet and its name in the state.
+type openSink struct {
+	sink config.ReleaseWatchSink
+	key  string
+}
+
+// openSinks returns the sinks that are not in done. Sinks with one target are told apart by
+// their place among each other: the second has the key of the first with #2 added. Removing or
+// swapping such sinks while a delivery is open can send the item to that target twice.
+func openSinks(sinks []config.ReleaseWatchSink, done []string) []openSink {
+	open := make([]openSink, 0, len(sinks))
+	count := make(map[string]int, len(sinks))
 	for i := 0; i < len(sinks); i++ {
-		if !slices.Contains(done, sinkKey(sinks[i])) {
-			open = append(open, sinks[i])
+		key := sinkTarget(sinks[i])
+		count[key]++
+		if n := count[key]; n > 1 {
+			key += "#" + strconv.Itoa(n)
+		}
+		if !slices.Contains(done, key) {
+			open = append(open, openSink{sink: sinks[i], key: key})
 		}
 	}
 	return open
 }
 
-// sinkKey names a sink in the state. A topic is all a reader needs to read its
-// notifications, so the key holds only its hash.
-func sinkKey(sink config.ReleaseWatchSink) string {
+// sinkTarget names where a sink delivers to. A topic is all a reader needs to read its
+// notifications, so the key holds only its hash. Labels and priority are left out: changing
+// them does not make another sink.
+func sinkTarget(sink config.ReleaseWatchSink) string {
 	if sink.GitHubIssue != nil {
-		return "github_issue:" + sink.GitHubIssue.Repo + " " + strings.Join(sink.GitHubIssue.Labels, ",")
+		return "github_issue:" + sink.GitHubIssue.Repo
 	}
 	if sink.Ntfy != nil {
 		sum := sha256.Sum256([]byte(sink.Ntfy.Topic))
@@ -68,7 +140,7 @@ func sinkKey(sink config.ReleaseWatchSink) string {
 }
 
 // deliverToSink delivers the item to the one sink kind the entry names and reports whether
-// it filed anything, also when saving that failed.
+// it filed anything.
 func (s *Service) deliverToSink(ctx context.Context, sink config.ReleaseWatchSink, item ReleaseItem) (bool, error) {
 	if sink.GitHubIssue != nil {
 		return DeliverGitHubIssue(ctx, s.client, s.state, sink.GitHubIssue, item)

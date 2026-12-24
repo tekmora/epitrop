@@ -2,6 +2,7 @@ package releasewatch
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -21,6 +22,8 @@ type fakeHub struct {
 	models     string
 	failIssues bool
 	failPushes bool
+	// listed is the answer to the issue search; empty is no issue.
+	listed string
 	// onPush runs after a push was taken, when set.
 	onPush func()
 	// remaining is the rate limit left that the answer to a filed issue names; empty names none.
@@ -37,7 +40,7 @@ func (h *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.queries = append(h.queries, r.URL.Query())
 		testWrite(w, h.models)
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues"):
-		testWrite(w, `[]`)
+		testWrite(w, cmp.Or(h.listed, "[]"))
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues"):
 		h.createIssue(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/topic":
@@ -309,6 +312,8 @@ func TestFilteredSourceSaysWhenTheListWasFull(t *testing.T) {
 func TestFilteredSourceFailures(t *testing.T) {
 	for name, tc := range map[string]struct{ body, want string }{
 		"not json":  {`<html>`, "parse huggingface models JSON for text-ranking"},
+		"null":      {"null", "huggingface models for text-ranking: the answer is not a list"},
+		"no id":     {"[" + model("a/m", "text-ranking", 1, apache) + "," + model("", "text-ranking", 1, apache) + "]", "huggingface models for text-ranking: entry 2 has no id"},
 		"too large": {`["` + strings.Repeat("x", maxFilteredResponseBytes) + `"]`, "fetch huggingface models for text-ranking"},
 	} {
 		src := rerankSource()
@@ -326,6 +331,16 @@ func TestFilteredSourceFailures(t *testing.T) {
 		if len(hub.queries) != 2 {
 			t.Errorf("%s: polled %d times in 2 passes, want 2: a failed poll does not start the interval", name, len(hub.queries))
 		}
+	}
+}
+
+// The largest answer seen was 1.9 MB; one of four times that size is still read.
+func TestFilteredSourceReadsALargeAnswer(t *testing.T) {
+	hub := &fakeHub{models: "[" + strings.Repeat(" ", 7_600_000) + model("a/m", "text-ranking", 1, apache) + "]"}
+	svc, _ := hubService(t, hub, hubConfig(t, rerankSource()))
+	mustPass(t, svc)
+	if len(hub.issues) != 1 {
+		t.Errorf("%d issues, want 1", len(hub.issues))
 	}
 }
 
@@ -379,7 +394,8 @@ func TestUnfilteredOrgSourceIsUnchanged(t *testing.T) {
 	}
 }
 
-// The seen-set covers every route, so a model two routes match is filed by the first alone.
+// The seen-set covers every route, so a model two routes match is filed only by the first
+// route that delivers it.
 func TestOverlappingRoutesFileAModelOnce(t *testing.T) {
 	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
 	cfg := hubConfig(t, rerankSource())

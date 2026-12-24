@@ -46,9 +46,8 @@ func DeliverGitHubIssue(ctx context.Context, client *Client, state *State, sink 
 		return false, wrapMissingTokenError(err, sink.Repo, client.GitHubToken())
 	}
 	if found {
-		state.MarkSeen(item.ID)
-		if saveErr := state.Save(); saveErr != nil {
-			return false, saveErr
+		if err = markDelivered(state, item.ID); err != nil {
+			return false, err
 		}
 		client.Logf("release-watch: already filed %s in %s\n", item.ID, sink.Repo)
 		return false, nil
@@ -72,8 +71,7 @@ func DeliverGitHubIssue(ctx context.Context, client *Client, state *State, sink 
 		return false, err
 	}
 
-	state.MarkSeen(item.ID)
-	if err = state.Save(); err != nil {
+	if err = markDelivered(state, item.ID); err != nil {
 		return true, err
 	}
 	client.Logf("release-watch: filed %s#%d for %s\n", sink.Repo, num, item.ID)
@@ -180,8 +178,7 @@ func DeliverNtfy(ctx context.Context, client *Client, state *State, sink *config
 		return false, fmt.Errorf("ntfy post to %s returned HTTP %d", sink.Topic, status)
 	}
 
-	state.MarkSeen(item.ID)
-	if err = state.Save(); err != nil {
+	if err = markDelivered(state, item.ID); err != nil {
 		return true, err
 	}
 	return true, nil

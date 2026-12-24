@@ -169,10 +169,17 @@ func fetchFilteredModels(ctx context.Context, client *Client, src *config.Huggin
 	if err = json.Unmarshal(body, &models); err != nil {
 		return nil, fmt.Errorf("parse huggingface models JSON for %s: %w", name, err)
 	}
+	if models == nil {
+		// A JSON null; an empty list is a list without models.
+		return nil, fmt.Errorf("huggingface models for %s: the answer is not a list", name)
+	}
 
 	var tally filterTally
 	items := make([]ReleaseItem, 0, len(models))
 	for i := 0; i < len(models); i++ {
+		if models[i].ID == "" {
+			return nil, fmt.Errorf("huggingface models for %s: entry %d has no id", name, i+1)
+		}
 		if tally.admit(src, models[i]) {
 			items = append(items, filteredModelItem(name, models[i]))
 		}

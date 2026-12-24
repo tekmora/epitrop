@@ -1,2 +1,2 @@
 type: fixed
-title: 'A release watch route with several sinks delivers a release to the sink that failed on the next pass. Before, the first sink that took it marked it seen and the failed one never got it (#495)'
+title: 'A release watch route with several sinks delivers a release to a sink that failed again on later passes, as long as the release is still listed upstream and `watch seed` has not marked it, and a sink that fails no longer stops delivery to the others. Before, the first sink that took it marked it seen and the failed one never got it (#495)'
