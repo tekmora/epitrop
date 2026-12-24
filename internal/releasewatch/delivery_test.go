@@ -213,8 +213,9 @@ func checkDownSink(t *testing.T, ntfyFirst bool) {
 	}
 }
 
-// The rate-limit throttle of one sink neither keeps an item from the other sink nor hides
-// that the other sink failed.
+// The rate-limit throttle of one sink does not keep the item at hand from the other sink. It
+// ends the pass after that item, so the third one waits for a later pass, unless the other sink
+// failed: then the pass goes on and names the failures.
 func TestThrottledSinkBesideAnother(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string
@@ -233,8 +234,11 @@ func checkThrottledSink(t *testing.T, ntfyFirst, failPushes bool) {
 	t.Helper()
 	cfg := hubConfig(t, rerankSource())
 	twoSinks(cfg, ntfyFirst)
-	models := "[" + model("a/2", "text-ranking", 1, apache) + "," + model("a/1", "text-ranking", 1, apache) + "]"
-	hub := &fakeHub{models: models, remaining: "1", failPushes: failPushes}
+	models := make([]string, 0, 3)
+	for _, id := range []string{"a/3", "a/2", "a/1"} {
+		models = append(models, model(id, "text-ranking", 1, apache))
+	}
+	hub := &fakeHub{models: "[" + strings.Join(models, ",") + "]", remaining: "1", failPushes: failPushes}
 	svc, stdout := hubService(t, hub, cfg)
 	// The throttle covers the address of GitHub, so ntfy needs its own.
 	ntfy := httptest.NewServer(hub)
@@ -245,16 +249,16 @@ func checkThrottledSink(t *testing.T, ntfyFirst, failPushes bool) {
 	}
 	svc.client.ntfyBaseURL = base
 	err = svc.RunPass(context.Background())
-	if named := strings.Contains(fmt.Sprint(err), "delivery:hf:a/1, delivery:hf:a/2"); named != failPushes {
-		t.Errorf("RunPass = %v, want both failed deliveries named: %t\n%s", err, failPushes, stdout)
+	if named := strings.Contains(fmt.Sprint(err), "delivery:hf:a/1, delivery:hf:a/2, delivery:hf:a/3"); named != failPushes {
+		t.Errorf("RunPass = %v, want all failed deliveries named: %t\n%s", err, failPushes, stdout)
 	}
-	if !failPushes && (len(hub.pushes) != 2 || !strings.Contains(stdout.String(), "2 new, 2 filed")) {
-		t.Errorf("%d pushes beside a throttled sink, log = %s, want 2 pushed and counted", len(hub.pushes), stdout)
+	if !failPushes && (len(hub.pushes) != 2 || !strings.Contains(stdout.String(), "3 new, 2 filed")) {
+		t.Errorf("%d pushes beside a throttled sink, log = %s, want 2 of 3 pushed and counted", len(hub.pushes), stdout)
 	}
 	hub.remaining, hub.failPushes = "", false
 	mustPass(t, svc)
-	if len(hub.issues) != 2 || len(hub.pushes) != 2 {
-		t.Errorf("%d issues and %d pushes, want 2 each", len(hub.issues), len(hub.pushes))
+	if len(hub.issues) != 3 || len(hub.pushes) != 3 {
+		t.Errorf("%d issues and %d pushes, want 3 each", len(hub.issues), len(hub.pushes))
 	}
 }
 
