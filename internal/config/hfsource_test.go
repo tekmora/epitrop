@@ -88,23 +88,29 @@ func TestHuggingFaceSourceLimits(t *testing.T) {
 		{"interval_hours", HuggingFaceSource{IntervalHours: 0}, HuggingFaceSource{IntervalHours: -1}},
 	}
 	for _, tc := range cases {
-		for _, src := range []*HuggingFaceSource{&tc.last, &tc.tooMuch} {
-			src.Org, src.Order = "o", HuggingFaceOrderNewest
-			data, err := json.Marshal(src)
+		for check, err := range limitErrors(t, tc.last) {
 			if err != nil {
-				t.Fatal(err)
+				t.Errorf("%s of the last %s = %v, want nil", check, tc.field, err)
 			}
-			_, loadErr := loadSource(t, fmt.Sprintf(`{"huggingface": %s}`, data))
-			for check, err := range map[string]error{"Load": loadErr, "Go check": validateHuggingFaceSource(src)} {
-				if src == &tc.last && err != nil {
-					t.Errorf("%s of the last %s = %v, want nil", check, tc.field, err)
-				}
-				if src == &tc.tooMuch && !strings.Contains(fmt.Sprint(err), tc.field) {
-					t.Errorf("%s past the last %s = %v, want an error naming it", check, tc.field, err)
-				}
+		}
+		for check, err := range limitErrors(t, tc.tooMuch) {
+			if !strings.Contains(fmt.Sprint(err), tc.field) {
+				t.Errorf("%s past the last %s = %v, want an error naming it", check, tc.field, err)
 			}
 		}
 	}
+}
+
+// limitErrors gives what Load, with its schema, and the Go check alone say about src.
+func limitErrors(t *testing.T, src HuggingFaceSource) map[string]error {
+	t.Helper()
+	src.Org, src.Order = "o", HuggingFaceOrderNewest
+	data, err := json.Marshal(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, loadErr := loadSource(t, fmt.Sprintf(`{"huggingface": %s}`, data))
+	return map[string]error{"Load": loadErr, "Go check": validateHuggingFaceSource(&src)}
 }
 
 // The schema refuses these first; the Go check holds for a config built in code.
