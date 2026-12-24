@@ -25,6 +25,9 @@ type SeenFile struct {
 	// Polled holds when a source with an interval was last polled to the end. A binary that
 	// does not know it drops it, which costs one early poll, so the version stays the same.
 	Polled map[string]string `json:"polled,omitempty"`
+	// Pending holds, for an item only some sinks of a route have, the sinks that have it, by
+	// item and route. A binary that does not know it drops it and does not try the others.
+	Pending map[string]map[string][]string `json:"pending,omitempty"`
 }
 
 type State struct {
@@ -32,17 +35,23 @@ type State struct {
 	stateDir string
 	seen     map[string]string
 	polled   map[string]string
+	pending  map[string]map[string][]string
+}
+
+func newState(stateDir string) *State {
+	return &State{
+		stateDir: stateDir,
+		seen:     make(map[string]string),
+		polled:   make(map[string]string),
+		pending:  make(map[string]map[string][]string),
+	}
 }
 
 func LoadState(stateDir string) (*State, error) {
 	if stateDir == "" {
 		return nil, errors.New("state_dir is required")
 	}
-	s := &State{
-		stateDir: stateDir,
-		seen:     make(map[string]string),
-		polled:   make(map[string]string),
-	}
+	s := newState(stateDir)
 	filePath := filepath.Join(stateDir, SeenFileName)
 	// #nosec G304 -- path is derived from operator-configured state directory and fixed filename.
 	data, err := os.ReadFile(filePath)
@@ -64,6 +73,9 @@ func LoadState(stateDir string) (*State, error) {
 	}
 	if sf.Polled != nil {
 		s.polled = sf.Polled
+	}
+	if sf.Pending != nil {
+		s.pending = sf.Pending
 	}
 	return s, nil
 }
@@ -92,11 +104,25 @@ func (s *State) PollDue(key string, interval time.Duration, now time.Time) bool 
 	return err != nil || last.After(now) || now.Sub(last) >= interval
 }
 
-// MarkPolled records a poll under key at now.
-func (s *State) MarkPolled(key string, now time.Time) {
+// RecordPoll saves a poll under key at now. A poll time that could not be saved is taken
+// back, so the source stays due and the next pass tries to save again.
+func (s *State) RecordPoll(key string, now time.Time) error {
+	last := s.setPolled(key, now.UTC().Format(time.RFC3339))
+	if err := s.Save(); err != nil {
+		s.setPolled(key, last)
+		return err
+	}
+	return nil
+}
+
+// setPolled sets the poll time under key and returns the one before. An empty one is no poll
+// and leaves with the next save.
+func (s *State) setPolled(key, at string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.polled[key] = now.UTC().Format(time.RFC3339)
+	last := s.polled[key]
+	s.polled[key] = at
+	return last
 }
 
 func (s *State) Count() int {
@@ -113,11 +139,13 @@ func (s *State) Save() error {
 	}
 	s.pruneSeenLocked()
 	s.prunePolledLocked(time.Now())
+	s.prunePendingLocked()
 
 	sf := SeenFile{
 		Version: seenFileVersion,
 		Seen:    s.seen,
 		Polled:  s.polled,
+		Pending: s.pending,
 	}
 	data, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {

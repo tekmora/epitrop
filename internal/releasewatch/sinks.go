@@ -74,7 +74,7 @@ func DeliverGitHubIssue(ctx context.Context, client *Client, state *State, sink 
 
 	state.MarkSeen(item.ID)
 	if err = state.Save(); err != nil {
-		return false, err
+		return true, err
 	}
 	client.Logf("release-watch: filed %s#%d for %s\n", sink.Repo, num, item.ID)
 	return true, nil
@@ -182,7 +182,7 @@ func DeliverNtfy(ctx context.Context, client *Client, state *State, sink *config
 
 	state.MarkSeen(item.ID)
 	if err = state.Save(); err != nil {
-		return false, err
+		return true, err
 	}
 	return true, nil
 }

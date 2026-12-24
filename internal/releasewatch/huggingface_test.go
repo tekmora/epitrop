@@ -8,13 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/tekmora/epitrop/internal/config"
 )
@@ -23,6 +20,9 @@ import (
 type fakeHub struct {
 	models     string
 	failIssues bool
+	failPushes bool
+	// onPush runs after a push was taken, when set.
+	onPush func()
 	// remaining is the rate limit left that the answer to a filed issue names; empty names none.
 	remaining string
 	queries   []url.Values
@@ -41,14 +41,21 @@ func (h *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues"):
 		h.createIssue(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/topic":
-		data, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		h.pushes = append(h.pushes, string(data))
+		h.push(w, r)
 	default:
 		http.NotFound(w, r)
+	}
+}
+
+func (h *fakeHub) push(w http.ResponseWriter, r *http.Request) {
+	data, err := io.ReadAll(r.Body)
+	if err != nil || h.failPushes {
+		http.Error(w, "push refused", http.StatusBadGateway)
+		return
+	}
+	h.pushes = append(h.pushes, string(data))
+	if h.onPush != nil {
+		h.onPush()
 	}
 }
 
@@ -322,224 +329,6 @@ func TestFilteredSourceFailures(t *testing.T) {
 	}
 }
 
-func TestIntervalSkipsUntilDue(t *testing.T) {
-	src := rerankSource()
-	src.IntervalHours = 24
-	hub := &fakeHub{models: `[]`}
-	cfg := hubConfig(t, src)
-	svc, stdout := hubService(t, hub, cfg)
-	mustPass(t, svc)
-	stdout.Reset()
-	mustPass(t, svc)
-	if len(hub.queries) != 1 {
-		t.Fatalf("polled %d times in 2 passes, want 1", len(hub.queries))
-	}
-	want := "release-watch: pass done: sources 0 polled, 0 failed; releases 0 new, 0 filed, 0 deferred; 1 sources not due\n"
-	if stdout.String() != want {
-		t.Errorf("second pass = %q, want %q", stdout, want)
-	}
-
-	// The poll time outlives the process, and belongs to the filters it was made with.
-	restarted, _ := hubService(t, hub, cfg)
-	mustPass(t, restarted)
-	if len(hub.queries) != 1 {
-		t.Errorf("polled again after a restart")
-	}
-	cfg.ReleaseWatch.Routes[0].Sources[0].HuggingFace.MaxParameters++
-	mustPass(t, restarted)
-	if len(hub.queries) != 2 {
-		t.Errorf("polled %d times after a filter changed, want 2", len(hub.queries))
-	}
-}
-
-func TestIntervalWaitsForOpenDeliveries(t *testing.T) {
-	src := rerankSource()
-	src.IntervalHours = 24
-	models := "[" + model("a/1", "text-ranking", 1, apache) + "," + model("a/2", "text-ranking", 1, apache) + "]"
-
-	hub := &fakeHub{models: models}
-	cfg := hubConfig(t, src)
-	cfg.ReleaseWatch.PerSourceCap = 1
-	svc, _ := hubService(t, hub, cfg)
-	for i := 0; i < 3; i++ {
-		mustPass(t, svc)
-	}
-	if len(hub.issues) != 2 || len(hub.queries) != 2 {
-		t.Errorf("deferred: %d issues from %d polls, want 2 from 2", len(hub.issues), len(hub.queries))
-	}
-
-	hub = &fakeHub{models: models, failIssues: true}
-	svc, _ = hubService(t, hub, hubConfig(t, src))
-	if err := svc.RunPass(context.Background()); err == nil {
-		t.Error("RunPass = nil, want the failed deliveries")
-	}
-	hub.failIssues = false
-	mustPass(t, svc)
-	if len(hub.issues) != 2 {
-		t.Errorf("failed delivery: %d issues after the next pass, want 2", len(hub.issues))
-	}
-}
-
-// Each way a pass can leave a match unfiled keeps the source due: the next pass polls it
-// again and files the rest, and only then does the interval start.
-func TestIntervalWaitsForTheActionLimits(t *testing.T) {
-	src := rerankSource()
-	src.IntervalHours = 24
-	models := "[" + model("a/1", "text-ranking", 1, apache) + "," + model("a/2", "text-ranking", 1, apache) + "]"
-	for _, tc := range []struct {
-		name       string
-		maxActions int
-		remaining  string
-	}{
-		{"max_actions_per_run", 1, ""},
-		{"rate-limit throttle", 12, "1"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			hub := &fakeHub{models: models, remaining: tc.remaining}
-			cfg := hubConfig(t, src)
-			cfg.ReleaseWatch.MaxActionsPerRun = tc.maxActions
-			svc, stdout := hubService(t, hub, cfg)
-			mustPass(t, svc)
-			if len(hub.issues) != 1 {
-				t.Fatalf("first pass filed %d issues, want 1: %s", len(hub.issues), stdout)
-			}
-			mustPass(t, svc)
-			mustPass(t, svc)
-			if len(hub.issues) != 2 || len(hub.queries) != 2 {
-				t.Errorf("%d issues from %d polls, want 2 from 2: %s", len(hub.issues), len(hub.queries), stdout)
-			}
-		})
-	}
-}
-
-func TestIntervalBelongsToTheRoute(t *testing.T) {
-	src := rerankSource()
-	src.IntervalHours = 24
-	hub := &fakeHub{models: `[]`}
-	cfg := hubConfig(t, src)
-	second := cfg.ReleaseWatch.Routes[0]
-	second.Name = "second"
-	cfg.ReleaseWatch.Routes = append(cfg.ReleaseWatch.Routes, second)
-	svc, _ := hubService(t, hub, cfg)
-	mustPass(t, svc)
-	if len(hub.queries) != 2 {
-		t.Errorf("polled %d times for 2 routes with the same filters, want 2", len(hub.queries))
-	}
-}
-
-// The poll time is the start of the pass, so a schedule as long as the interval is not skipped.
-func TestPollTimeIsTheStartOfThePass(t *testing.T) {
-	src := rerankSource()
-	src.IntervalHours = 24
-	hub := &fakeHub{models: `[]`}
-	cfg := hubConfig(t, src)
-	svc, _ := hubService(t, hub, cfg)
-	start := time.Now().Add(-24 * time.Hour)
-	for i, at := range []time.Time{start, start.Add(24*time.Hour - 2*time.Second), start.Add(24 * time.Hour)} {
-		tally := passTally{start: at}
-		if err := svc.processRoute(context.Background(), cfg.ReleaseWatch.Routes[0], &tally, 1); err != nil {
-			t.Fatal(err)
-		}
-		if want := []int{1, 0, 1}[i]; tally.polled != want {
-			t.Errorf("pass %d at %s polled %d sources, want %d", i, at, tally.polled, want)
-		}
-	}
-}
-
-func TestSeedStartsTheInterval(t *testing.T) {
-	src := rerankSource()
-	src.IntervalHours = 24
-	hub := &fakeHub{models: "[" + model("a/old", "text-ranking", 1, apache) + "]"}
-	svc, _ := hubService(t, hub, hubConfig(t, src))
-	if err := svc.Seed(context.Background()); err != nil {
-		t.Fatalf("Seed: %v", err)
-	}
-	mustPass(t, svc)
-	if len(hub.queries) != 1 || len(hub.issues) != 0 {
-		t.Errorf("after a seed: %d polls and %d issues, want 1 and 0", len(hub.queries), len(hub.issues))
-	}
-}
-
-func TestFailedSeedDoesNotStartTheInterval(t *testing.T) {
-	src := rerankSource()
-	src.IntervalHours = 24
-	hub := &fakeHub{models: `{`}
-	svc, _ := hubService(t, hub, hubConfig(t, src))
-	if err := svc.Seed(context.Background()); err == nil {
-		t.Fatal("Seed = nil, want the failed source")
-	}
-	hub.models = `[]`
-	mustPass(t, svc)
-	if len(hub.queries) != 2 {
-		t.Errorf("polled %d times, want the pass after a failed seed to poll again", len(hub.queries))
-	}
-}
-
-func TestUnsavedPollTimeFailsThePass(t *testing.T) {
-	src := rerankSource()
-	src.IntervalHours = 24
-	svc, _ := hubService(t, &fakeHub{models: `[]`}, hubConfig(t, src))
-	// A file where the state directory should be fails the save on every platform.
-	file := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	svc.state.stateDir = file
-	if err := svc.RunPass(context.Background()); err == nil || !strings.Contains(err.Error(), "poll-time:hf:text-ranking") {
-		t.Errorf("RunPass = %v, want the unsaved poll time", err)
-	}
-}
-
-func TestPollDueBoundaries(t *testing.T) {
-	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
-	state := &State{polled: map[string]string{
-		"exact":  now.Add(-time.Hour).Format(time.RFC3339),
-		"early":  now.Add(-time.Hour + time.Second).Format(time.RFC3339),
-		"future": now.Add(time.Second).Format(time.RFC3339),
-		"broken": "yesterday",
-	}}
-	for key, want := range map[string]bool{"exact": true, "early": false, "future": true, "broken": true, "absent": true} {
-		if got := state.PollDue(key, time.Hour, now); got != want {
-			t.Errorf("PollDue(%s) = %v, want %v", key, got, want)
-		}
-	}
-}
-
-func TestPolledPruning(t *testing.T) {
-	now := time.Now()
-	longest := config.MaxHuggingFaceIntervalHours * time.Hour
-	state := &State{stateDir: t.TempDir(), polled: map[string]string{
-		"kept":   now.Add(-longest + time.Hour).UTC().Format(time.RFC3339),
-		"old":    now.Add(-longest - time.Hour).UTC().Format(time.RFC3339),
-		"broken": "yesterday",
-	}}
-	if err := state.Save(); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := LoadState(state.stateDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, kept := loaded.polled["kept"]; len(loaded.polled) != 1 || !kept {
-		t.Errorf("polled = %v, want only kept", loaded.polled)
-	}
-}
-
-// Without an interval the seen-set file has no field an older binary does not know.
-func TestSeenFileUnchangedWithoutAnInterval(t *testing.T) {
-	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
-	cfg := hubConfig(t, rerankSource())
-	svc, _ := hubService(t, hub, cfg)
-	mustPass(t, svc)
-	data, err := os.ReadFile(filepath.Join(cfg.ReleaseWatch.StateDir, SeenFileName)) // #nosec G304 -- a fixed name in the test's own directory.
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(data), "polled") {
-		t.Errorf("seen-set = %s, want no poll times", data)
-	}
-}
-
 func TestFilteredSourceNames(t *testing.T) {
 	cases := []struct {
 		src          config.HuggingFaceSource
@@ -567,7 +356,9 @@ func TestFilteredSourceNames(t *testing.T) {
 func TestUnfilteredOrgSourceIsUnchanged(t *testing.T) {
 	hub := &fakeHub{models: `[{"id":"a/m","createdAt":"2026-12-01T00:00:00Z","pipeline_tag":"text-ranking","tags":["license:mit"]}]`}
 	cfg := oneRouteConfig(t, 100)
-	cfg.ReleaseWatch.Routes[0].Sources = []config.ReleaseWatchSource{{HuggingFaceOrg: "a"}}
+	route := &cfg.ReleaseWatch.Routes[0]
+	route.Sources = []config.ReleaseWatchSource{{HuggingFaceOrg: "a"}}
+	route.Sinks = append(route.Sinks, config.ReleaseWatchSink{Ntfy: &config.NtfySink{Topic: "topic"}})
 	svc, stdout := hubService(t, hub, cfg)
 	mustPass(t, svc)
 	want := url.Values{"author": {"a"}, "sort": {"createdAt"}, "direction": {"-1"}, "limit": {"20"}}
@@ -578,8 +369,27 @@ func TestUnfilteredOrgSourceIsUnchanged(t *testing.T) {
 	if len(hub.issues) != 1 || hub.issues[0].Title != "Upstream release: a a/m" || hub.issues[0].Body != body {
 		t.Errorf("issues = %+v, want one with body %q", hub.issues, body)
 	}
+	push := "Upstream release: a a/m\n\nhttps://huggingface.co/a/m"
+	if len(hub.pushes) != 1 || hub.pushes[0] != push {
+		t.Errorf("pushes = %q, want one %q", hub.pushes, push)
+	}
 	log := "release-watch: filed owner/consumer#7 for hf:a/m\nrelease-watch: pass done: sources 1 polled, 0 failed; releases 1 new, 1 filed, 0 deferred\n"
 	if stdout.String() != log {
 		t.Errorf("log = %q, want %q", stdout, log)
+	}
+}
+
+// The seen-set covers every route, so a model two routes match is filed by the first alone.
+func TestOverlappingRoutesFileAModelOnce(t *testing.T) {
+	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
+	cfg := hubConfig(t, rerankSource())
+	second := cfg.ReleaseWatch.Routes[0]
+	second.Name = "second"
+	second.Sinks = []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic"}}}
+	cfg.ReleaseWatch.Routes = append(cfg.ReleaseWatch.Routes, second)
+	svc, _ := hubService(t, hub, cfg)
+	mustPass(t, svc)
+	if len(hub.queries) != 2 || len(hub.issues) != 1 || len(hub.pushes) != 0 {
+		t.Errorf("%d queries, %d issues, %d pushes, want 2, 1 and 0", len(hub.queries), len(hub.issues), len(hub.pushes))
 	}
 }

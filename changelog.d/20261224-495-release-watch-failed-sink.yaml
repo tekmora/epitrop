@@ -1,0 +1,2 @@
+type: fixed
+title: 'A release watch route with several sinks delivers a release to the sink that failed on the next pass. Before, the first sink that took it marked it seen and the failed one never got it (#495)'

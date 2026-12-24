@@ -29,7 +29,7 @@ var errNoWatches = errors.New("the server reads no release watches")
 // registerWatches adds the read-only release watch tools over w to s.
 func registerWatches(s *sdkmcp.Server, w WatchReader) {
 	sdkmcp.AddTool(s, readOnly(ToolWatchesList, "List the configured release watch routes in configuration order, each with its sources as kind:name and the kinds of its sinks."), watchesList(w))
-	sdkmcp.AddTool(s, readOnly(ToolWatchStatus, "Show one release watch route by name: its sources with how many releases each has seen and the release it saw last, and its sinks. An ntfy sink's topic is left out."), watchStatus(w))
+	sdkmcp.AddTool(s, readOnly(ToolWatchStatus, "Show one release watch route by name: its sources with how many releases each has seen and the release it saw last (not known for a filtered Hugging Face source), and its sinks. An ntfy sink's topic is left out."), watchStatus(w))
 }
 
 // WatchesListIn takes no arguments.
@@ -79,7 +79,8 @@ type WatchStatusIn struct {
 }
 
 // WatchSource is one source of a route. Seen counts its releases in the seen-set; LastSeen
-// is the one it saw last and LastSeenAt when, both empty before the first.
+// is the one it saw last and LastSeenAt when, both empty before the first and for a filtered
+// Hugging Face source: the seen-set does not say which source saw a model.
 type WatchSource struct {
 	Kind       string `json:"kind"`
 	Name       string `json:"name"`
@@ -139,7 +140,8 @@ func routeNamed(routes []config.ReleaseWatchRoute, name string) (config.ReleaseW
 }
 
 // sourceOf counts the releases of src in seen. The last seen is the latest time; of two
-// seen at one time, the greater id, so the answer does not depend on map order.
+// seen at one time, the greater id, so the answer does not depend on map order. The models
+// under the prefix of a filtered source can be another source's, so it names no last one.
 func sourceOf(src config.ReleaseWatchSource, seen map[string]string) WatchSource {
 	out := WatchSource{Kind: releasewatch.SourceKind(src), Name: releasewatch.SourceName(src)}
 	prefix := releasewatch.SeenPrefix(src)
@@ -148,6 +150,9 @@ func sourceOf(src config.ReleaseWatchSource, seen map[string]string) WatchSource
 			continue
 		}
 		out.Seen++
+		if src.HuggingFace != nil {
+			continue
+		}
 		if at > out.LastSeenAt || (at == out.LastSeenAt && id > out.LastSeen) {
 			out.LastSeen, out.LastSeenAt = id, at
 		}
