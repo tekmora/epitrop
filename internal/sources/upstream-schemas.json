@@ -34,13 +34,13 @@
       "url_template": "https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties.md",
       "pinned_revision": "OpenAPI info.version 1.0.0",
       "pin_description": "OpenRouter does not publish a stable commit pin for this document; this fragment is pinned by the embedded OpenAPI info.version plus full-document sha256.",
-      "full_document_sha256": "09d9e3a9dd7ba0a2606635f8387bb91eb43609f1ce45e633da1d928277a4eca5",
+      "full_document_sha256": "c0800967abdc4d29155a6147e72388b09cd95277d3330a285baa4821d07ff650",
       "spdx_license": "MIT",
       "copyright_holder": "OpenRouter",
       "fragments": [
         {
           "path": "internal/sources/publiccatalog/testdata/upstream/openrouter-models-openapi.yaml",
-          "body_sha256": "4a6594cd163c8228817940a8774c302675fbd325cd7619908e3d7fd8f417d68a"
+          "body_sha256": "1b90bab96888e95872660fbe56b25fa6a2a8c98e19aedb2f24215bdfdf4169f5"
         }
       ]
     },

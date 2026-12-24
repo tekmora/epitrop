@@ -1,7 +1,7 @@
 # Provenance:
 # Source URL: https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties.md
 # Pinned revision: OpenAPI info.version 1.0.0
-# Full document sha256: 09d9e3a9dd7ba0a2606635f8387bb91eb43609f1ce45e633da1d928277a4eca5
+# Full document sha256: c0800967abdc4d29155a6147e72388b09cd95277d3330a285baa4821d07ff650
 # Extraction date: 2026-10-09
 # SPDX licence: MIT
 # Copyright holder: OpenRouter
@@ -321,17 +321,23 @@ paths:
               - 'false'
             type: string
         - description: >-
-            When set to "true", return only models with zero data retention
-            endpoints.
+            Filter to models with zero data retention endpoints. "true" includes
+            Safety Retention endpoints, which may keep safety-flagged prompts
+            for abuse monitoring; "strict" excludes them. Combined with
+            `region`, a single endpoint must be both ZDR and in that region.
           in: query
           name: zdr
           required: false
           schema:
             description: >-
-              When set to "true", return only models with zero data retention
-              endpoints.
+              Filter to models with zero data retention endpoints. "true"
+              includes Safety Retention endpoints, which may keep safety-flagged
+              prompts for abuse monitoring; "strict" excludes them. Combined
+              with `region`, a single endpoint must be both ZDR and in that
+              region.
             enum:
               - 'true'
+              - strict
             type: string
         - description: >-
             Filter to models with endpoints in the given data region ("eu" or
