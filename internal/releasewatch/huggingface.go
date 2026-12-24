@@ -201,6 +201,7 @@ func filteredModelItem(sourceName string, m filteredModelPayload) ReleaseItem {
 		URL:         "https://huggingface.co/" + m.ID,
 		Notes:       modelFacts(m),
 		Unknown:     unknownFacts(m),
+		Filtered:    true,
 		PublishedAt: m.CreatedAt,
 	}
 }

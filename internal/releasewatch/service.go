@@ -118,12 +118,26 @@ func (s *Service) RunPass(ctx context.Context) error {
 			break
 		}
 	}
+	s.saveAgain(&tally)
 	s.logPassSummary(tally, throttled)
 
 	if len(tally.failed) > 0 {
 		return fmt.Errorf("release-watch pass failed: %s", strings.Join(tally.failed, ", "))
 	}
 	return nil
+}
+
+// saveAgain saves the seen-set once more when the last save of the pass failed. Without it a
+// delivery that could not be saved stays out of the file until something else is saved, and a
+// restart before that repeats it.
+func (s *Service) saveAgain(tally *passTally) {
+	if !s.state.Unsaved() {
+		return
+	}
+	if err := s.state.Save(); err != nil {
+		s.client.Logf("release-watch: save seen-set failed: %v\n", err)
+		tally.failed = append(tally.failed, "seen-set")
+	}
 }
 
 func (s *Service) logPassSummary(tally passTally, throttled bool) {
@@ -263,7 +277,7 @@ func (s *Service) itemsToDeliver(routeName string, items []ReleaseItem) ([]Relea
 		switch {
 		case !s.state.Has(items[i].ID):
 			unseen = append(unseen, items[i])
-		case s.state.Pending(items[i].ID, routeName) != nil:
+		case s.state.Pending(items[i].ID, routeName).open(items[i]):
 			half = append(half, items[i])
 		}
 	}
@@ -303,7 +317,7 @@ func (s *Service) seedSource(ctx context.Context, routeName string, src config.R
 		return err
 	}
 	for j := 0; j < len(items); j++ {
-		s.state.SetPending(items[j].ID, routeName, nil)
+		s.state.SetPending(items[j].ID, routeName, pendingDelivery{})
 		if !s.state.Has(items[j].ID) {
 			s.state.MarkSeen(items[j].ID)
 			s.client.Logf("release-watch: seeded %s\n", items[j].ID)

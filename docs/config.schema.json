@@ -718,6 +718,18 @@
                       "type": "object",
                       "additionalProperties": false,
                       "description": "Hugging Face models of a kind, of an organization, or both, within the limits given. At least one of org and pipeline_tag is required.",
+                      "anyOf": [
+                        {
+                          "required": [
+                            "org"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "pipeline_tag"
+                          ]
+                        }
+                      ],
                       "properties": {
                         "org": {
                           "type": "string",

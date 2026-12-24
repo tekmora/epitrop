@@ -37,45 +37,43 @@ func (f sinkFailures) spent(sink openSink) bool {
 	return f.count[sink.key] >= f.limit
 }
 
-// deliverItem delivers the item to every sink of the route that does not have it yet and has
+// deliverItem delivers the item to every sink of the route that it is open for and that has
 // failures left. It reports whether it filed anything, also when a sink failed. The first sink
 // that takes the item marks it seen, so until every sink has it the state holds which ones are
-// done; each delivery saves both together. A sink that fails is left to a later pass and does
-// not keep the item from the sinks after it.
+// missing; each delivery saves both together. A sink that fails is left to a later pass and
+// does not keep the item from the sinks after it.
 func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRoute, item ReleaseItem, failures sinkFailures) (bool, error) {
-	done := s.state.Pending(item.ID, route.Name)
-	open := openSinks(route.Sinks, done)
+	saved := s.state.Pending(item.ID, route.Name)
+	open := openSinks(route.Sinks, saved.Sinks)
 	if len(open) == 0 {
 		// The sink that was missing is no longer configured.
-		s.state.SetPending(item.ID, route.Name, nil)
+		s.state.SetPending(item.ID, route.Name, pendingDelivery{})
 		return false, s.state.Save()
 	}
-	anyFiled, missed := false, false
+	missing := sinkKeys(open)
+	anyFiled := false
 	var failed error
 	for i := 0; i < len(open); i++ {
+		key := open[i].key
 		if failures.spent(open[i]) {
-			missed = true
 			continue
 		}
-		next := append(slices.Clone(done), open[i].key)
-		if i == len(open)-1 && !missed {
-			next = nil
-		}
+		rest := slices.DeleteFunc(slices.Clone(missing), func(k string) bool { return k == key })
+		next := pendingDelivery{Sinks: rest, Filtered: item.Filtered}
 		s.state.SetPending(item.ID, route.Name, next)
 		filed, err := s.deliverToSink(ctx, open[i].sink, item)
 		anyFiled = anyFiled || filed
 		if errors.Is(err, errUnsaved) {
-			// The sink has the item and is not sent it again only because saving failed.
+			// The sink has the item, and the pass tries to save that again at its end.
 			return anyFiled, joinFailure(failed, err)
 		}
 		if err != nil {
-			missed = true
-			failures.count[open[i].key]++
-			s.state.SetPending(item.ID, route.Name, done)
+			failures.count[key]++
+			s.state.SetPending(item.ID, route.Name, saved)
 			failed = joinFailure(failed, err)
 			continue
 		}
-		done = next
+		missing, saved = rest, next
 	}
 	return anyFiled, failed
 }
@@ -84,7 +82,7 @@ func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRout
 // of the sinks it is open for has failures left. An item with no open sink only has its record
 // removed.
 func (s *Service) canRetry(route config.ReleaseWatchRoute, item ReleaseItem, failures sinkFailures) bool {
-	open := openSinks(route.Sinks, s.state.Pending(item.ID, route.Name))
+	open := openSinks(route.Sinks, s.state.Pending(item.ID, route.Name).Sinks)
 	return len(open) == 0 || slices.ContainsFunc(open, func(o openSink) bool { return !failures.spent(o) })
 }
 
@@ -100,16 +98,18 @@ func joinFailure(failed, err error) error {
 	return errors.Join(failed, err)
 }
 
-// openSink is a sink that does not have the item yet and its name in the state.
+// openSink is a sink an item is still to be delivered to and its name in the state.
 type openSink struct {
 	sink config.ReleaseWatchSink
 	key  string
 }
 
-// openSinks returns the sinks that are not in done. Sinks with one target are told apart by
-// their place among each other: the second has the key of the first with #2 added. Removing or
-// swapping such sinks while a delivery is open can send the item to that target twice.
-func openSinks(sinks []config.ReleaseWatchSink, done []string) []openSink {
+// openSinks returns the sinks named in missing, or every sink when missing is empty: the item
+// is new then. A sink the route got after a half delivery is not in missing, so it does not get
+// that item. Sinks with one target are told apart by their place among each other: the second
+// has the key of the first with #2 added. Changing the order or number of such sinks while a
+// delivery is open can finish it at the wrong one of them, or end it.
+func openSinks(sinks []config.ReleaseWatchSink, missing []string) []openSink {
 	open := make([]openSink, 0, len(sinks))
 	count := make(map[string]int, len(sinks))
 	for i := 0; i < len(sinks); i++ {
@@ -118,11 +118,19 @@ func openSinks(sinks []config.ReleaseWatchSink, done []string) []openSink {
 		if n := count[key]; n > 1 {
 			key += "#" + strconv.Itoa(n)
 		}
-		if !slices.Contains(done, key) {
+		if len(missing) == 0 || slices.Contains(missing, key) {
 			open = append(open, openSink{sink: sinks[i], key: key})
 		}
 	}
 	return open
+}
+
+func sinkKeys(sinks []openSink) []string {
+	keys := make([]string, 0, len(sinks))
+	for i := 0; i < len(sinks); i++ {
+		keys = append(keys, sinks[i].key)
+	}
+	return keys
 }
 
 // sinkTarget names where a sink delivers to. A topic is all a reader needs to read its
@@ -151,23 +159,37 @@ func (s *Service) deliverToSink(ctx context.Context, sink config.ReleaseWatchSin
 	return false, nil
 }
 
-// Pending returns the sinks of the route that have the item while another one does not;
-// nil when the item is not half delivered.
-func (s *State) Pending(id, route string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.Clone(s.pending[id][route])
+// pendingDelivery is what is left of a delivery that only some sinks of a route took.
+type pendingDelivery struct {
+	// Sinks are the keys of the sinks that do not have the item yet.
+	Sinks []string `json:"sinks"`
+	// Filtered says that the item came from a filtered source. A source that does not know
+	// what the filter could not check must not finish the delivery without saying so.
+	Filtered bool `json:"filtered,omitempty"`
 }
 
-// SetPending records the sinks of the route that have the item; none removes the record.
-func (s *State) SetPending(id, route string, done []string) {
+// open reports whether the item, as its source lists it now, can finish the delivery.
+func (p pendingDelivery) open(item ReleaseItem) bool {
+	return len(p.Sinks) > 0 && (item.Filtered || !p.Filtered)
+}
+
+// Pending returns what is left of the delivery of the item on the route; it names no sink
+// when the item is not half delivered.
+func (s *State) Pending(id, route string) pendingDelivery {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(done) > 0 {
+	return s.pending[id][route]
+}
+
+// SetPending records what is left of a delivery; one without sinks removes the record.
+func (s *State) SetPending(id, route string, left pendingDelivery) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(left.Sinks) > 0 {
 		if s.pending[id] == nil {
-			s.pending[id] = make(map[string][]string)
+			s.pending[id] = make(map[string]pendingDelivery)
 		}
-		s.pending[id][route] = done
+		s.pending[id][route] = left
 		return
 	}
 	delete(s.pending[id], route)

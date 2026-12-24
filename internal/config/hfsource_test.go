@@ -50,7 +50,7 @@ func TestHuggingFaceSourceAccepted(t *testing.T) {
 
 func TestHuggingFaceSourceRefused(t *testing.T) {
 	cases := []struct{ name, source, wantErr string }{
-		{"neither org nor kind", `{"huggingface": {"order": "trending"}}`, "must specify org, pipeline_tag or both"},
+		{"neither org nor kind", `{"huggingface": {"order": "trending"}}`, "pipeline_tag"},
 		{"with github", `{"github": "o/r", "huggingface": {"org": "o"}}`, "exactly one of"},
 		{"with huggingface_org", `{"huggingface_org": "o", "huggingface": {"org": "o"}}`, "exactly one of"},
 		{"with both", `{"github": "o/r", "huggingface_org": "o", "huggingface": {"org": "o"}}`, "exactly one of"},
@@ -127,6 +127,7 @@ func TestValidateHuggingFaceSource(t *testing.T) {
 		change  func(*HuggingFaceSource)
 		wantErr string
 	}{
+		{"neither org nor kind", func(s *HuggingFaceSource) { s.Org, s.PipelineTag = "", "" }, "must specify org, pipeline_tag or both"},
 		{"org", func(s *HuggingFaceSource) { s.Org = "a/b" }, "invalid org"},
 		{"kind", func(s *HuggingFaceSource) { s.PipelineTag = "Text Ranking" }, "invalid pipeline_tag"},
 		{"long kind", func(s *HuggingFaceSource) { s.PipelineTag = strings.Repeat("a", 129) }, "invalid pipeline_tag"},

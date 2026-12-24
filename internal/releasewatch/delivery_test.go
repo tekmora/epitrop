@@ -59,14 +59,15 @@ func checkFailedSinkRetry(t *testing.T, ntfyFirst, restart bool) {
 	if err := svc.RunPass(context.Background()); err == nil || !strings.Contains(err.Error(), "delivery:hf:a/m") {
 		t.Fatalf("RunPass = %v, want the failed delivery", err)
 	}
-	checkSeenFile(t, cfg, []string{`"pending"`}, []string{`"polled"`, "ntfy:topic"})
+	// A binary that would drop the open delivery refuses version 2.
+	checkSeenFile(t, cfg, []string{`"pending"`, `"version": 2`}, []string{`"polled"`, "ntfy:topic"})
 
 	hub.failPushes, hub.failIssues = false, false
 	if restart {
 		svc, _ = hubService(t, hub, cfg)
 	}
 	mustPass(t, svc)
-	checkSeenFile(t, cfg, []string{`"polled"`}, []string{`"pending"`})
+	checkSeenFile(t, cfg, []string{`"polled"`, `"version": 1`}, []string{`"pending"`})
 	mustPass(t, svc)
 	if len(hub.issues) != 1 || len(hub.pushes) != 1 || len(hub.queries) != 2 {
 		t.Errorf("%d issues, %d pushes, %d polls, want 1, 1 and 2", len(hub.issues), len(hub.pushes), len(hub.queries))
@@ -106,6 +107,66 @@ func TestPendingItemWithoutItsSinkIsDone(t *testing.T) {
 	}
 }
 
+// A route that takes the name of another one does not take over its open delivery: the sink it
+// brings was not on the route when the item came.
+func TestReusedRouteNameDoesNotAdoptAnOpenDelivery(t *testing.T) {
+	cfg := hubConfig(t, rerankSource())
+	twoSinks(cfg, false)
+	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]", failPushes: true}
+	svc, _ := hubService(t, hub, cfg)
+	mustFailPass(t, svc)
+	hub.failPushes = false
+	cfg.ReleaseWatch.Routes[0].Sinks = []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "other"}}}
+	svc, _ = hubService(t, hub, cfg)
+	mustPass(t, svc)
+	if len(hub.pushes) != 0 {
+		t.Errorf("pushes = %q, want none for the new sink", hub.pushes)
+	}
+	checkSeenFile(t, cfg, []string{"hf:a/m", `"version": 1`}, []string{`"pending"`})
+}
+
+// An organization source that lists the same model does not finish the delivery of a filtered
+// one, since its message would not say what is unknown. A filtered one can finish either.
+func TestOrganizationSourceLeavesAFilteredDeliveryOpen(t *testing.T) {
+	src := rerankSource()
+	filtered := config.ReleaseWatchSource{HuggingFace: &src}
+	org := config.ReleaseWatchSource{HuggingFaceOrg: "a"}
+	for _, tc := range []struct {
+		name          string
+		first, second config.ReleaseWatchSource
+		wantPushes    int
+	}{
+		{"filtered, then organization", filtered, org, 0},
+		{"organization, then filtered", org, filtered, 1},
+		{"organization twice", org, org, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := hubConfig(t, rerankSource())
+			twoSinks(cfg, false)
+			hub := &fakeHub{models: `[{"id":"a/m","pipeline_tag":"text-ranking"}]`, failPushes: true}
+			cfg.ReleaseWatch.Routes[0].Sources = []config.ReleaseWatchSource{tc.first}
+			svc, _ := hubService(t, hub, cfg)
+			mustFailPass(t, svc)
+			hub.failPushes = false
+			cfg.ReleaseWatch.Routes[0].Sources = []config.ReleaseWatchSource{tc.second}
+			svc, _ = hubService(t, hub, cfg)
+			mustPass(t, svc)
+			if len(hub.issues) != 1 || len(hub.pushes) != tc.wantPushes {
+				t.Fatalf("%d issues and %d pushes, want 1 and %d", len(hub.issues), len(hub.pushes), tc.wantPushes)
+			}
+			if tc.wantPushes > 0 {
+				return
+			}
+			cfg.ReleaseWatch.Routes[0].Sources = []config.ReleaseWatchSource{tc.second, tc.first}
+			svc, _ = hubService(t, hub, cfg)
+			mustPass(t, svc)
+			if len(hub.pushes) != 1 || !strings.Contains(hub.pushes[0], "unknown: parameter count, license") {
+				t.Errorf("pushes = %q, want one that names what is unknown", hub.pushes)
+			}
+		})
+	}
+}
+
 // Seeding marks a half delivered item as seen for good.
 func TestSeedDropsAPendingItem(t *testing.T) {
 	cfg := hubConfig(t, rerankSource())
@@ -125,7 +186,8 @@ func TestSeedDropsAPendingItem(t *testing.T) {
 	}
 }
 
-// A push that went out and could not be saved is not sent again by the same process.
+// A push that went out and could not be saved is not sent again: not by the same process, and
+// once the state directory works again, not after a restart either.
 func TestUnsavedDeliveryIsNotRepeated(t *testing.T) {
 	cfg := hubConfig(t, rerankSource())
 	twoSinks(cfg, false)
@@ -136,9 +198,16 @@ func TestUnsavedDeliveryIsNotRepeated(t *testing.T) {
 	if err := svc.RunPass(context.Background()); !strings.Contains(fmt.Sprint(err), "delivery:hf:a/m") {
 		t.Fatalf("RunPass = %v, want the failed save", err)
 	}
+	if err := svc.RunPass(context.Background()); !strings.Contains(fmt.Sprint(err), "seen-set") {
+		t.Fatalf("RunPass = %v, want the seen-set that is still not saved", err)
+	}
+	svc.state.stateDir = cfg.ReleaseWatch.StateDir
 	mustPass(t, svc)
-	if len(hub.pushes) != 1 {
-		t.Errorf("%d pushes, want 1", len(hub.pushes))
+	checkSeenFile(t, cfg, []string{"hf:a/m"}, []string{`"pending"`})
+	svc, _ = hubService(t, hub, cfg)
+	mustPass(t, svc)
+	if len(hub.issues) != 1 || len(hub.pushes) != 1 {
+		t.Errorf("%d issues and %d pushes, want 1 each", len(hub.issues), len(hub.pushes))
 	}
 }
 
@@ -313,29 +382,28 @@ func TestOpenSinks(t *testing.T) {
 	cases := []struct {
 		name     string
 		before   sinks
-		done     []int // the sinks of before that have the item
+		missing  []int // the sinks of before that do not have the item
 		now      sinks
 		wantOpen []int // the sinks of now that are still open
 	}{
-		{"none done", sinks{issue("o/a"), ntfy("t", 3)}, nil, sinks{issue("o/a"), ntfy("t", 3)}, []int{0, 1}},
-		{"another repository", sinks{issue("o/a", "x"), issue("o/b", "x")}, []int{0}, sinks{issue("o/a", "x"), issue("o/b", "x")}, []int{1}},
-		{"another topic", sinks{ntfy("t", 3), ntfy("u", 3)}, []int{1}, sinks{ntfy("t", 3), ntfy("u", 3)}, []int{0}},
-		{"repository replaced", sinks{issue("o/a")}, []int{0}, sinks{issue("o/b")}, []int{0}},
-		{"topic replaced", sinks{ntfy("t", 3)}, []int{0}, sinks{ntfy("u", 3)}, []int{0}},
-		{"changed labels", sinks{issue("o/a", "x")}, []int{0}, sinks{issue("o/a", "y"), ntfy("t", 3)}, []int{1}},
-		{"one topic twice, first done", sinks{ntfy("t", 3), ntfy("t", 5)}, []int{0}, sinks{ntfy("t", 3), ntfy("t", 5)}, []int{1}},
-		{"one topic twice, second done", sinks{ntfy("t", 3), ntfy("t", 5)}, []int{1}, sinks{ntfy("t", 3), ntfy("t", 5)}, []int{0}},
-		{"one repository three times", sinks{issue("o/a", "x"), issue("o/a", "y"), issue("o/a", "z")}, []int{0, 2}, sinks{issue("o/a", "x"), issue("o/a", "y"), issue("o/a", "z")}, []int{1}},
-		{"all done", sinks{issue("o/a"), ntfy("t", 3)}, []int{0, 1}, sinks{issue("o/a"), ntfy("t", 3)}, nil},
+		{"new item", sinks{issue("o/a"), ntfy("t", 3)}, nil, sinks{issue("o/a"), ntfy("t", 3)}, []int{0, 1}},
+		{"another repository", sinks{issue("o/a", "x"), issue("o/b", "x")}, []int{1}, sinks{issue("o/a", "x"), issue("o/b", "x")}, []int{1}},
+		{"another topic", sinks{ntfy("t", 3), ntfy("u", 3)}, []int{0}, sinks{ntfy("t", 3), ntfy("u", 3)}, []int{0}},
+		{"repository replaced", sinks{ntfy("t", 3), issue("o/a")}, []int{1}, sinks{ntfy("t", 3), issue("o/b")}, nil},
+		{"topic replaced", sinks{issue("o/a"), ntfy("t", 3)}, []int{1}, sinks{issue("o/a"), ntfy("u", 3)}, nil},
+		{"changed labels and a sink added", sinks{ntfy("t", 3), issue("o/a", "x")}, []int{1}, sinks{ntfy("t", 3), issue("o/a", "y"), issue("o/b", "x")}, []int{1}},
+		{"one topic twice, first missing", sinks{ntfy("t", 3), ntfy("t", 5)}, []int{0}, sinks{ntfy("t", 3), ntfy("t", 5)}, []int{0}},
+		{"one topic twice, second missing", sinks{ntfy("t", 3), ntfy("t", 5)}, []int{1}, sinks{ntfy("t", 3), ntfy("t", 5)}, []int{1}},
+		{"one repository three times", sinks{issue("o/a", "x"), issue("o/a", "y"), issue("o/a", "z")}, []int{0, 2}, sinks{issue("o/a", "x"), issue("o/a", "y"), issue("o/a", "z")}, []int{0, 2}},
 	}
 	for _, tc := range cases {
-		all := openSinks(tc.before, nil)
-		var done []string
-		for _, i := range tc.done {
-			done = append(done, all[i].key)
+		keys := sinkKeys(openSinks(tc.before, nil))
+		var missing []string
+		for _, i := range tc.missing {
+			missing = append(missing, keys[i])
 		}
 		var got, want sinks
-		for _, o := range openSinks(tc.now, done) {
+		for _, o := range openSinks(tc.now, missing) {
 			got = append(got, o.sink)
 		}
 		for _, i := range tc.wantOpen {
@@ -391,8 +459,9 @@ func TestPendingPruning(t *testing.T) {
 		t.Fatal(err)
 	}
 	state.MarkSeen("kept")
-	state.SetPending("kept", "rt", []string{"a"})
-	state.SetPending("gone", "rt", []string{"a"})
+	left := pendingDelivery{Sinks: []string{"a"}, Filtered: true}
+	state.SetPending("kept", "rt", left)
+	state.SetPending("gone", "rt", left)
 	if err = state.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -400,10 +469,10 @@ func TestPendingPruning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := loaded.Pending("kept", "rt"); !slices.Equal(got, []string{"a"}) || len(loaded.pending) != 1 {
+	if got := loaded.Pending("kept", "rt"); !reflect.DeepEqual(got, left) || len(loaded.pending) != 1 {
 		t.Errorf("pending = %v, want only kept", loaded.pending)
 	}
-	if got := loaded.Pending("kept", "other"); got != nil {
+	if got := loaded.Pending("kept", "other"); len(got.Sinks) != 0 {
 		t.Errorf("pending of another route = %v, want none", got)
 	}
 }

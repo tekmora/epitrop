@@ -19,15 +19,20 @@ import (
 // fields this one would drop on its next save.
 const seenFileVersion = 1
 
+// pendingFileVersion is the format of a file that holds a half delivered item. A binary that
+// does not know those records would drop them and leave the missing sinks without the item, so
+// the file has a version such a binary refuses until every delivery is finished.
+const pendingFileVersion = 2
+
 type SeenFile struct {
 	Version int               `json:"version"`
 	Seen    map[string]string `json:"seen"`
 	// Polled holds when a source with an interval was last polled to the end. A binary that
 	// does not know it drops it, which costs one early poll, so the version stays the same.
 	Polled map[string]string `json:"polled,omitempty"`
-	// Pending holds, for an item only some sinks of a route have, the sinks that have it, by
-	// item and route. A binary that does not know it drops it and does not try the others.
-	Pending map[string]map[string][]string `json:"pending,omitempty"`
+	// Pending holds, for an item only some sinks of a route have, what is left to deliver, by
+	// item and route.
+	Pending map[string]map[string]pendingDelivery `json:"pending,omitempty"`
 }
 
 type State struct {
@@ -35,7 +40,9 @@ type State struct {
 	stateDir string
 	seen     map[string]string
 	polled   map[string]string
-	pending  map[string]map[string][]string
+	pending  map[string]map[string]pendingDelivery
+	// unsaved says that the last save failed, so the file is behind.
+	unsaved bool
 }
 
 func newState(stateDir string) *State {
@@ -43,7 +50,7 @@ func newState(stateDir string) *State {
 		stateDir: stateDir,
 		seen:     make(map[string]string),
 		polled:   make(map[string]string),
-		pending:  make(map[string]map[string][]string),
+		pending:  make(map[string]map[string]pendingDelivery),
 	}
 }
 
@@ -65,8 +72,8 @@ func LoadState(stateDir string) (*State, error) {
 	if err = json.Unmarshal(data, &sf); err != nil {
 		return nil, fmt.Errorf("parse seen-set %s: %w", filePath, err)
 	}
-	if sf.Version != seenFileVersion {
-		return nil, fmt.Errorf("seen-set %s has version %d, want %d", filePath, sf.Version, seenFileVersion)
+	if sf.Version != seenFileVersion && sf.Version != pendingFileVersion {
+		return nil, fmt.Errorf("seen-set %s has version %d, want %d or %d", filePath, sf.Version, seenFileVersion, pendingFileVersion)
 	}
 	if sf.Seen != nil {
 		s.seen = sf.Seen
@@ -131,9 +138,22 @@ func (s *State) Count() int {
 	return len(s.seen)
 }
 
+// Unsaved reports whether the last save failed.
+func (s *State) Unsaved() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unsaved
+}
+
 func (s *State) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	err := s.saveLocked()
+	s.unsaved = err != nil
+	return err
+}
+
+func (s *State) saveLocked() error {
 	if err := os.MkdirAll(s.stateDir, 0o750); err != nil {
 		return fmt.Errorf("create state_dir %s: %w", s.stateDir, err)
 	}
@@ -146,6 +166,9 @@ func (s *State) Save() error {
 		Seen:    s.seen,
 		Polled:  s.polled,
 		Pending: s.pending,
+	}
+	if len(s.pending) > 0 {
+		sf.Version = pendingFileVersion
 	}
 	data, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {

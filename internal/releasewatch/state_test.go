@@ -28,15 +28,15 @@ func TestLoadStateReadsVersionOne(t *testing.T) {
 }
 
 // A file of another version, or one without a version, is refused rather than read as
-// version 1: a later binary's file could hold fields this one would drop on its next save.
+// a known one: a later binary's file could hold fields this one would drop on its next save.
 func TestLoadStateRefusesOtherVersions(t *testing.T) {
 	cases := []struct {
 		name string
 		body string
 		want string
 	}{
-		{"newer", `{"version":2,"seen":{}}`, "has version 2, want 1"},
-		{"missing", `{"seen":{}}`, "has version 0, want 1"},
+		{"newer", `{"version":3,"seen":{}}`, "has version 3, want 1 or 2"},
+		{"missing", `{"seen":{}}`, "has version 0, want 1 or 2"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

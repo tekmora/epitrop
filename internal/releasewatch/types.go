@@ -34,7 +34,9 @@ type ReleaseItem struct {
 	URL        string
 	Notes      string
 	// Unknown names what a filtered source could not check about the item.
-	Unknown     []string
+	Unknown []string
+	// Filtered says that a filtered source listed the item, so Unknown is complete.
+	Filtered    bool
 	PublishedAt time.Time
 }
 

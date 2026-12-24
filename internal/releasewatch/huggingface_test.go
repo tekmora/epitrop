@@ -19,9 +19,11 @@ import (
 
 // fakeHub answers the model list, the issue endpoints and ntfy, and records what it was asked.
 type fakeHub struct {
-	models     string
-	failIssues bool
-	failPushes bool
+	models string
+	// modelsStatus is the status of the model list; 0 is 200.
+	modelsStatus int
+	failIssues   bool
+	failPushes   bool
 	// listed is the answer to the issue search; empty is no issue.
 	listed string
 	// onPush runs after a push was taken, when set.
@@ -38,6 +40,7 @@ func (h *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api/models":
 		h.queries = append(h.queries, r.URL.Query())
+		w.WriteHeader(cmp.Or(h.modelsStatus, http.StatusOK))
 		testWrite(w, h.models)
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues"):
 		testWrite(w, cmp.Or(h.listed, "[]"))
@@ -310,15 +313,19 @@ func TestFilteredSourceSaysWhenTheListWasFull(t *testing.T) {
 }
 
 func TestFilteredSourceFailures(t *testing.T) {
-	for name, tc := range map[string]struct{ body, want string }{
-		"not json":  {`<html>`, "parse huggingface models JSON for text-ranking"},
-		"null":      {"null", "huggingface models for text-ranking: the answer is not a list"},
-		"no id":     {"[" + model("a/m", "text-ranking", 1, apache) + "," + model("", "text-ranking", 1, apache) + "]", "huggingface models for text-ranking: entry 2 has no id"},
-		"too large": {`["` + strings.Repeat("x", maxFilteredResponseBytes) + `"]`, "fetch huggingface models for text-ranking"},
+	for name, tc := range map[string]struct {
+		status     int
+		body, want string
+	}{
+		"not json":  {200, `<html>`, "parse huggingface models JSON for text-ranking"},
+		"null":      {200, "null", "huggingface models for text-ranking: the answer is not a list"},
+		"no id":     {200, "[" + model("a/m", "text-ranking", 1, apache) + "," + model("", "text-ranking", 1, apache) + "]", "huggingface models for text-ranking: entry 2 has no id"},
+		"too large": {200, `["` + strings.Repeat("x", maxFilteredResponseBytes) + `"]`, "fetch huggingface models for text-ranking"},
+		"status":    {503, "[" + model("a/m", "text-ranking", 1, apache) + "]", "huggingface models for text-ranking returned HTTP 503"},
 	} {
 		src := rerankSource()
 		src.IntervalHours = 24
-		hub := &fakeHub{models: tc.body}
+		hub := &fakeHub{models: tc.body, modelsStatus: tc.status}
 		svc, stdout := hubService(t, hub, hubConfig(t, src))
 		for pass := 1; pass <= 2; pass++ {
 			if err := svc.RunPass(context.Background()); err == nil {
@@ -330,6 +337,9 @@ func TestFilteredSourceFailures(t *testing.T) {
 		}
 		if len(hub.queries) != 2 {
 			t.Errorf("%s: polled %d times in 2 passes, want 2: a failed poll does not start the interval", name, len(hub.queries))
+		}
+		if len(hub.issues) != 0 {
+			t.Errorf("%s: %d issues, want none from a failed poll", name, len(hub.issues))
 		}
 	}
 }
