@@ -203,6 +203,9 @@ func TestUnsavedDeliveryIsNotRepeated(t *testing.T) {
 	}
 	svc.state.stateDir = cfg.ReleaseWatch.StateDir
 	mustPass(t, svc)
+	if svc.state.Unsaved() {
+		t.Error("the state still counts as unsaved after a save that worked")
+	}
 	checkSeenFile(t, cfg, []string{"hf:a/m"}, []string{`"pending"`})
 	svc, _ = hubService(t, hub, cfg)
 	mustPass(t, svc)
