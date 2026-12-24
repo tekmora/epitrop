@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -34,6 +35,17 @@ func withDetachStarter(t *testing.T, fail error) *[][]string {
 	}
 	t.Cleanup(func() { startDetached = old })
 	return &started
+}
+
+// The program that takes the arguments is systemd-run from PATH; without one the start fails
+// and names it.
+func TestStartDetachedRunsSystemdRunFromPath(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	_, err := startDetached(t.Context(), nil)
+	var missing *exec.Error
+	if !errors.As(err, &missing) || missing.Name != "systemd-run" {
+		t.Fatalf("startDetached() = %v, want systemd-run not found", err)
+	}
 }
 
 // A detached run hands the user manager a service of its own, with the template's limits,
@@ -68,7 +80,7 @@ func TestSlotRunDetachStartsAServiceWithTheTemplatesLimits(t *testing.T) {
 
 func checkDetachServiceArgv(t *testing.T, argv []string, unit string, run slotRun) {
 	t.Helper()
-	head := []string{"systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no", "--unit=" + unit, "-p", "MemoryMax=512M", "-p", "MemoryHigh=384M"}
+	head := []string{"--user", "--quiet", "--collect", "--expand-environment=no", "--unit=" + unit, "-p", "MemoryMax=512M", "-p", "MemoryHigh=384M"}
 	if !slices.Equal(argv[:len(head)], head) {
 		t.Fatalf("command line starts %q, want %q", argv[:len(head)], head)
 	}

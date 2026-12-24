@@ -18,12 +18,11 @@ import (
 // the runner to the user manager, not the run itself.
 const slotDetachTimeout = 30 * time.Second
 
-// startDetached runs the systemd-run command line of a detached run, found on PATH, and
-// returns what it printed. Tests replace it to see the command line without starting a
-// service.
-var startDetached = func(ctx context.Context, argv []string) ([]byte, error) {
-	// #nosec G204 -- argv is systemd-run with the run's own resolved arguments.
-	return exec.CommandContext(ctx, argv[0], argv[1:]...).CombinedOutput()
+// startDetached runs systemd-run, found on PATH, with the arguments of a detached run and
+// returns what it printed. Tests replace it to see the arguments without starting a service.
+var startDetached = func(ctx context.Context, args []string) ([]byte, error) {
+	// #nosec G204 G702 -- systemd-run gets separate words and no shell reads them; apart from fixed words they come from the calling user's command line, directory, environment, executable and slot template.
+	return exec.CommandContext(ctx, "systemd-run", args...).CombinedOutput()
 }
 
 // detachSlotRun starts the run as a transient systemd user service and returns once the
@@ -39,11 +38,11 @@ func detachSlotRun(f slotRunFlags, req slot.RunRequest) error {
 	if err != nil {
 		return fmt.Errorf("slot run --detach: %w", err)
 	}
-	argv, unit, err := detachedSlotCommand(f, req, limits)
+	args, unit, err := detachedSlotArgs(f, req, limits)
 	if err != nil {
 		return err
 	}
-	if out, startErr := startDetached(ctx, argv); startErr != nil {
+	if out, startErr := startDetached(ctx, args); startErr != nil {
 		return fmt.Errorf("slot run --detach: start %s: %w: %s", unit, startErr, out)
 	}
 	lines := []string{"service\t" + unit, "out\t" + req.Out}
@@ -55,10 +54,10 @@ func detachSlotRun(f slotRunFlags, req slot.RunRequest) error {
 	return nil
 }
 
-// detachedSlotCommand is the systemd-run command line of a detached run and the name of its
+// detachedSlotArgs is the systemd-run arguments of a detached run and the name of its
 // service. Every path in it is absolute, because the service does not start in the caller's
 // directory, and --expand-environment=no keeps the arguments as they are written.
-func detachedSlotCommand(f slotRunFlags, req slot.RunRequest, limits slot.Limits) ([]string, string, error) {
+func detachedSlotArgs(f slotRunFlags, req slot.RunRequest, limits slot.Limits) ([]string, string, error) {
 	self, err := os.Executable()
 	if err != nil {
 		return nil, "", fmt.Errorf("slot run --detach: executable: %w", err)
@@ -75,8 +74,8 @@ func detachedSlotCommand(f slotRunFlags, req slot.RunRequest, limits slot.Limits
 		*files[i] = abs
 	}
 	unit := slotServiceName(req.Out)
-	argv := []string{
-		"systemd-run", "--user", "--quiet", "--collect", "--expand-environment=no", "--unit=" + unit,
+	args := []string{
+		"--user", "--quiet", "--collect", "--expand-environment=no", "--unit=" + unit,
 		"-p", "MemoryMax=" + limits.Max,
 		"-p", "MemoryHigh=" + limits.High,
 		"-p", "RuntimeMaxSec=" + strconv.Itoa(int((slotRunTimeout+time.Minute)/time.Second)),
@@ -86,22 +85,22 @@ func detachedSlotCommand(f slotRunFlags, req slot.RunRequest, limits slot.Limits
 	// the job's env_allow values reach the runner without standing in the command line.
 	for i := 0; i < len(limits.EnvAllow); i++ {
 		if _, set := os.LookupEnv(limits.EnvAllow[i]); set {
-			argv = append(argv, "--setenv="+limits.EnvAllow[i])
+			args = append(args, "--setenv="+limits.EnvAllow[i])
 		}
 	}
-	argv = append(argv,
+	args = append(args,
 		"--",
 		self, "slot", "run",
 		"--config", *f.config, "--repo", req.Repo, "--base", req.Base, "--brief", *f.brief,
 		"--workspace", req.Dir, "--out", req.Out,
 	)
 	if *f.resume != "" {
-		argv = append(argv, "--resume", *f.resume)
+		args = append(args, "--resume", *f.resume)
 	}
 	if *f.decisions != "" {
-		argv = append(argv, "--decisions", *f.decisions)
+		args = append(args, "--decisions", *f.decisions)
 	}
-	return append(argv, "--", req.Unit), unit, nil
+	return append(args, "--", req.Unit), unit, nil
 }
 
 // slotServiceName names the service of a run after its output directory, which no other
