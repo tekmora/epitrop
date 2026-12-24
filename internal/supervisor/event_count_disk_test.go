@@ -9,7 +9,8 @@ import (
 )
 
 // A link to a missing file is listed and gone when it is read, as a temporary file is that
-// was renamed in between.
+// was renamed in between. The supervisor tests that hold countEvents are built
+// on Linux only, so this one is too; countEventsFS is tested on every system.
 func TestCountEventsKeepsCountingPastAVanishedFile(t *testing.T) {
 	dir := t.TempDir()
 	events := filepath.Join(dir, "events")

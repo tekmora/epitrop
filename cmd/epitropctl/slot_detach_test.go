@@ -20,14 +20,14 @@ func detachTemplate(sandbox string) func(slotRun) string {
 	}
 }
 
-// withDetachStarter replaces the start of a detached run; the returned slice holds every
-// command line it was given.
+// withDetachStarter replaces the start of a detached run; the returned slice holds the
+// arguments of every start, without the program name.
 func withDetachStarter(t *testing.T, fail error) *[][]string {
 	t.Helper()
 	var started [][]string
 	old := startDetached
-	startDetached = func(_ context.Context, argv []string) ([]byte, error) {
-		started = append(started, argv)
+	startDetached = func(_ context.Context, args []string) ([]byte, error) {
+		started = append(started, args)
 		if fail != nil {
 			return []byte("Failed to start transient service unit"), fail
 		}
