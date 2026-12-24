@@ -29,12 +29,19 @@ func checkPullRequestTypes(raw []byte) (bool, error) {
 	if err := yaml.Load(raw, &wf); err != nil {
 		return false, fmt.Errorf("decode workflow: %w", err)
 	}
-	on, ok := wf.On.(map[string]any)
-	if !ok {
-		return false, fmt.Errorf("on is %T, want a mapping", wf.On)
+	var trigger any
+	runs := false
+	switch on := wf.On.(type) {
+	case string:
+		runs = on == "pull_request"
+	case []any:
+		runs = slices.Contains(on, any("pull_request"))
+	case map[string]any:
+		trigger, runs = on["pull_request"]
+	default:
+		return false, fmt.Errorf("on is %T, want an event, a list or a mapping", wf.On)
 	}
-	trigger, ok := on["pull_request"]
-	if !ok {
+	if !runs {
 		return false, nil
 	}
 	spec, ok := trigger.(map[string]any)
@@ -91,7 +98,11 @@ func TestCheckPullRequestTypes(t *testing.T) {
 		{"empty trigger", "on:\n  pull_request:\n", true, "names no types"},
 		{"ready_for_review left out", "on:\n  pull_request:\n    types: [opened, synchronize, reopened]\n", true, "leave out ready_for_review"},
 		{"synchronize left out", "on:\n  pull_request:\n    types: [opened, reopened, ready_for_review]\n", true, "leave out synchronize"},
-		{"list form", "on: [push, pull_request]\n", false, "want a mapping"},
+		{"one event", "on: push\n", false, ""},
+		{"one event, pull request", "on: pull_request\n", true, "names no types"},
+		{"list", "on: [push, workflow_dispatch]\n", false, ""},
+		{"list with pull request", "on: [push, pull_request]\n", true, "names no types"},
+		{"no trigger", "name: x\n", false, "want an event"},
 		{"not yaml", "on: [", false, "decode workflow"},
 	}
 	for _, tc := range cases {
