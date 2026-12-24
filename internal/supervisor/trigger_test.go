@@ -419,6 +419,9 @@ func TestRearmOnConfigChange_T9(t *testing.T) {
 		t.Fatalf("job.started count = %d, want 1", starts)
 	}
 
+	// A trigger that finds the first run still going is skipped, however far the clock moved.
+	waitForUnlock(t, sup, job)
+
 	// Change cron schedule in configuration to 0 3 * * *.
 	clk.Advance(30 * time.Minute) // 02:30:30
 	job.Schedule = "0 3 * * *"
