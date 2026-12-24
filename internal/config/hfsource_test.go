@@ -50,7 +50,7 @@ func TestHuggingFaceSourceAccepted(t *testing.T) {
 
 func TestHuggingFaceSourceRefused(t *testing.T) {
 	cases := []struct{ name, source, wantErr string }{
-		{"neither org nor kind", `{"huggingface": {"order": "trending"}}`, "pipeline_tag"},
+		{"neither org nor kind", `{"huggingface": {"order": "trending"}}`, "'anyOf' failed"},
 		{"with github", `{"github": "o/r", "huggingface": {"org": "o"}}`, "exactly one of"},
 		{"with huggingface_org", `{"huggingface_org": "o", "huggingface": {"org": "o"}}`, "exactly one of"},
 		{"with both", `{"github": "o/r", "huggingface_org": "o", "huggingface": {"org": "o"}}`, "exactly one of"},
