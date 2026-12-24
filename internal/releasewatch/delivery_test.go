@@ -162,6 +162,25 @@ func TestUnsavedExistingIssueKeepsTheOtherSinkOpen(t *testing.T) {
 	}
 }
 
+// An issue that exists already counts as delivered when the push fails: only the push is retried.
+func TestExistingIssueAndAFailedPush(t *testing.T) {
+	cfg := hubConfig(t, rerankSource())
+	twoSinks(cfg, false)
+	hub := &fakeHub{
+		models:     "[" + model("a/m", "text-ranking", 1, apache) + "]",
+		listed:     `[{"number":1,"body":"<!-- release-watch: hf:a/m -->"}]`,
+		failPushes: true,
+	}
+	svc, _ := hubService(t, hub, cfg)
+	mustFailPass(t, svc)
+	// The search no longer finds the issue, so a second delivery to that sink would file one.
+	hub.listed, hub.failPushes = "", false
+	mustPass(t, svc)
+	if len(hub.issues) != 0 || len(hub.pushes) != 1 {
+		t.Errorf("%d issues and %d pushes, want 0 and 1", len(hub.issues), len(hub.pushes))
+	}
+}
+
 // unwritableDir is a file where a state directory should be: every save fails on every platform.
 func unwritableDir(t *testing.T) string {
 	t.Helper()

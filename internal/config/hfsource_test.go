@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -66,6 +68,42 @@ func TestHuggingFaceSourceRefused(t *testing.T) {
 				t.Fatalf("Load() = %v, want an error naming %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// Every limit accepts its last value and refuses the one after it, in the schema and in Go.
+func TestHuggingFaceSourceLimits(t *testing.T) {
+	id := func(n int) []string { return []string{strings.Repeat("a", n)} }
+	ids := func(n int) []string { return slices.Repeat([]string{"mit"}, n) }
+	cases := []struct {
+		field         string
+		last, tooMuch HuggingFaceSource
+	}{
+		{"pipeline_tag", HuggingFaceSource{PipelineTag: id(128)[0]}, HuggingFaceSource{PipelineTag: id(129)[0]}},
+		{"licenses", HuggingFaceSource{Licenses: id(128)}, HuggingFaceSource{Licenses: id(129)}},
+		{"licenses", HuggingFaceSource{Licenses: ids(32)}, HuggingFaceSource{Licenses: ids(33)}},
+		{"max_parameters", HuggingFaceSource{MaxParameters: 9007199254740991}, HuggingFaceSource{MaxParameters: 9007199254740992}},
+		{"max_parameters", HuggingFaceSource{MaxParameters: 0}, HuggingFaceSource{MaxParameters: -1}},
+		{"interval_hours", HuggingFaceSource{IntervalHours: 8760}, HuggingFaceSource{IntervalHours: 8761}},
+		{"interval_hours", HuggingFaceSource{IntervalHours: 0}, HuggingFaceSource{IntervalHours: -1}},
+	}
+	for _, tc := range cases {
+		for _, src := range []*HuggingFaceSource{&tc.last, &tc.tooMuch} {
+			src.Org, src.Order = "o", HuggingFaceOrderNewest
+			data, err := json.Marshal(src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, loadErr := loadSource(t, fmt.Sprintf(`{"huggingface": %s}`, data))
+			for check, err := range map[string]error{"Load": loadErr, "Go check": validateHuggingFaceSource(src)} {
+				if src == &tc.last && err != nil {
+					t.Errorf("%s of the last %s = %v, want nil", check, tc.field, err)
+				}
+				if src == &tc.tooMuch && !strings.Contains(fmt.Sprint(err), tc.field) {
+					t.Errorf("%s past the last %s = %v, want an error naming it", check, tc.field, err)
+				}
+			}
+		}
 	}
 }
 

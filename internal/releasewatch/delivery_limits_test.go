@@ -82,6 +82,29 @@ func TestFailedRetriesAreBounded(t *testing.T) {
 	}
 }
 
+// A retry that only finds the issue there already files nothing and still uses up the cap.
+func TestRetryThatFindsTheIssueUsesUpTheCap(t *testing.T) {
+	cfg := hubConfig(t, rerankSource())
+	twoSinks(cfg, true)
+	models := make([]string, 0, 3)
+	issues := make([]string, 0, 3)
+	for i := 1; i <= 3; i++ {
+		models = append(models, model(fmt.Sprintf("a/%d", i), "text-ranking", 1, apache))
+		issues = append(issues, fmt.Sprintf(`{"number":%d,"body":"<!-- release-watch: hf:a/%d -->"}`, i, i))
+	}
+	hub := &fakeHub{models: "[" + strings.Join(models, ",") + "]", failIssues: true}
+	svc, stdout := hubService(t, hub, cfg)
+	svc.cfg.ReleaseWatch.PerSourceCap = 3
+	mustFailPass(t, svc)
+	hub.listed = "[" + strings.Join(issues, ",") + "]"
+	svc.cfg.ReleaseWatch.PerSourceCap = 2
+	stdout.Reset()
+	mustPass(t, svc)
+	if !strings.Contains(stdout.String(), "releases 0 new, 0 filed, 1 deferred") {
+		t.Errorf("log = %s, want the cap of 2 used up and 1 deferred", stdout)
+	}
+}
+
 // A release open for a spent sink and for one that works goes to the second only.
 func TestSpentSinkIsSkippedInARetry(t *testing.T) {
 	cfg := hubConfig(t, rerankSource())
