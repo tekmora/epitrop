@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -127,9 +128,6 @@ func checkWorkflowSettings(wf guardedWorkflow) error {
 	if err := checkConcurrency(wf.Concurrency); err != nil {
 		return err
 	}
-	if err := checkShell(wf.Defaults.Run.Shell); err != nil {
-		return err
-	}
 	return checkRangeEnv(wf.Env)
 }
 
@@ -154,12 +152,21 @@ func checkShell(shell string) error {
 	return nil
 }
 
-// checkRangeEnv refuses variables that take a commit range from the push event only. Names in an
-// expression are not case sensitive.
+// namedIndex is an index into a context by a name: github['event'] is the same as github.event.
+var namedIndex = regexp.MustCompile(`\['([^']*)'\]`)
+
+// plainNames spells the names in the expressions of a text one way: in lower case, as GitHub does
+// not tell cases apart, with a dot before each name and without spaces.
+func plainNames(text string) string {
+	return namedIndex.ReplaceAllString(strings.ToLower(strings.Join(strings.Fields(text), "")), ".$1")
+}
+
+// checkRangeEnv refuses variables that take a commit range from the push event only, or a value
+// from the event by an index that is not a plain name.
 func checkRangeEnv(env map[string]string) error {
 	for key, value := range env {
-		lower := strings.ToLower(value)
-		if value != rangeBase && (key == "PUSH_BEFORE" || strings.Contains(lower, "github.event.before") || strings.Contains(lower, "github.event[")) {
+		plain := plainNames(value)
+		if value != rangeBase && (key == "PUSH_BEFORE" || strings.Contains(plain, "github.event.before") || strings.Contains(plain, "github.event[")) {
 			return fmt.Errorf("starts its commit range at %s, want %s", value, rangeBase)
 		}
 	}
@@ -175,7 +182,7 @@ func checkCheckout(step guardedStep) error {
 	for key, value := range step.With {
 		key = strings.ToLower(key)
 		if key == "repository" && value != thisRepository || key == "ref" && value != groupCommit {
-			return fmt.Errorf("checks out %s %v, want the commit of the merge group", key, value)
+			return fmt.Errorf("checks out %s %v, want the commit of the merge group: leave it out, or write %s or %s", key, value, thisRepository, groupCommit)
 		}
 	}
 	return nil
@@ -244,10 +251,10 @@ func checkJobSteps(job guardedJob) error {
 // and a shell that runs past a failure. step.Shell is the shell the step inherits when it names
 // none itself. Beyond that and checkDefaultShell, nothing judges what a script does.
 func checkRequiredStep(step guardedStep) error {
-	script := strings.ToLower(step.Run)
+	script := plainNames(step.Run)
 	switch {
 	case !conditionAllowed(step):
-		return fmt.Errorf("has the condition %v", step.If)
+		return fmt.Errorf("has the condition %v, want none, %s, or %s with a script whose last line is exit 1", step.If, notOnDraft, onDraft)
 	case step.ContinueOnError != nil:
 		return fmt.Errorf("sets continue-on-error")
 	case strings.Contains(script, "github.event.") || strings.Contains(script, "github.event["):
@@ -294,7 +301,7 @@ func conditionAllowed(step guardedStep) bool {
 	if inner, ok := strings.CutPrefix(condition, "${{"); ok {
 		condition = strings.TrimSpace(strings.TrimSuffix(inner, "}}"))
 	}
-	return condition == notOnDraft || condition == onDraft && strings.HasSuffix(strings.TrimSpace(step.Run), "\nexit 1")
+	return condition == notOnDraft || condition == onDraft && strings.HasSuffix("\n"+strings.TrimSpace(step.Run), "\nexit 1")
 }
 
 func TestRequiredChecksRunOnMergeGroups(t *testing.T) {
@@ -402,6 +409,9 @@ func TestCheckMergeGroup(t *testing.T) {
 		{"empty filters", "on:\n  merge_group: {}\n" + job + "    steps: []\n", goJob, ""},
 		{"event name in a script", mg + job + "    steps:\n      - run: echo ${{ github.event_name }}\n", goJob, ""},
 		{"draft condition turned round", mg + job + "    steps:\n      - if: github.event.pull_request.draft == true\n        run: make lint\n", goJob, "has the condition"},
+		{"draft stop of one line", mg + job + "    steps:\n      - if: github.event.pull_request.draft == true\n        run: exit 1\n", goJob, ""},
+		{"draft stop that goes on", mg + job + "    steps:\n      - if: github.event.pull_request.draft == true\n        run: |\n          exit 1\n          true\n", goJob, "has the condition"},
+		{"draft stop in an echo", mg + job + "    steps:\n      - if: github.event.pull_request.draft == true\n        run: echo exit 1\n", goJob, "has the condition"},
 		{"action on a draft only", mg + job + "    steps:\n      - if: github.event.pull_request.draft == true\n        uses: a/b@v1\n", goJob, "has the condition"},
 		{"push base in another name", mg + job + "    steps:\n      - env:\n          BASE: ${{ github.event.before }}\n", goJob, "starts its commit range at"},
 		{"comment names the push base", mg + "# github.event.before\n" + job + "    steps: []\n", goJob, ""},
@@ -440,6 +450,12 @@ func TestCheckMergeGroupSettings(t *testing.T) {
 		{"checkout of another repository", checkout + "repository: a/b\n", goJob, "checks out repository a/b"},
 		{"checkout of this repository", checkout + "repository: ${{ github.repository }}\n", goJob, ""},
 		{"main of this repository", checkout + "repository: ${{ github.repository }}\n          ref: main\n", goJob, "checks out ref main"},
+		{"push base by the index of the event", mg + job + "    steps:\n      - env:\n          BASE: ${{ github['event'].before }}\n", goJob, "starts its commit range at"},
+		{"push base with spaces", mg + job + "    steps:\n      - env:\n          BASE: ${{ github.event . before }}\n", goJob, "starts its commit range at"},
+		{"event by an unknown index", mg + job + "    steps:\n      - env:\n          BASE: ${{ github.event[matrix.x] }}\n", goJob, "starts its commit range at"},
+		{"other value by its index", mg + job + "    steps:\n      - env:\n          TITLE: ${{ github.event['pull_request'].title }}\n", goJob, ""},
+		{"event in a script by the index of the event", mg + job + "    steps:\n      - run: git log ${{ github['event'].before }}\n", goJob, "reads the event in its script"},
+		{"event in a script by an unknown index", mg + job + "    steps:\n      - run: git log ${{ github.event[matrix.x] }}\n", goJob, "reads the event in its script"},
 		{"push base in capitals", mg + job + "    steps:\n      - env:\n          BASE: ${{ github.Event.Before }}\n", goJob, "starts its commit range at"},
 		{"push base by its index in capitals", mg + job + "    steps:\n      - env:\n          BASE: ${{ GitHub.Event['before'] }}\n", goJob, "starts its commit range at"},
 		{"event in a script in capitals", mg + job + "    steps:\n      - run: git log ${{ github.Event.Before }}\n", goJob, "reads the event in its script"},
@@ -454,6 +470,10 @@ func TestCheckMergeGroupSettings(t *testing.T) {
 		{"shell of a step", mg + job + "    steps:\n      - shell: bash {0}\n", goJob, "runs scripts with the shell"},
 		{"shell of a job", mg + job + "    defaults:\n      run:\n        shell: bash {0}\n", goJob, "runs scripts with the shell"},
 		{"shell of a workflow", mg + "defaults:\n  run:\n    shell: bash {0}\n" + steps, goJob, "runs scripts with the shell"},
+		{"workflow shell that no job uses", mg + "defaults:\n  run:\n    shell: sh\n" + job + "    defaults:\n      run:\n        shell: bash\n    steps:\n      - run: a\n", goJob, ""},
+		{"shell of a step over bash", mg + "defaults:\n  run:\n    shell: bash\n" + job + "    steps:\n      - shell: bash {0}\n", goJob, "runs scripts with the shell"},
+		{"shell of a job over bash", mg + "defaults:\n  run:\n    shell: bash\n" + job + "    defaults:\n      run:\n        shell: bash {0}\n    steps:\n      - run: a\n", goJob, "runs scripts with the shell"},
+		{"sh", mg + job + "    steps:\n      - shell: sh\n", goJob, "runs scripts with the shell"},
 		{"group of the run", mg + "concurrency:\n  group: " + ownRunGroups[0] + "\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n" + steps, goJob, ""},
 		{"group of the run by pull request", mg + "concurrency: " + ownRunGroups[1] + "\n" + steps, goJob, ""},
 		{"shared group that cancels", mg + "concurrency:\n  group: ci\n  cancel-in-progress: true\n" + steps, goJob, "can cancel the check"},
