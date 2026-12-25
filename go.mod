@@ -5,7 +5,7 @@ go 1.27.5
 require (
 	github.com/adhocore/gronx v1.20.17
 	github.com/gofrs/flock v0.13.2
-	github.com/golusoris/golusoris v0.22.8
+	github.com/golusoris/golusoris v0.22.9
 	github.com/golusoris/golusoris/core v0.13.0
 	github.com/jonboulle/clockwork v0.5.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
