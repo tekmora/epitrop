@@ -29,7 +29,7 @@ func TestCorrectedSinkLogsWhatItDrops(t *testing.T) {
 	svc, stdout := hubService(t, hub, cfg)
 	mustPass(t, svc)
 	for _, id := range []string{"hf:a/1", "hf:a/2"} {
-		if line := "dropped the open delivery of " + id + " to github_issue:owner/consumer@"; strings.Count(stdout.String(), line) != 1 {
+		if line := "dropped the open delivery of " + id + " to github_issue:owner/consumer:"; strings.Count(stdout.String(), line) != 1 {
 			t.Errorf("log = %s, want one line with %q", stdout, line)
 		}
 	}
@@ -66,12 +66,12 @@ func TestIDRemovedFromTheFileIsNewForEverySink(t *testing.T) {
 			pushSinks(cfg, "c", "a", "b")
 			hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
 			svc, _ := hubService(t, hub, cfg)
-			topicServer(t, svc, map[string]bool{"/a": true, "/b": true})
+			topicServer(t, hub, svc, map[string]bool{"/a": true, "/b": true})
 			mustFailPass(t, svc)
 
 			pushSinks(cfg, "c", "a2", "b")
 			svc, _ = hubService(t, hub, cfg)
-			topicServer(t, svc, map[string]bool{"/b": otherDown})
+			topicServer(t, hub, svc, map[string]bool{"/b": otherDown})
 			if err := svc.RunPass(context.Background()); (err != nil) != otherDown {
 				t.Fatalf("RunPass = %v, want an error only while a sink is down", err)
 			}
@@ -79,7 +79,7 @@ func TestIDRemovedFromTheFileIsNewForEverySink(t *testing.T) {
 			forgetInFile(t, cfg.ReleaseWatch.StateDir, "hf:a/m", block)
 
 			svc, _ = hubService(t, hub, cfg)
-			tries := topicServer(t, svc, nil)
+			tries := topicServer(t, hub, svc, nil)
 			mustPass(t, svc)
 			if fmt.Sprint(tries) != "map[/a2:1 /b:1 /c:1]" {
 				t.Errorf("deliveries = %v, want one to each sink", tries)
@@ -121,10 +121,11 @@ func TestDropUsesNoRoomUnderTheCap(t *testing.T) {
 		cfg := hubConfig(t, rerankSource())
 		cfg.ReleaseWatch.PerSourceCap = 1
 		pushSinks(cfg, "gone", "b")
-		keys := sinkKeys(openSinks(cfg.ReleaseWatch.Routes[0].Sinks, nil))
-		pushSinks(cfg, "b")
 		hub := &fakeHub{models: "[" + model("a/2", "text-ranking", 1, apache) + "," + model("a/1", "text-ranking", 1, apache) + "]"}
 		svc, stdout := hubService(t, hub, cfg)
+		tries := topicServer(t, hub, svc, nil)
+		keys := sinkKeys(openSinks(svc.client.sinkServers(), cfg.ReleaseWatch.Routes[0].Sinks, nil))
+		pushSinks(cfg, "b")
 		for _, id := range []string{"hf:a/1", "hf:a/2"} {
 			svc.state.MarkSeen(id)
 			left := keys[1:]
@@ -133,7 +134,6 @@ func TestDropUsesNoRoomUnderTheCap(t *testing.T) {
 			}
 			svc.state.SetPending(id, cfg.ReleaseWatch.Routes[0].Name, pendingDelivery{Sinks: left, Filtered: true})
 		}
-		tries := topicServer(t, svc, nil)
 		mustPass(t, svc)
 		if tries["/b"] != 1 {
 			t.Errorf("%s dropped: deliveries = %v, want the other release at b:\n%s", dropped, tries, stdout)
@@ -150,9 +150,9 @@ func TestFilteredRetryKeepsWhoMayFinish(t *testing.T) {
 		route := cfg.ReleaseWatch.Routes[0]
 		hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
 		svc, _ := hubService(t, hub, cfg)
+		topicServer(t, hub, svc, map[string]bool{"/b": true})
 		svc.state.MarkSeen("hf:a/m")
-		svc.state.SetPending("hf:a/m", route.Name, pendingDelivery{Sinks: sinkKeys(openSinks(route.Sinks, nil)), Filtered: filtered})
-		topicServer(t, svc, map[string]bool{"/b": true})
+		svc.state.SetPending("hf:a/m", route.Name, pendingDelivery{Sinks: sinkKeys(openSinks(svc.client.sinkServers(), route.Sinks, nil)), Filtered: filtered})
 		mustFailPass(t, svc)
 		if left := svc.state.Pending("hf:a/m", route.Name); len(left.Sinks) != 1 || left.Filtered != filtered {
 			t.Errorf("left = %+v, want one sink and filtered %t", left, filtered)
@@ -168,20 +168,20 @@ func TestRemovedSinkLeavesTheOtherOpen(t *testing.T) {
 	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
 	svc, _ := hubService(t, hub, cfg)
 	down := map[string]bool{"/a": true, "/b": true}
-	topicServer(t, svc, down)
+	topicServer(t, hub, svc, down)
 	mustFailPass(t, svc)
 
 	pushSinks(cfg, "c", "b")
 	for pass, want := range []int{1, 0} {
 		next, stdout := hubService(t, hub, cfg)
-		topicServer(t, next, down)
+		topicServer(t, hub, next, down)
 		mustFailPass(t, next)
 		if got := strings.Count(stdout.String(), "dropped the open delivery of hf:a/m to ntfy:"); got != want {
 			t.Errorf("pass %d: %d dropped deliveries logged, want %d:\n%s", pass+1, got, want, stdout)
 		}
 	}
 	svc, _ = hubService(t, hub, cfg)
-	tries := topicServer(t, svc, nil)
+	tries := topicServer(t, hub, svc, nil)
 	mustPass(t, svc)
 	if tries["/b"] != 1 || len(tries) != 1 {
 		t.Errorf("tries = %v, want the open sink only", tries)

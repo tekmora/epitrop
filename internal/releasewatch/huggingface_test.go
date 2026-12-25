@@ -32,9 +32,14 @@ type fakeHub struct {
 	onList func()
 	// remaining is the rate limit left that the answer to a filed issue names; empty names none.
 	remaining string
-	queries   []url.Values
-	issues    []GitHubIssuePayload
-	pushes    []string
+	// ntfy is the server of topicServer, topics what it answers.
+	ntfy   *httptest.Server
+	topics http.HandlerFunc
+	// server is where the hub answers; it stays the same for every service of a test.
+	server  *httptest.Server
+	queries []url.Values
+	issues  []GitHubIssuePayload
+	pushes  []string
 }
 
 func (h *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -96,11 +101,14 @@ func hubConfig(t *testing.T, src config.HuggingFaceSource) config.Config {
 
 func hubService(t *testing.T, hub *fakeHub, cfg config.Config) (*Service, *bytes.Buffer) {
 	t.Helper()
-	server := httptest.NewServer(hub)
-	t.Cleanup(server.Close)
+	if hub.server == nil {
+		hub.server = httptest.NewServer(hub)
+		t.Cleanup(hub.server.Close)
+	}
+	base := hub.server.URL
 	var stdout bytes.Buffer
 	svc, err := NewService(cfg, ClientOptions{
-		GitHubBase: server.URL, HuggingFaceBase: server.URL, NtfyBase: server.URL, Stdout: &stdout,
+		GitHubBase: base, HuggingFaceBase: base, NtfyBase: base, Stdout: &stdout,
 		LookupEnv: func(string) (string, bool) { return "fake-token", true },
 	})
 	if err != nil {

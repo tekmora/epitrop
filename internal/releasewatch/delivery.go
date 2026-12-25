@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,7 +50,7 @@ func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRout
 	if err != nil || (halfDelivered && len(saved.Sinks) == 0) {
 		return false, err
 	}
-	open := openSinks(route.Sinks, saved.Sinks)
+	open := openSinks(s.client.sinkServers(), route.Sinks, saved.Sinks)
 	missing := sinkKeys(open)
 	anyFiled := false
 	var failed error
@@ -88,18 +89,19 @@ func recordFiltered(item ReleaseItem, halfDelivered bool, saved pendingDelivery)
 // of it, so delivering the item sends nothing.
 func (s *Service) onlyDrops(route config.ReleaseWatchRoute, id string) bool {
 	saved := s.state.Pending(id, route.Name).Sinks
-	return len(saved) > 0 && len(openSinks(route.Sinks, saved)) == 0
+	return len(saved) > 0 && len(openSinks(s.client.sinkServers(), route.Sinks, saved)) == 0
 }
 
 // dropRemovedSinks ends the open delivery of the item to each sink the route no longer has and
-// returns what is left of it. A changed repository or topic makes another sink, so a line in
-// the log names what is dropped: nothing else would say that the release does not reach it.
+// returns what is left of it. A changed repository, topic or server makes another sink, so a
+// line in the log names what is dropped: nothing else would say that the release does not
+// reach it.
 func (s *Service) dropRemovedSinks(route config.ReleaseWatchRoute, id string) (pendingDelivery, error) {
 	saved := s.state.Pending(id, route.Name)
 	if len(saved.Sinks) == 0 {
 		return saved, nil
 	}
-	open := openSinks(route.Sinks, saved.Sinks)
+	open := openSinks(s.client.sinkServers(), route.Sinks, saved.Sinks)
 	for i := 0; i < len(saved.Sinks); i++ {
 		if !slices.ContainsFunc(open, func(o openSink) bool { return o.answers(saved.Sinks[i]) }) {
 			s.client.Logf("release-watch: dropped the open delivery of %s to %s: route %s no longer has that sink\n", id, saved.Sinks[i], route.Name)
@@ -119,7 +121,7 @@ func (s *Service) dropRemovedSinks(route config.ReleaseWatchRoute, id string) (p
 // of the sinks it is open for has failures left. An item with no open sink only has its record
 // removed.
 func (s *Service) canRetry(route config.ReleaseWatchRoute, item ReleaseItem, failures sinkFailures) bool {
-	open := openSinks(route.Sinks, s.state.Pending(item.ID, route.Name).Sinks)
+	open := openSinks(s.client.sinkServers(), route.Sinks, s.state.Pending(item.ID, route.Name).Sinks)
 	return len(open) == 0 || slices.ContainsFunc(open, func(o openSink) bool { return !failures.spent(o) })
 }
 
@@ -162,15 +164,15 @@ func (o openSink) answers(key string) bool {
 // openSinks returns the sinks named in missing, or every sink when missing is empty: the item
 // is new then. A sink the route got after a half delivery is not in missing, so it does not get
 // that item.
-func openSinks(sinks []config.ReleaseWatchSink, missing []string) []openSink {
+func openSinks(servers sinkServers, sinks []config.ReleaseWatchSink, missing []string) []openSink {
 	targets := make(map[string]int, len(sinks))
 	for i := 0; i < len(sinks); i++ {
-		targets[sinkTarget(sinks[i])]++
+		targets[servers.target(sinks[i])]++
 	}
 	open := make([]openSink, 0, len(sinks))
 	same := make(map[string]int, len(sinks))
 	for i := 0; i < len(sinks); i++ {
-		o := openSink{sink: sinks[i], target: sinkTarget(sinks[i])}
+		o := openSink{sink: sinks[i], target: servers.target(sinks[i])}
 		o.key = o.target + "@" + sinkSettings(sinks[i])
 		o.alone = targets[o.target] == 1
 		if !o.alone {
@@ -192,17 +194,37 @@ func sinkKeys(sinks []openSink) []string {
 	return keys
 }
 
-// sinkTarget names where a sink delivers to. A topic is all a reader needs to read its
-// notifications, so the key holds only its hash.
-func sinkTarget(sink config.ReleaseWatchSink) string {
+// sinkServers are the servers the sinks of a pass deliver to.
+type sinkServers struct {
+	gitHub, ntfy string
+}
+
+func (c *Client) sinkServers() sinkServers {
+	return sinkServers{gitHub: serverName(c.gitHubBaseURL), ntfy: serverName(c.ntfyBaseURL)}
+}
+
+// serverName is what tells one server from another: a login in the address, the case of the
+// host and a slash at the end do not.
+func serverName(base *url.URL) string {
+	return strings.ToLower(base.Scheme+"://"+base.Host) + strings.TrimRight(base.Path, "/")
+}
+
+// target names where a sink delivers to. The same repository or topic on another server is
+// another target. A topic is all a reader needs to read its notifications, so the key holds
+// only its hash.
+func (s sinkServers) target(sink config.ReleaseWatchSink) string {
 	if sink.GitHubIssue != nil {
-		return "github_issue:" + sink.GitHubIssue.Repo
+		return "github_issue:" + sink.GitHubIssue.Repo + ":" + shortHash(s.gitHub)
 	}
 	if sink.Ntfy != nil {
-		sum := sha256.Sum256([]byte(sink.Ntfy.Topic))
-		return "ntfy:" + hex.EncodeToString(sum[:8])
+		return "ntfy:" + shortHash(s.ntfy+"/"+sink.Ntfy.Topic)
 	}
 	return ""
+}
+
+func shortHash(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:8])
 }
 
 // sinkSettings is a hash of what a sink has besides its target: labels or priority.
@@ -214,8 +236,7 @@ func sinkSettings(sink config.ReleaseWatchSink) string {
 	if sink.Ntfy != nil {
 		settings = strconv.Itoa(sink.Ntfy.Priority)
 	}
-	sum := sha256.Sum256([]byte(settings))
-	return hex.EncodeToString(sum[:8])
+	return shortHash(settings)
 }
 
 // deliverToSink delivers the item to the one sink kind the entry names and reports whether

@@ -25,7 +25,7 @@ func TestFullSeenSetKeepsAnOpenDelivery(t *testing.T) {
 	pushSinks(cfg, "a", "b")
 	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
 	svc, _ := hubService(t, hub, cfg)
-	topicServer(t, svc, map[string]bool{"/b": true})
+	topicServer(t, hub, svc, map[string]bool{"/b": true})
 	mustFailPass(t, svc)
 
 	fillSeen(svc.state, MaxSeenRecords+1)
@@ -38,7 +38,7 @@ func TestFullSeenSetKeepsAnOpenDelivery(t *testing.T) {
 		t.Errorf("%d seen, want %d with the two oldest delivered ones dropped", n, MaxSeenRecords)
 	}
 	svc, _ = hubService(t, hub, cfg)
-	tries := topicServer(t, svc, nil)
+	tries := topicServer(t, hub, svc, nil)
 	mustPass(t, svc)
 	if want := map[string]int{"/b": 1}; !maps.Equal(tries, want) {
 		t.Errorf("deliveries = %v, want %v", tries, want)
@@ -93,7 +93,7 @@ func TestSeedEndsOpenDeliveriesOfEveryRoute(t *testing.T) {
 	pushSinks(cfg, "a", "b")
 	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
 	svc, _ := hubService(t, hub, cfg)
-	topicServer(t, svc, map[string]bool{"/b": true})
+	topicServer(t, hub, svc, map[string]bool{"/b": true})
 	mustFailPass(t, svc)
 
 	seeding := cfg
@@ -105,7 +105,7 @@ func TestSeedEndsOpenDeliveriesOfEveryRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	svc, _ = hubService(t, hub, cfg)
-	tries := topicServer(t, svc, nil)
+	tries := topicServer(t, hub, svc, nil)
 	mustPass(t, svc)
 	if len(tries) != 0 {
 		t.Errorf("deliveries = %v, want none after the seed", tries)
@@ -124,7 +124,7 @@ func TestSwappedSinksKeepTheirOpenDelivery(t *testing.T) {
 	route := &cfg.ReleaseWatch.Routes[0]
 	route.Sinks = []config.ReleaseWatchSink{sink("first"), sink("second")}
 	svc, _ := hubService(t, hub, cfg)
-	keys := sinkKeys(openSinks(route.Sinks, nil))
+	keys := sinkKeys(openSinks(svc.client.sinkServers(), route.Sinks, nil))
 	svc.state.MarkSeen("hf:a/m")
 	svc.state.SetPending("hf:a/m", route.Name, pendingDelivery{Sinks: keys[1:], Filtered: true})
 	route.Sinks[0], route.Sinks[1] = route.Sinks[1], route.Sinks[0]

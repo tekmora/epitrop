@@ -6,7 +6,6 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
@@ -113,7 +112,7 @@ func TestSpentSinkIsSkippedInARetry(t *testing.T) {
 	hub := &fakeHub{}
 	svc, _ := hubService(t, hub, cfg)
 	down := map[string]bool{"/a": true}
-	tries := topicServer(t, svc, down)
+	tries := topicServer(t, hub, svc, down)
 
 	older := model("a/2", "text-ranking", 1, apache) + "," + model("a/1", "text-ranking", 1, apache)
 	newer := model("a/4", "text-ranking", 1, apache) + "," + model("a/3", "text-ranking", 1, apache)
@@ -202,21 +201,21 @@ func pushSinks(cfg config.Config, topics ...string) {
 }
 
 // topicServer stands in for ntfy: it refuses the paths in down and counts the tries of each.
-func topicServer(t *testing.T, svc *Service, down map[string]bool) map[string]int {
+// Every call for one hub answers at the same address, as the server of a restarted job does.
+func topicServer(t *testing.T, hub *fakeHub, svc *Service, down map[string]bool) map[string]int {
 	t.Helper()
 	tries := map[string]int{}
-	ntfy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hub.topics = func(w http.ResponseWriter, r *http.Request) {
 		tries[r.URL.Path]++
 		if down[r.URL.Path] {
 			http.Error(w, "down", http.StatusBadGateway)
 		}
-	}))
-	t.Cleanup(ntfy.Close)
-	base, err := url.Parse(ntfy.URL)
-	if err != nil {
-		t.Fatal(err)
 	}
-	svc.client.ntfyBaseURL = base
+	if hub.ntfy == nil {
+		hub.ntfy = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hub.topics(w, r) }))
+		t.Cleanup(hub.ntfy.Close)
+	}
+	svc.client.ntfyBaseURL = mustParseURL(t, hub.ntfy.URL)
 	return tries
 }
 
@@ -227,7 +226,7 @@ func TestPartlyFiledRetryUsesUpTheCap(t *testing.T) {
 	hub := &fakeHub{models: "[" + model("a/2", "text-ranking", 1, apache) + "," + model("a/1", "text-ranking", 1, apache) + "]"}
 	svc, _ := hubService(t, hub, cfg)
 	down := map[string]bool{"/a": true, "/b": true}
-	tries := topicServer(t, svc, down)
+	tries := topicServer(t, hub, svc, down)
 	mustFailPass(t, svc)
 	svc.cfg.ReleaseWatch.PerSourceCap = 1
 	down["/b"] = false
@@ -243,8 +242,9 @@ func TestPartlyFiledRetryUsesUpTheCap(t *testing.T) {
 func TestUnsavedDeliveryStopsBeforeTheNextSink(t *testing.T) {
 	cfg := hubConfig(t, rerankSource())
 	pushSinks(cfg, "a", "c", "b")
-	svc, stdout := hubService(t, &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}, cfg)
-	tries := topicServer(t, svc, map[string]bool{"/a": true})
+	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
+	svc, stdout := hubService(t, hub, cfg)
+	tries := topicServer(t, hub, svc, map[string]bool{"/a": true})
 	svc.state.stateDir = unwritableDir(t)
 	mustFailPass(t, svc)
 	if want := map[string]int{"/a": 1, "/c": 1}; !maps.Equal(tries, want) {

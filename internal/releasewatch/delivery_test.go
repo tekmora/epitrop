@@ -408,13 +408,13 @@ func TestOpenSinks(t *testing.T) {
 		{"the same sink twice, second missing", sinks{ntfy("t", 3), ntfy("t", 3)}, []int{1}, sinks{ntfy("t", 3), ntfy("t", 3)}, []int{1}},
 	}
 	for _, tc := range cases {
-		keys := sinkKeys(openSinks(tc.before, nil))
+		keys := sinkKeys(openSinks(sinkServers{}, tc.before, nil))
 		var missing []string
 		for _, i := range tc.missing {
 			missing = append(missing, keys[i])
 		}
 		var got, want sinks
-		for _, o := range openSinks(tc.now, missing) {
+		for _, o := range openSinks(sinkServers{}, tc.now, missing) {
 			got = append(got, o.sink)
 		}
 		for _, i := range tc.wantOpen {
