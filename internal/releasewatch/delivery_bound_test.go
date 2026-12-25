@@ -100,9 +100,17 @@ func TestSeedEndsOpenDeliveriesOfEveryRoute(t *testing.T) {
 	other := cfg.ReleaseWatch.Routes[0]
 	other.Name = "other"
 	seeding.ReleaseWatch.Routes = []config.ReleaseWatchRoute{other}
-	svc, _ = hubService(t, hub, seeding)
+	svc, log := hubService(t, hub, seeding)
+	missed := svc.state.Pending("hf:a/m", cfg.ReleaseWatch.Routes[0].Name).Sinks
+	if len(missed) != 1 {
+		t.Fatalf("open sinks = %v, want the one that failed", missed)
+	}
 	if err := svc.Seed(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	line := "gave up the open delivery of hf:a/m to " + missed[0] + ": route " + cfg.ReleaseWatch.Routes[0].Name + ": seeded\n"
+	if strings.Count(log.String(), line) != 1 {
+		t.Errorf("log = %s, want one line %q", log, line)
 	}
 	svc, _ = hubService(t, hub, cfg)
 	tries := topicServer(t, hub, svc, nil)

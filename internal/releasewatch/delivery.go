@@ -290,11 +290,14 @@ func (s *State) SetPending(id, route string, left pendingDelivery) {
 	}
 }
 
-// ClearPending ends the open delivery of the item on every route.
-func (s *State) ClearPending(id string) {
+// ClearPending ends the open delivery of the item on every route and returns what it ended, by
+// route.
+func (s *State) ClearPending(id string) map[string]pendingDelivery {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ended := s.pending[id]
 	delete(s.pending, id)
+	return ended
 }
 
 // prunePendingLocked drops the records of items the seen-set does not hold: those are new.

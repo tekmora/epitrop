@@ -319,14 +319,16 @@ func (s *Service) Seed(ctx context.Context) error {
 }
 
 // seedSource marks everything the source lists now as seen and ends its open deliveries, also
-// those another route has.
+// those another route has. The sinks that miss a release for it get a line in the log.
 func (s *Service) seedSource(ctx context.Context, src config.ReleaseWatchSource) error {
 	items, err := FetchSource(ctx, s.client, src)
 	if err != nil {
 		return err
 	}
 	for j := 0; j < len(items); j++ {
-		s.state.ClearPending(items[j].ID)
+		for route, left := range s.state.ClearPending(items[j].ID) {
+			s.client.Logf("release-watch: gave up the open delivery of %s to %s: route %s: seeded\n", items[j].ID, strings.Join(left.Sinks, ", "), route)
+		}
 		if !s.state.Has(items[j].ID) {
 			s.state.MarkSeen(items[j].ID)
 			s.client.Logf("release-watch: seeded %s\n", items[j].ID)
