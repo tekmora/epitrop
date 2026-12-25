@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# Named, bash also runs with pipefail: without it, a pipeline fails only when its last command does.
+defaults:
+  run:
+    shell: bash
+
 env:
   # The Praetor engine this repository runs: the Git hooks install exactly this commit, and
   # tools/go/go.mod pins the same commit for the gates below. Move both together, with a

@@ -5,6 +5,7 @@
 package workflowguard
 
 import (
+	"cmp"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -33,6 +34,9 @@ const rangeBase = "${{ github.event.merge_group.base_sha || github.event.before 
 
 // groupCommit is the commit a merge group is tested at, and what a checkout takes by itself.
 const groupCommit = "${{ github.sha }}"
+
+// thisRepository is what a checkout reads by itself.
+const thisRepository = "${{ github.repository }}"
 
 // ownRunGroups are the concurrency groups that no two merge groups share: a merge group has no
 // pull request number, so the run id names the group. In a shared one, GitHub cancels a run that
@@ -101,6 +105,7 @@ func checkMergeGroup(raw []byte) ([]string, error) {
 			continue
 		}
 		found = append(found, name)
+		job.Defaults.Run.Shell = cmp.Or(job.Defaults.Run.Shell, wf.Defaults.Run.Shell)
 		if err := checkRequiredJob(job); err != nil {
 			return found, fmt.Errorf("%s: %w", name, err)
 		}
@@ -165,7 +170,7 @@ func checkCheckout(step guardedStep) error {
 	}
 	for key, value := range step.With {
 		key = strings.ToLower(key)
-		if key == "repository" || key == "ref" && value != groupCommit {
+		if key == "repository" && value != thisRepository || key == "ref" && value != groupCommit {
 			return fmt.Errorf("checks out %s %v, want the commit of the merge group", key, value)
 		}
 	}
@@ -222,6 +227,7 @@ func checkJobSteps(job guardedJob) error {
 		return err
 	}
 	for _, step := range job.Steps {
+		step.Shell = cmp.Or(step.Shell, job.Defaults.Run.Shell)
 		if err := checkRequiredStep(step); err != nil {
 			return fmt.Errorf("step %q %w", step.Name, err)
 		}
@@ -231,7 +237,8 @@ func checkJobSteps(job guardedJob) error {
 
 // checkRequiredStep refuses a step whose condition or continue-on-error would let the check
 // pass without it, one that reads another commit or a commit range from the push event only,
-// and a shell that runs past a failure. It does not judge what a script does.
+// and a shell that runs past a failure. step.Shell is the shell the step inherits when it names
+// none itself. It does not judge what a script does.
 func checkRequiredStep(step guardedStep) error {
 	switch {
 	case !conditionAllowed(step):
@@ -240,6 +247,8 @@ func checkRequiredStep(step guardedStep) error {
 		return fmt.Errorf("sets continue-on-error")
 	case strings.Contains(step.Run, "github.event.") || strings.Contains(step.Run, "github.event["):
 		return fmt.Errorf("reads the event in its script, want it in env")
+	case step.Shell == "" && hasPipe(step.Run):
+		return fmt.Errorf("has a pipe in its script, want the shell bash: the default has no pipefail")
 	}
 	if err := checkShell(step.Shell); err != nil {
 		return err
@@ -248,6 +257,12 @@ func checkRequiredStep(step guardedStep) error {
 		return err
 	}
 	return checkRangeEnv(step.Env)
+}
+
+// hasPipe reports whether a script has a | that is not part of ||. It does not parse the script,
+// so a | in a string or in a case pattern counts too.
+func hasPipe(script string) bool {
+	return strings.Contains(strings.ReplaceAll(script, "||", ""), "|")
 }
 
 // conditionAllowed reports whether a merge group and a pull request that is ready run the step,
@@ -404,6 +419,14 @@ func TestCheckMergeGroupSettings(t *testing.T) {
 		{"checkout of main", checkout + "ref: main\n", goJob, "checks out ref main"},
 		{"checkout of main, other case", mg + job + "    steps:\n      - uses: Actions/Checkout@v7\n        with:\n          REF: main\n", goJob, "checks out ref main"},
 		{"checkout of another repository", checkout + "repository: a/b\n", goJob, "checks out repository a/b"},
+		{"checkout of this repository", checkout + "repository: ${{ github.repository }}\n", goJob, ""},
+		{"main of this repository", checkout + "repository: ${{ github.repository }}\n          ref: main\n", goJob, "checks out ref main"},
+		{"pipe in the default shell", mg + job + "    steps:\n      - run: go test ./... | tee log\n", goJob, "has a pipe in its script"},
+		{"pipe after an or in the default shell", mg + job + "    steps:\n      - run: a || b |& tee log\n", goJob, "has a pipe in its script"},
+		{"or in the default shell", mg + job + "    steps:\n      - run: a || b\n", goJob, ""},
+		{"pipe in bash", mg + job + "    steps:\n      - shell: bash\n        run: a | b\n", goJob, ""},
+		{"pipe in bash of the job", mg + job + "    defaults:\n      run:\n        shell: bash\n    steps:\n      - run: a | b\n", goJob, ""},
+		{"pipe in bash of the workflow", mg + "defaults:\n  run:\n    shell: bash\n" + job + "    steps:\n      - run: a | b\n", goJob, ""},
 		{"bash", mg + "defaults:\n  run:\n    shell: bash\n" + job + "    defaults:\n      run:\n        shell: bash\n    steps:\n      - shell: bash\n", goJob, ""},
 		{"shell of a step", mg + job + "    steps:\n      - shell: bash {0}\n", goJob, "runs scripts with the shell"},
 		{"shell of a job", mg + job + "    defaults:\n      run:\n        shell: bash {0}\n", goJob, "runs scripts with the shell"},
