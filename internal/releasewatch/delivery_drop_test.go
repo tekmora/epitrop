@@ -141,19 +141,22 @@ func TestDropUsesNoRoomUnderTheCap(t *testing.T) {
 	}
 }
 
-// A delivery an organization source started stays open to it after a filtered source took part.
-func TestFilteredRetryLeavesTheDeliveryToAnySource(t *testing.T) {
-	cfg := hubConfig(t, rerankSource())
-	pushSinks(cfg, "a", "b")
-	route := cfg.ReleaseWatch.Routes[0]
-	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
-	svc, _ := hubService(t, hub, cfg)
-	svc.state.MarkSeen("hf:a/m")
-	svc.state.SetPending("hf:a/m", route.Name, pendingDelivery{Sinks: sinkKeys(openSinks(route.Sinks, nil))})
-	topicServer(t, svc, map[string]bool{"/b": true})
-	mustFailPass(t, svc)
-	if left := svc.state.Pending("hf:a/m", route.Name); len(left.Sinks) != 1 || left.Filtered {
-		t.Errorf("left = %+v, want one sink open to any source", left)
+// A retry by a filtered source keeps what the first delivery recorded: one an organization
+// source started stays open to any source, one a filtered source started only to filtered ones.
+func TestFilteredRetryKeepsWhoMayFinish(t *testing.T) {
+	for _, filtered := range []bool{false, true} {
+		cfg := hubConfig(t, rerankSource())
+		pushSinks(cfg, "a", "b")
+		route := cfg.ReleaseWatch.Routes[0]
+		hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
+		svc, _ := hubService(t, hub, cfg)
+		svc.state.MarkSeen("hf:a/m")
+		svc.state.SetPending("hf:a/m", route.Name, pendingDelivery{Sinks: sinkKeys(openSinks(route.Sinks, nil)), Filtered: filtered})
+		topicServer(t, svc, map[string]bool{"/b": true})
+		mustFailPass(t, svc)
+		if left := svc.state.Pending("hf:a/m", route.Name); len(left.Sinks) != 1 || left.Filtered != filtered {
+			t.Errorf("left = %+v, want one sink and filtered %t", left, filtered)
+		}
 	}
 }
 
