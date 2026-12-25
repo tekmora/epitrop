@@ -149,7 +149,7 @@ func checkShell(shell string) error {
 // checkRangeEnv refuses variables that take a commit range from the push event only.
 func checkRangeEnv(env map[string]string) error {
 	for key, value := range env {
-		if value != rangeBase && (key == "PUSH_BEFORE" || strings.Contains(value, "github.event.before")) {
+		if value != rangeBase && (key == "PUSH_BEFORE" || strings.Contains(value, "github.event.before") || strings.Contains(value, "github.event[")) {
 			return fmt.Errorf("starts its commit range at %s, want %s", value, rangeBase)
 		}
 	}
@@ -287,29 +287,32 @@ func TestRequiredChecksRunOnMergeGroups(t *testing.T) {
 	}
 }
 
-// rangeScripts are the commands with which the two steps of ci.yml read their commit range
-// outside a pull request. Each refuses an empty base.
+// rangeScripts are the scripts of the two steps of ci.yml that read a commit range. Outside a
+// pull request, each refuses an empty base.
 var rangeScripts = []string{
-	`git log -z --format='%H%n%B' "${PUSH_BEFORE:?no base commit}..$PUSH_HEAD" > "$RUNNER_TEMP/commit-messages"
-  go run ./tools/commitmsg -messages="$RUNNER_TEMP/commit-messages"`,
-	`go tool -modfile=tools/go/go.mod standardsctl docs references --path=. \
-    --base="${PUSH_BEFORE:?no base commit}" --head="$PUSH_HEAD"`,
+	`if [ "$EVENT_NAME" = "pull_request" ]; then
+  git log -z --format='%H%n%B' "$PR_BASE..$PR_HEAD" > "$RUNNER_TEMP/commit-messages"
+  printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-text.txt"
+  go run ./tools/commitmsg -messages="$RUNNER_TEMP/commit-messages" -text="$RUNNER_TEMP/pr-text.txt"
+else
+  git log -z --format='%H%n%B' "${PUSH_BEFORE:?no base commit}..$PUSH_HEAD" > "$RUNNER_TEMP/commit-messages"
+  go run ./tools/commitmsg -messages="$RUNNER_TEMP/commit-messages"
+fi
+`,
+	`if [ "$EVENT_NAME" = "pull_request" ]; then
+  printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-body.txt"
+  go tool -modfile=tools/go/go.mod standardsctl docs references --path=. \
+    --base="$PR_BASE" --head="$PR_HEAD" --pr-body-file="$RUNNER_TEMP/pr-body.txt"
+else
+  go tool -modfile=tools/go/go.mod standardsctl docs references --path=. \
+    --base="${PUSH_BEFORE:?no base commit}" --head="$PUSH_HEAD"
+fi
+`,
 }
 
-// rangeScript returns the commands a step runs on a push and on a merge group, and false when
-// the step does not choose between them and a pull request in the one form the guard reads, or
-// does not take its range from the event.
-func rangeScript(step guardedStep) (string, bool) {
-	script, isChoice := strings.CutPrefix(strings.TrimSpace(step.Run), "if [ \"$EVENT_NAME\" = \"pull_request\" ]; then\n")
-	script, isWhole := strings.CutSuffix(script, "\nfi")
-	forPR, other, hasOther := strings.Cut(script, "\nelse\n")
-	return strings.TrimSpace(other), isChoice && isWhole && hasOther && !strings.Contains(forPR, "elif") && step.Env["EVENT_NAME"] == "${{ github.event_name }}" &&
-		step.Env["PUSH_BEFORE"] == rangeBase && step.Env["PUSH_HEAD"] == groupCommit
-}
-
-// TestCommitRangeStepsNameTheirBase pins what the two steps of ci.yml that read a commit range
-// do on a merge group, whole: a command that ignores the base, or its own failure, passes the
-// check on nothing.
+// TestCommitRangeStepsNameTheirBase pins the scripts of these two steps whole, and the fields
+// that choose their branch and range: a script that ignores the base, or its own failure, passes
+// the check on nothing.
 func TestCommitRangeStepsNameTheirBase(t *testing.T) {
 	raw, err := os.ReadFile("../../.github/workflows/ci.yml")
 	if err != nil {
@@ -321,8 +324,8 @@ func TestCommitRangeStepsNameTheirBase(t *testing.T) {
 	}
 	var scripts []string
 	for _, step := range wf.Jobs["go"].Steps {
-		if script, ok := rangeScript(step); ok {
-			scripts = append(scripts, script)
+		if step.Env["EVENT_NAME"] == "${{ github.event_name }}" && step.Env["PUSH_BEFORE"] == rangeBase && step.Env["PUSH_HEAD"] == groupCommit {
+			scripts = append(scripts, step.Run)
 		}
 	}
 	if !slices.Equal(scripts, rangeScripts) {
@@ -357,6 +360,7 @@ func TestCheckMergeGroup(t *testing.T) {
 		{"action on a draft only", mg + job + "    steps:\n      - if: github.event.pull_request.draft == true\n        uses: a/b@v1\n", goJob, "has the condition"},
 		{"push base in another name", mg + job + "    steps:\n      - env:\n          BASE: ${{ github.event.before }}\n", goJob, "starts its commit range at"},
 		{"comment names the push base", mg + "# github.event.before\n" + job + "    steps: []\n", goJob, ""},
+		{"push base by its index", mg + job + "    steps:\n      - env:\n          BASE: ${{ github.event['before'] }}\n", goJob, "starts its commit range at"},
 		{"no required check", "on: workflow_dispatch\njobs:\n  build:\n    if: false\n", nil, ""},
 		{"named job hides its id", "on: [push]\njobs:\n  go:\n    name: other\n", nil, ""},
 		{"no trigger", "on:\n  push:\n" + job + "    steps: []\n", goJob, "does not run on merge_group"},
