@@ -83,6 +83,7 @@ func TestHuggingFaceSourceLimits(t *testing.T) {
 		{"pipeline_tag", HuggingFaceSource{PipelineTag: id(128)[0]}, HuggingFaceSource{PipelineTag: id(129)[0]}},
 		{"licenses", HuggingFaceSource{Licenses: id(128)}, HuggingFaceSource{Licenses: id(129)}},
 		{"licenses", HuggingFaceSource{Licenses: []string{"unknown-1"}}, HuggingFaceSource{Licenses: []string{"UNKNOWN"}}},
+		{"licenses", HuggingFaceSource{Licenses: []string{"openrail++"}}, HuggingFaceSource{Licenses: []string{"+openrail"}}},
 		{"licenses", HuggingFaceSource{Licenses: ids(32)}, HuggingFaceSource{Licenses: ids(33)}},
 		{"max_parameters", HuggingFaceSource{MaxParameters: 9007199254740991}, HuggingFaceSource{MaxParameters: 9007199254740992}},
 		{"max_parameters", HuggingFaceSource{MaxParameters: 0}, HuggingFaceSource{MaxParameters: -1}},

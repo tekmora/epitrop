@@ -150,8 +150,8 @@ type openSink struct {
 	alone bool
 }
 
-// answers reports whether the sink is the one the state recorded under key. A sink that is
-// and was the only one with its target stays the same when its labels or priority change.
+// answers reports whether the sink is the one the state recorded under key. A sink that has
+// been the only one with its target since then stays the same when its labels or priority change.
 // Among several with one target those settings are what tells them apart.
 func (o openSink) answers(key string) bool {
 	if strings.TrimSuffix(key, "#1") == strings.TrimSuffix(o.key, "#1") {

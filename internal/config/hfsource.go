@@ -22,7 +22,7 @@ const (
 
 var (
 	hfPipelineTagPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
-	hfLicensePattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	hfLicensePattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]*$`)
 )
 
 // HuggingFaceSource watches the models of a kind, of an organization, or both, and passes
