@@ -54,8 +54,9 @@ func TestHuggingFaceSourceRefused(t *testing.T) {
 		{"with github", `{"github": "o/r", "huggingface": {"org": "o"}}`, "exactly one of"},
 		{"with huggingface_org", `{"huggingface_org": "o", "huggingface": {"org": "o"}}`, "exactly one of"},
 		{"with both", `{"github": "o/r", "huggingface_org": "o", "huggingface": {"org": "o"}}`, "exactly one of"},
-		{"dot org", `{"huggingface": {"org": ".."}}`, "invalid org"},
-		{"unknown license listed", `{"huggingface": {"org": "o", "licenses": ["Unknown"]}}`, "always reported"},
+		{"dot org", `{"huggingface": {"org": "."}}`, "huggingface/org"},
+		{"two dot org", `{"huggingface": {"org": ".."}}`, "huggingface/org"},
+		{"unknown license listed", `{"huggingface": {"org": "o", "licenses": ["Unknown"]}}`, "licenses/0"},
 		{"unknown field", `{"huggingface": {"org": "o", "max_params": 1}}`, "max_params"},
 		{"order", `{"huggingface": {"org": "o", "order": "downloads"}}`, "order"},
 		{"parameters above the exact range", `{"huggingface": {"org": "o", "max_parameters": 9007199254740992}}`, "max_parameters"},
@@ -81,6 +82,7 @@ func TestHuggingFaceSourceLimits(t *testing.T) {
 	}{
 		{"pipeline_tag", HuggingFaceSource{PipelineTag: id(128)[0]}, HuggingFaceSource{PipelineTag: id(129)[0]}},
 		{"licenses", HuggingFaceSource{Licenses: id(128)}, HuggingFaceSource{Licenses: id(129)}},
+		{"licenses", HuggingFaceSource{Licenses: []string{"unknown-1"}}, HuggingFaceSource{Licenses: []string{"UNKNOWN"}}},
 		{"licenses", HuggingFaceSource{Licenses: ids(32)}, HuggingFaceSource{Licenses: ids(33)}},
 		{"max_parameters", HuggingFaceSource{MaxParameters: 9007199254740991}, HuggingFaceSource{MaxParameters: 9007199254740992}},
 		{"max_parameters", HuggingFaceSource{MaxParameters: 0}, HuggingFaceSource{MaxParameters: -1}},
@@ -129,6 +131,8 @@ func TestValidateHuggingFaceSource(t *testing.T) {
 	}{
 		{"neither org nor kind", func(s *HuggingFaceSource) { s.Org, s.PipelineTag = "", "" }, "must specify org, pipeline_tag or both"},
 		{"org", func(s *HuggingFaceSource) { s.Org = "a/b" }, "invalid org"},
+		{"dot org", func(s *HuggingFaceSource) { s.Org = ".." }, "invalid org"},
+		{"unknown license listed", func(s *HuggingFaceSource) { s.Licenses = []string{"Unknown"} }, "always reported"},
 		{"kind", func(s *HuggingFaceSource) { s.PipelineTag = "Text Ranking" }, "invalid pipeline_tag"},
 		{"long kind", func(s *HuggingFaceSource) { s.PipelineTag = strings.Repeat("a", 129) }, "invalid pipeline_tag"},
 		{"order", func(s *HuggingFaceSource) { s.Order = "" }, "order must be"},

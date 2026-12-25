@@ -118,6 +118,7 @@ func (s *Service) RunPass(ctx context.Context) error {
 			break
 		}
 	}
+	s.trimPending()
 	s.saveAgain(&tally)
 	s.logPassSummary(tally, throttled)
 
@@ -127,7 +128,7 @@ func (s *Service) RunPass(ctx context.Context) error {
 	return nil
 }
 
-// saveAgain saves the seen-set once more when the last save of the pass failed. Without it a
+// saveAgain saves the seen-set once more when the file is behind at the end of a pass. Without it a
 // delivery that could not be saved stays out of the file until something else is saved, and a
 // restart before that repeats it.
 func (s *Service) saveAgain(tally *passTally) {
@@ -298,7 +299,7 @@ func (s *Service) Seed(ctx context.Context) error {
 		route := s.cfg.ReleaseWatch.Routes[r]
 		for i := 0; i < len(route.Sources); i++ {
 			src := route.Sources[i]
-			if err := s.seedSource(ctx, route.Name, src); err != nil {
+			if err := s.seedSource(ctx, src); err != nil {
 				s.client.Logf("release-watch: source %s failed: %v\n", sourceIdentifier(src), err)
 				failedSources = append(failedSources, sourceIdentifier(src))
 				continue
@@ -317,14 +318,15 @@ func (s *Service) Seed(ctx context.Context) error {
 	return nil
 }
 
-// seedSource marks everything the source lists now as seen.
-func (s *Service) seedSource(ctx context.Context, routeName string, src config.ReleaseWatchSource) error {
+// seedSource marks everything the source lists now as seen and ends its open deliveries, also
+// those another route has.
+func (s *Service) seedSource(ctx context.Context, src config.ReleaseWatchSource) error {
 	items, err := FetchSource(ctx, s.client, src)
 	if err != nil {
 		return err
 	}
 	for j := 0; j < len(items); j++ {
-		s.state.SetPending(items[j].ID, routeName, pendingDelivery{})
+		s.state.ClearPending(items[j].ID)
 		if !s.state.Has(items[j].ID) {
 			s.state.MarkSeen(items[j].ID)
 			s.client.Logf("release-watch: seeded %s\n", items[j].ID)

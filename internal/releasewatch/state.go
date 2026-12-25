@@ -1,12 +1,14 @@
 package releasewatch
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,7 +43,7 @@ type State struct {
 	seen     map[string]string
 	polled   map[string]string
 	pending  map[string]map[string]pendingDelivery
-	// unsaved says that the last save failed, so the file is behind.
+	// unsaved says that the file is behind: the last save failed, or a trim is not saved yet.
 	unsaved bool
 }
 
@@ -141,7 +143,7 @@ func (s *State) Count() int {
 	return len(s.seen)
 }
 
-// Unsaved reports whether the last save failed.
+// Unsaved reports whether the file is behind the state.
 func (s *State) Unsaved() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -160,9 +162,9 @@ func (s *State) saveLocked() error {
 	if err := os.MkdirAll(s.stateDir, 0o750); err != nil {
 		return fmt.Errorf("create state_dir %s: %w", s.stateDir, err)
 	}
+	s.prunePendingLocked()
 	s.pruneSeenLocked()
 	s.prunePolledLocked(time.Now())
-	s.prunePendingLocked()
 
 	sf := SeenFile{
 		Version: seenFileVersion,
@@ -192,27 +194,43 @@ func (s *State) prunePolledLocked(now time.Time) {
 	}
 }
 
+// pruneSeenLocked drops the oldest ids beyond MaxSeenRecords. One with an open delivery stays:
+// a sink still waits for it, and without the id the others would get the item again.
 func (s *State) pruneSeenLocked() {
-	if len(s.seen) <= MaxSeenRecords {
+	over := len(s.seen) - MaxSeenRecords
+	if over <= 0 {
 		return
 	}
+	ids := s.oldestFirstLocked(func(id string) bool { return len(s.pending[id]) == 0 })
+	for i := 0; i < min(over, len(ids)); i++ {
+		delete(s.seen, ids[i])
+	}
+}
+
+// oldestFirstLocked returns the seen ids that keep holds for, the longest seen first. A time
+// that does not parse counts as the oldest.
+func (s *State) oldestFirstLocked(keep func(id string) bool) []string {
 	type entry struct {
 		id   string
 		seen time.Time
 	}
 	entries := make([]entry, 0, len(s.seen))
-	for id, tsStr := range s.seen {
-		t, err := time.Parse(time.RFC3339, tsStr)
-		if err != nil {
-			t = time.Unix(0, 0)
+	for id, at := range s.seen {
+		if !keep(id) {
+			continue
 		}
-		entries = append(entries, entry{id: id, seen: t})
+		seen, err := time.Parse(time.RFC3339, at)
+		if err != nil {
+			seen = time.Unix(0, 0)
+		}
+		entries = append(entries, entry{id: id, seen: seen})
 	}
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].seen.Before(entries[j].seen)
+	slices.SortFunc(entries, func(a, b entry) int {
+		return cmp.Or(a.seen.Compare(b.seen), strings.Compare(a.id, b.id))
 	})
-	dropCount := len(entries) - MaxSeenRecords
-	for i := 0; i < dropCount; i++ {
-		delete(s.seen, entries[i].id)
+	ids := make([]string, 0, len(entries))
+	for i := 0; i < len(entries); i++ {
+		ids = append(ids, entries[i].id)
 	}
+	return ids
 }

@@ -712,7 +712,8 @@
                     },
                     "huggingface_org": {
                       "type": "string",
-                      "pattern": "^[A-Za-z0-9_.-]+$"
+                      "pattern": "^[A-Za-z0-9_.-]+$",
+                      "not": { "enum": [".", ".."] }
                     },
                     "huggingface": {
                       "type": "object",
@@ -733,7 +734,8 @@
                       "properties": {
                         "org": {
                           "type": "string",
-                          "pattern": "^[A-Za-z0-9_.-]+$"
+                          "pattern": "^[A-Za-z0-9_.-]+$",
+                          "not": { "enum": [".", ".."] }
                         },
                         "pipeline_tag": {
                           "type": "string",
@@ -757,13 +759,14 @@
                         },
                         "licenses": {
                           "type": "array",
-                          "description": "License ids that pass; an empty list lets every license pass. A model whose license is unknown always passes, so listing unknown is refused at start.",
+                          "description": "License ids that pass; an empty list lets every license pass. A model whose license is unknown always passes, so listing unknown is refused.",
                           "default": [],
                           "maxItems": 32,
                           "items": {
                             "type": "string",
                             "maxLength": 128,
-                            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                            "not": { "pattern": "^[Uu][Nn][Kk][Nn][Oo][Ww][Nn]$" }
                           }
                         },
                         "interval_hours": {

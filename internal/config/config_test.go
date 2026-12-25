@@ -1152,7 +1152,7 @@ func TestReleaseWatchNegative(t *testing.T) {
 		{
 			name:    "huggingface org ..",
 			body:    fmt.Sprintf(`{"release_watch": {"state_dir": %s, "routes": [{"name": "route-a", "sources": [{"huggingface_org": ".."}], "sinks": [{"github_issue": {"repo": "owner/consumer"}}]}]}}`, st),
-			wantErr: "invalid org",
+			wantErr: "sources/0/huggingface_org",
 		},
 		{
 			name:    "source with zero kinds",

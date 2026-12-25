@@ -29,7 +29,7 @@ func TestCorrectedSinkLogsWhatItDrops(t *testing.T) {
 	svc, stdout := hubService(t, hub, cfg)
 	mustPass(t, svc)
 	for _, id := range []string{"hf:a/1", "hf:a/2"} {
-		if line := "dropped the open delivery of " + id + " to github_issue:owner/consumer: route "; strings.Count(stdout.String(), line) != 1 {
+		if line := "dropped the open delivery of " + id + " to github_issue:owner/consumer@"; strings.Count(stdout.String(), line) != 1 {
 			t.Errorf("log = %s, want one line with %q", stdout, line)
 		}
 	}

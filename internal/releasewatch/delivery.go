@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/tekmora/epitrop/internal/config"
 )
@@ -98,17 +99,20 @@ func (s *Service) dropRemovedSinks(route config.ReleaseWatchRoute, id string) (p
 	if len(saved.Sinks) == 0 {
 		return saved, nil
 	}
-	left := sinkKeys(openSinks(route.Sinks, saved.Sinks))
-	if len(left) == len(saved.Sinks) {
-		return saved, nil
-	}
+	open := openSinks(route.Sinks, saved.Sinks)
+	dropped := false
 	for i := 0; i < len(saved.Sinks); i++ {
-		if !slices.Contains(left, saved.Sinks[i]) {
+		if !slices.ContainsFunc(open, func(o openSink) bool { return o.answers(saved.Sinks[i]) }) {
 			s.client.Logf("release-watch: dropped the open delivery of %s to %s: route %s no longer has that sink\n", id, saved.Sinks[i], route.Name)
+			dropped = true
 		}
 	}
-	saved.Sinks = left
+	// The names of today, so a sink whose labels or priority changed is found by them next time.
+	saved.Sinks = sinkKeys(open)
 	s.state.SetPending(id, route.Name, saved)
+	if !dropped {
+		return saved, nil
+	}
 	return saved, s.state.Save()
 }
 
@@ -132,28 +136,50 @@ func joinFailure(failed, err error) error {
 	return errors.Join(failed, err)
 }
 
-// openSink is a sink an item is still to be delivered to and its name in the state.
+// openSink is a sink an item is still to be delivered to and its name in the state. The name
+// holds the target, a hash of the other settings and, when the route has more than one sink
+// with the target, a number that is above 1 only for a repeated identical sink:
+// "target@settings" or "target@settings#1". It does not depend on the order of the sinks.
 type openSink struct {
-	sink config.ReleaseWatchSink
-	key  string
+	sink   config.ReleaseWatchSink
+	target string
+	// key is the name of the sink in the state.
+	key string
+	// alone says that no other sink of the route has the target.
+	alone bool
+}
+
+// answers reports whether the sink is the one the state recorded under key. A sink that is
+// and was the only one with its target stays the same when its labels or priority change.
+// Among several with one target those settings are what tells them apart.
+func (o openSink) answers(key string) bool {
+	if strings.TrimSuffix(key, "#1") == strings.TrimSuffix(o.key, "#1") {
+		return true
+	}
+	target, _, _ := strings.Cut(key, "@")
+	return o.alone && !strings.Contains(key, "#") && target == o.target
 }
 
 // openSinks returns the sinks named in missing, or every sink when missing is empty: the item
 // is new then. A sink the route got after a half delivery is not in missing, so it does not get
-// that item. Sinks with one target are told apart by their place among each other: the second
-// has the key of the first with #2 added. Changing the order or number of such sinks while a
-// delivery is open can finish it at the wrong one of them, or end it.
+// that item.
 func openSinks(sinks []config.ReleaseWatchSink, missing []string) []openSink {
-	open := make([]openSink, 0, len(sinks))
-	count := make(map[string]int, len(sinks))
+	targets := make(map[string]int, len(sinks))
 	for i := 0; i < len(sinks); i++ {
-		key := sinkTarget(sinks[i])
-		count[key]++
-		if n := count[key]; n > 1 {
-			key += "#" + strconv.Itoa(n)
+		targets[sinkTarget(sinks[i])]++
+	}
+	open := make([]openSink, 0, len(sinks))
+	same := make(map[string]int, len(sinks))
+	for i := 0; i < len(sinks); i++ {
+		o := openSink{sink: sinks[i], target: sinkTarget(sinks[i])}
+		o.key = o.target + "@" + sinkSettings(sinks[i])
+		o.alone = targets[o.target] == 1
+		if !o.alone {
+			same[o.key]++
+			o.key += "#" + strconv.Itoa(same[o.key])
 		}
-		if len(missing) == 0 || slices.Contains(missing, key) {
-			open = append(open, openSink{sink: sinks[i], key: key})
+		if len(missing) == 0 || slices.ContainsFunc(missing, o.answers) {
+			open = append(open, o)
 		}
 	}
 	return open
@@ -168,8 +194,7 @@ func sinkKeys(sinks []openSink) []string {
 }
 
 // sinkTarget names where a sink delivers to. A topic is all a reader needs to read its
-// notifications, so the key holds only its hash. Labels and priority are left out: changing
-// them does not make another sink.
+// notifications, so the key holds only its hash.
 func sinkTarget(sink config.ReleaseWatchSink) string {
 	if sink.GitHubIssue != nil {
 		return "github_issue:" + sink.GitHubIssue.Repo
@@ -179,6 +204,19 @@ func sinkTarget(sink config.ReleaseWatchSink) string {
 		return "ntfy:" + hex.EncodeToString(sum[:8])
 	}
 	return ""
+}
+
+// sinkSettings is a hash of what a sink has besides its target: labels or priority.
+func sinkSettings(sink config.ReleaseWatchSink) string {
+	settings := ""
+	if sink.GitHubIssue != nil {
+		settings = fmt.Sprintf("%q", sink.GitHubIssue.Labels)
+	}
+	if sink.Ntfy != nil {
+		settings = strconv.Itoa(sink.Ntfy.Priority)
+	}
+	sum := sha256.Sum256([]byte(settings))
+	return hex.EncodeToString(sum[:8])
 }
 
 // deliverToSink delivers the item to the one sink kind the entry names and reports whether
@@ -232,12 +270,48 @@ func (s *State) SetPending(id, route string, left pendingDelivery) {
 	}
 }
 
-// prunePendingLocked drops the records of items the seen-set no longer holds: those are
-// new again, and it bounds the records by the seen-set.
+// ClearPending ends the open delivery of the item on every route.
+func (s *State) ClearPending(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.pending, id)
+}
+
+// prunePendingLocked drops the records of items the seen-set does not hold: those are new.
 func (s *State) prunePendingLocked() {
 	for id := range s.pending {
 		if _, ok := s.seen[id]; !ok {
 			delete(s.pending, id)
+		}
+	}
+}
+
+// TrimPending ends the open deliveries of the oldest items beyond limit and returns what it
+// ended, by item and route. The items stay seen, so the sinks that have them do not get them
+// again. The caller saves; until then the file counts as behind.
+func (s *State) TrimPending(limit int) map[string]map[string]pendingDelivery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := s.oldestFirstLocked(func(id string) bool { return len(s.pending[id]) > 0 })
+	if len(ids) <= limit {
+		return nil
+	}
+	ids = ids[:len(ids)-limit]
+	ended := make(map[string]map[string]pendingDelivery, len(ids))
+	for i := 0; i < len(ids); i++ {
+		ended[ids[i]] = s.pending[ids[i]]
+		delete(s.pending, ids[i])
+	}
+	s.unsaved = true
+	return ended
+}
+
+// trimPending keeps the number of open deliveries bounded. A sink that is down for long enough
+// to pass the bound loses the oldest ones, so each gets a line in the log.
+func (s *Service) trimPending() {
+	for id, routes := range s.state.TrimPending(MaxPendingRecords) {
+		for route, left := range routes {
+			s.client.Logf("release-watch: gave up the open delivery of %s to %s: route %s: more than %d releases have one\n", id, strings.Join(left.Sinks, ", "), route, MaxPendingRecords)
 		}
 	}
 }

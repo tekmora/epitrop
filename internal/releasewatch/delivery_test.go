@@ -398,6 +398,14 @@ func TestOpenSinks(t *testing.T) {
 		{"one topic twice, first missing", sinks{ntfy("t", 3), ntfy("t", 5)}, []int{0}, sinks{ntfy("t", 3), ntfy("t", 5)}, []int{0}},
 		{"one topic twice, second missing", sinks{ntfy("t", 3), ntfy("t", 5)}, []int{1}, sinks{ntfy("t", 3), ntfy("t", 5)}, []int{1}},
 		{"one repository three times", sinks{issue("o/a", "x"), issue("o/a", "y"), issue("o/a", "z")}, []int{0, 2}, sinks{issue("o/a", "x"), issue("o/a", "y"), issue("o/a", "z")}, []int{0, 2}},
+		{"one repository twice, swapped", sinks{issue("o/a", "x"), issue("o/a", "y")}, []int{1}, sinks{issue("o/a", "y"), issue("o/a", "x")}, []int{0}},
+		{"one topic twice, swapped", sinks{ntfy("t", 3), ntfy("t", 5)}, []int{0}, sinks{ntfy("t", 5), ntfy("t", 3)}, []int{1}},
+		{"one put before the missing sink", sinks{ntfy("t", 3), issue("o/a", "x")}, []int{1}, sinks{ntfy("t", 3), issue("o/a", "y"), issue("o/a", "x")}, []int{2}},
+		{"the served one of two removed", sinks{issue("o/a", "x"), issue("o/a", "y")}, []int{1}, sinks{issue("o/a", "y")}, []int{0}},
+		{"the missing one of two removed", sinks{issue("o/a", "x"), issue("o/a", "y")}, []int{1}, sinks{issue("o/a", "x")}, nil},
+		{"the missing one of two changed", sinks{issue("o/a", "x"), issue("o/a", "y")}, []int{1}, sinks{issue("o/a", "x"), issue("o/a", "z")}, nil},
+		{"the missing sink changed and one added", sinks{ntfy("t", 3), issue("o/a", "x")}, []int{1}, sinks{issue("o/a", "y"), issue("o/a", "z")}, nil},
+		{"the same sink twice, second missing", sinks{ntfy("t", 3), ntfy("t", 3)}, []int{1}, sinks{ntfy("t", 3), ntfy("t", 3)}, []int{1}},
 	}
 	for _, tc := range cases {
 		keys := sinkKeys(openSinks(tc.before, nil))
