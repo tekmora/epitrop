@@ -144,10 +144,12 @@ func TestChangedSinkIsRecordedAnew(t *testing.T) {
 
 	route := &cfg.ReleaseWatch.Routes[0]
 	route.Sinks[0].GitHubIssue.Labels = []string{"new"}
+	svc, _ = hubService(t, hub, cfg)
 	mustFailPass(t, svc)
 	joined := config.ReleaseWatchSink{GitHubIssue: &config.GitHubIssueSink{Repo: "owner/consumer", Labels: []string{"joined"}}}
 	route.Sinks = append([]config.ReleaseWatchSink{joined}, route.Sinks...)
 	hub.failIssues = false
+	svc, _ = hubService(t, hub, cfg)
 	mustPass(t, svc)
 	if len(hub.issues) != 1 || hub.issues[0].Labels[0] != "new" {
 		t.Errorf("issues = %+v, want one at the changed sink", hub.issues)

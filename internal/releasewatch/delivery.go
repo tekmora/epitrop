@@ -100,19 +100,18 @@ func (s *Service) dropRemovedSinks(route config.ReleaseWatchRoute, id string) (p
 		return saved, nil
 	}
 	open := openSinks(route.Sinks, saved.Sinks)
-	dropped := false
 	for i := 0; i < len(saved.Sinks); i++ {
 		if !slices.ContainsFunc(open, func(o openSink) bool { return o.answers(saved.Sinks[i]) }) {
 			s.client.Logf("release-watch: dropped the open delivery of %s to %s: route %s no longer has that sink\n", id, saved.Sinks[i], route.Name)
-			dropped = true
 		}
 	}
 	// The names of today, so a sink whose labels or priority changed is found by them next time.
-	saved.Sinks = sinkKeys(open)
-	s.state.SetPending(id, route.Name, saved)
-	if !dropped {
+	today := sinkKeys(open)
+	if slices.Equal(today, saved.Sinks) {
 		return saved, nil
 	}
+	saved.Sinks = today
+	s.state.SetPending(id, route.Name, saved)
 	return saved, s.state.Save()
 }
 
