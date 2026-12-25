@@ -30,10 +30,11 @@ func TestFullSeenSetKeepsAnOpenDelivery(t *testing.T) {
 
 	fillSeen(svc.state, MaxSeenRecords+1)
 	svc.state.seen["hf:a/m"] = "unreadable, so the oldest"
+	svc.state.seen["hf:x/00005"] = "unreadable too"
 	if err := svc.state.Save(); err != nil {
 		t.Fatal(err)
 	}
-	if n := svc.state.Count(); n != MaxSeenRecords || svc.state.Has("hf:x/00001") || !svc.state.Has("hf:x/00002") {
+	if n := svc.state.Count(); n != MaxSeenRecords || svc.state.Has("hf:x/00000") || svc.state.Has("hf:x/00005") || !svc.state.Has("hf:x/00001") {
 		t.Errorf("%d seen, want %d with the two oldest delivered ones dropped", n, MaxSeenRecords)
 	}
 	svc, _ = hubService(t, hub, cfg)
