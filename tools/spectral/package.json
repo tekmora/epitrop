@@ -11,7 +11,7 @@
   },
   "overrides": {
     "@rollup/plugin-commonjs": {
-      "glob": "15.0.9"
+      "glob": "15.0.10"
     }
   }
 }
