@@ -1,9 +1,9 @@
 # Read by uv pip compile through --overrides (header of requirements.txt). semgrep pins
 # mcp==1.29.0 and wcmatch~=8.3, both inside advisories with a fixed release outside those
-# ranges; each line lifts one pin to its first patched release. Drop a line once semgrep's
+# ranges; each line lifts one pin past its advisories. Drop a line once semgrep's
 # own range reaches it.
 # mcp: GHSA-84m7-p3x7-pcfv, GHSA-rwrf-2pqf-9j8j, GHSA-5h93-6whr-6q8j, GHSA-w4fh-qvv9-3v23,
 # GHSA-qx49-fqc8-xw99 (fixed in 1.30.0)
 mcp==1.30.0
-# wcmatch: GHSA-53pm-wgxf-c6qf (fixed in 11.2)
-wcmatch==11.2
+# wcmatch: GHSA-53pm-wgxf-c6qf (fixed in 11.2), GHSA-5fhc-4v76-7q52 (fixed in 13.0.0)
+wcmatch==13.0.2
