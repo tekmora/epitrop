@@ -6,6 +6,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     branches: [main]
+  merge_group:
 
 permissions:
   contents: read
@@ -39,13 +40,15 @@ jobs:
           go-version-file: 'go.mod'
       - name: Commit messages and the pull request text name no model or coding tool as an author
         # On a pull request: the commits it adds and its text. On a push: the commits the push
-        # brought, so the text a squash merge was given is read as well.
+        # brought, so the text a squash merge was given is read as well. On a merge group: the
+        # commits the queue is about to land; the event names their base in a field of its
+        # own. Without a base there is no range to read, and the steps say so and fail.
         env: &push-range
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
-          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_BEFORE: ${{ github.event.merge_group.base_sha || github.event.before }}
           PUSH_HEAD: ${{ github.sha }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
@@ -53,7 +56,7 @@ jobs:
             printf '%s\n' "$PR_BODY" > "$RUNNER_TEMP/pr-text.txt"
             go run ./tools/commitmsg -messages="$RUNNER_TEMP/commit-messages" -text="$RUNNER_TEMP/pr-text.txt"
           else
-            git log -z --format='%H%n%B' "$PUSH_BEFORE..$PUSH_HEAD" > "$RUNNER_TEMP/commit-messages"
+            git log -z --format='%H%n%B' "${PUSH_BEFORE:?no base commit}..$PUSH_HEAD" > "$RUNNER_TEMP/commit-messages"
             go run ./tools/commitmsg -messages="$RUNNER_TEMP/commit-messages"
           fi
       - name: Sandbox runner dependencies
@@ -195,5 +198,5 @@ jobs:
               --base="$PR_BASE" --head="$PR_HEAD" --pr-body-file="$RUNNER_TEMP/pr-body.txt"
           else
             go tool -modfile=tools/go/go.mod standardsctl docs references --path=. \
-              --base="$PUSH_BEFORE" --head="$PUSH_HEAD"
+              --base="${PUSH_BEFORE:?no base commit}" --head="$PUSH_HEAD"
           fi
