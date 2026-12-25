@@ -171,7 +171,8 @@ release_watch:
             licenses:
               - apache-2.0
               - mit
-            # Least time between two polls; without it every pass polls the source.
+            # Least time between two polls; without it every pass polls the source. A poll
+            # that failed or left a release undelivered is repeated on the next pass.
             interval_hours: 168
       sinks:
         - github_issue:

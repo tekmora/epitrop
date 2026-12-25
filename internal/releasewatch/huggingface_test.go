@@ -28,6 +28,8 @@ type fakeHub struct {
 	listed string
 	// onPush runs after a push was taken, when set.
 	onPush func()
+	// onList runs after the model list was answered, when set.
+	onList func()
 	// remaining is the rate limit left that the answer to a filed issue names; empty names none.
 	remaining string
 	queries   []url.Values
@@ -42,6 +44,9 @@ func (h *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.queries = append(h.queries, r.URL.Query())
 		w.WriteHeader(cmp.Or(h.modelsStatus, http.StatusOK))
 		testWrite(w, h.models)
+		if h.onList != nil {
+			h.onList()
+		}
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/issues"):
 		testWrite(w, cmp.Or(h.listed, "[]"))
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues"):
@@ -161,6 +166,7 @@ func TestFilteredSourceReportsUnknowns(t *testing.T) {
 		{"negative parameter count", model("a/m", "text-ranking", -1, apache), "parameters: unknown\nlicense: apache-2.0", "unknown: parameter count"},
 		{"no license", model("a/m", "text-ranking", 5, `"transformers"`), "parameters: 5\nlicense: unknown", "unknown: license"},
 		{"license named unknown", model("a/m", "text-ranking", 5, `"license:unknown"`), "parameters: 5\nlicense: unknown", "unknown: license"},
+		{"license named Unknown", model("a/m", "text-ranking", 5, `"license:Unknown"`), "parameters: 5\nlicense: unknown", "unknown: license"},
 		{"neither", `{"id":"a/m","pipeline_tag":"text-ranking"}`, "parameters: unknown\nlicense: unknown", "unknown: parameter count, license"},
 	}
 	for _, tc := range cases {

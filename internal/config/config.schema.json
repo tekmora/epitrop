@@ -768,7 +768,7 @@
                         },
                         "interval_hours": {
                           "type": "integer",
-                          "description": "Least time between two polls of this source; 0 polls on every pass.",
+                          "description": "Least time between two polls of this source; 0 polls on every pass. A poll that failed, or that left a release deferred or not delivered, is repeated on the next pass.",
                           "default": 0,
                           "minimum": 0,
                           "maximum": 8760

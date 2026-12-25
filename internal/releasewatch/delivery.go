@@ -43,13 +43,12 @@ func (f sinkFailures) spent(sink openSink) bool {
 // missing; each delivery saves both together. A sink that fails is left to a later pass and
 // does not keep the item from the sinks after it.
 func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRoute, item ReleaseItem, failures sinkFailures) (bool, error) {
-	saved := s.state.Pending(item.ID, route.Name)
-	open := openSinks(route.Sinks, saved.Sinks)
-	if len(open) == 0 {
-		// The sink that was missing is no longer configured.
-		s.state.SetPending(item.ID, route.Name, pendingDelivery{})
-		return false, s.state.Save()
+	halfDelivered := len(s.state.Pending(item.ID, route.Name).Sinks) > 0
+	saved, err := s.dropRemovedSinks(route, item.ID)
+	if err != nil || (halfDelivered && len(saved.Sinks) == 0) {
+		return false, err
 	}
+	open := openSinks(route.Sinks, saved.Sinks)
 	missing := sinkKeys(open)
 	anyFiled := false
 	var failed error
@@ -76,6 +75,28 @@ func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRout
 		missing, saved = rest, next
 	}
 	return anyFiled, failed
+}
+
+// dropRemovedSinks ends the open delivery of the item to each sink the route no longer has and
+// returns what is left of it. A changed repository or topic makes another sink, so a line in
+// the log names what is dropped: nothing else would say that the release does not reach it.
+func (s *Service) dropRemovedSinks(route config.ReleaseWatchRoute, id string) (pendingDelivery, error) {
+	saved := s.state.Pending(id, route.Name)
+	if len(saved.Sinks) == 0 {
+		return saved, nil
+	}
+	left := sinkKeys(openSinks(route.Sinks, saved.Sinks))
+	if len(left) == len(saved.Sinks) {
+		return saved, nil
+	}
+	for i := 0; i < len(saved.Sinks); i++ {
+		if !slices.Contains(left, saved.Sinks[i]) {
+			s.client.Logf("release-watch: dropped the open delivery of %s to %s: route %s no longer has that sink\n", id, saved.Sinks[i], route.Name)
+		}
+	}
+	saved.Sinks = left
+	s.state.SetPending(id, route.Name, saved)
+	return saved, s.state.Save()
 }
 
 // canRetry reports whether a half delivered item is worth another delivery in this pass: one
