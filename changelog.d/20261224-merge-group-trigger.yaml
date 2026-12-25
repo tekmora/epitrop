@@ -1,0 +1,2 @@
+type: changed
+title: 'The CI and REUSE workflows also run on merge groups, so a merge queue gets every required check; CI reads the commits of the group there, and `tools/workflowguard` fails for a required check that leaves the event out'
