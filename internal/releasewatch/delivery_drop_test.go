@@ -53,22 +53,45 @@ func TestCorrectedSinkLogsWhatItDrops(t *testing.T) {
 	}
 }
 
-// Removing an id from seen in the file, as the architecture document says, makes the release new
-// for every sink, also while another sink still has an open delivery of it.
+// Removing an id from seen and the polled block from the file, as the architecture document
+// says, makes the release new for every sink: also when the source has an interval and counts
+// as polled, and while another sink still has an open delivery of it.
 func TestIDRemovedFromTheFileIsNewForEverySink(t *testing.T) {
-	cfg := hubConfig(t, rerankSource())
-	pushSinks(cfg, "c", "a", "b")
-	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
-	svc, _ := hubService(t, hub, cfg)
-	down := map[string]bool{"/a": true, "/b": true}
-	topicServer(t, svc, down)
-	mustFailPass(t, svc)
-	pushSinks(cfg, "c", "a2", "b")
-	svc, _ = hubService(t, hub, cfg)
-	topicServer(t, svc, down)
-	mustFailPass(t, svc)
+	for _, otherDown := range []bool{false, true} {
+		t.Run(fmt.Sprintf("other sink down %t", otherDown), func(t *testing.T) {
+			src := rerankSource()
+			src.IntervalHours = 24
+			cfg := hubConfig(t, src)
+			pushSinks(cfg, "c", "a", "b")
+			hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
+			svc, _ := hubService(t, hub, cfg)
+			topicServer(t, svc, map[string]bool{"/a": true, "/b": true})
+			mustFailPass(t, svc)
 
-	path := filepath.Join(cfg.ReleaseWatch.StateDir, SeenFileName)
+			pushSinks(cfg, "c", "a2", "b")
+			svc, _ = hubService(t, hub, cfg)
+			topicServer(t, svc, map[string]bool{"/b": otherDown})
+			if err := svc.RunPass(context.Background()); (err != nil) != otherDown {
+				t.Fatalf("RunPass = %v, want an error only while a sink is down", err)
+			}
+			block := map[bool]string{false: "polled", true: "pending"}[otherDown]
+			forgetInFile(t, cfg.ReleaseWatch.StateDir, "hf:a/m", block)
+
+			svc, _ = hubService(t, hub, cfg)
+			tries := topicServer(t, svc, nil)
+			mustPass(t, svc)
+			if fmt.Sprint(tries) != "map[/a2:1 /b:1 /c:1]" {
+				t.Errorf("deliveries = %v, want one to each sink", tries)
+			}
+		})
+	}
+}
+
+// forgetInFile takes an id out of seen and drops the polled block, by editing the seen-set
+// file, which has to hold the given block before.
+func forgetInFile(t *testing.T, stateDir, id, block string) {
+	t.Helper()
+	path := filepath.Join(stateDir, SeenFileName)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -77,21 +100,60 @@ func TestIDRemovedFromTheFileIsNewForEverySink(t *testing.T) {
 	if err = json.Unmarshal(data, &file); err != nil {
 		t.Fatal(err)
 	}
-	if file["pending"] == nil {
-		t.Fatalf("seen-set = %s, want an open delivery", data)
+	seen, ok := file["seen"].(map[string]any)
+	if !ok || seen[id] == nil || file[block] == nil {
+		t.Fatalf("seen-set = %s, want %s in seen and a %s block", data, id, block)
 	}
-	file["seen"] = map[string]string{}
+	delete(seen, id)
+	delete(file, "polled")
 	if data, err = json.Marshal(file); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	svc, _ = hubService(t, hub, cfg)
-	tries := topicServer(t, svc, nil)
-	mustPass(t, svc)
-	if fmt.Sprint(tries) != "map[/a2:1 /b:1 /c:1]" {
-		t.Errorf("deliveries = %v, want one to each sink", tries)
+}
+
+// With room for one delivery, a retry that only drops a removed sink leaves it to the next
+// one, whichever comes first in the list.
+func TestDropUsesNoRoomUnderTheCap(t *testing.T) {
+	for _, dropped := range []string{"hf:a/1", "hf:a/2"} {
+		cfg := hubConfig(t, rerankSource())
+		cfg.ReleaseWatch.PerSourceCap = 1
+		pushSinks(cfg, "gone", "b")
+		keys := sinkKeys(openSinks(cfg.ReleaseWatch.Routes[0].Sinks, nil))
+		pushSinks(cfg, "b")
+		hub := &fakeHub{models: "[" + model("a/2", "text-ranking", 1, apache) + "," + model("a/1", "text-ranking", 1, apache) + "]"}
+		svc, stdout := hubService(t, hub, cfg)
+		for _, id := range []string{"hf:a/1", "hf:a/2"} {
+			svc.state.MarkSeen(id)
+			left := keys[1:]
+			if id == dropped {
+				left = keys[:1]
+			}
+			svc.state.SetPending(id, cfg.ReleaseWatch.Routes[0].Name, pendingDelivery{Sinks: left, Filtered: true})
+		}
+		tries := topicServer(t, svc, nil)
+		mustPass(t, svc)
+		if tries["/b"] != 1 {
+			t.Errorf("%s dropped: deliveries = %v, want the other release at b:\n%s", dropped, tries, stdout)
+		}
+	}
+}
+
+// A delivery an organization source started stays open to it after a filtered source took part.
+func TestFilteredRetryLeavesTheDeliveryToAnySource(t *testing.T) {
+	cfg := hubConfig(t, rerankSource())
+	pushSinks(cfg, "a", "b")
+	route := cfg.ReleaseWatch.Routes[0]
+	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
+	svc, _ := hubService(t, hub, cfg)
+	svc.state.MarkSeen("hf:a/m")
+	svc.state.SetPending("hf:a/m", route.Name, pendingDelivery{Sinks: sinkKeys(openSinks(route.Sinks, nil))})
+	topicServer(t, svc, map[string]bool{"/b": true})
+	mustFailPass(t, svc)
+	if left := svc.state.Pending("hf:a/m", route.Name); len(left.Sinks) != 1 || left.Filtered {
+		t.Errorf("left = %+v, want one sink open to any source", left)
 	}
 }
 

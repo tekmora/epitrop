@@ -232,8 +232,9 @@ func (s *Service) processSourceItems(ctx context.Context, route config.ReleaseWa
 			tally.deferred++
 			continue
 		}
+		drops := s.onlyDrops(route, item.ID)
 		filed, err := s.deliverItem(ctx, route, item, failures)
-		if isNew || filed || err == nil {
+		if isNew || filed || usesRoom(drops, err) {
 			used++
 		}
 		if err = s.tallyDelivery(tally, item, filed, err); err != nil {
@@ -241,6 +242,12 @@ func (s *Service) processSourceItems(ctx context.Context, route config.ReleaseWa
 		}
 	}
 	return nil
+}
+
+// usesRoom reports whether a retry that filed nothing counts against the cap: it does when a
+// sink answered that it already has the item, and not when it failed or only dropped a sink.
+func usesRoom(drops bool, err error) bool {
+	return err == nil && !drops
 }
 
 // tallyDelivery counts one delivery and logs its failure. It returns only an error that ends

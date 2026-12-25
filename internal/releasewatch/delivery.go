@@ -58,7 +58,7 @@ func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRout
 			continue
 		}
 		rest := slices.DeleteFunc(slices.Clone(missing), func(k string) bool { return k == key })
-		next := pendingDelivery{Sinks: rest, Filtered: item.Filtered}
+		next := pendingDelivery{Sinks: rest, Filtered: recordFiltered(item, halfDelivered, saved)}
 		s.state.SetPending(item.ID, route.Name, next)
 		filed, err := s.deliverToSink(ctx, open[i].sink, item)
 		anyFiled = anyFiled || filed
@@ -75,6 +75,19 @@ func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRout
 		missing, saved = rest, next
 	}
 	return anyFiled, failed
+}
+
+// recordFiltered reports whether an open delivery of the item is left to filtered sources only.
+// A retry keeps what the first delivery recorded, so whoever could finish it still can.
+func recordFiltered(item ReleaseItem, halfDelivered bool, saved pendingDelivery) bool {
+	return item.Filtered && (!halfDelivered || saved.Filtered)
+}
+
+// onlyDrops reports whether the item has an open delivery and the route no longer has any sink
+// of it, so delivering the item sends nothing.
+func (s *Service) onlyDrops(route config.ReleaseWatchRoute, id string) bool {
+	saved := s.state.Pending(id, route.Name).Sinks
+	return len(saved) > 0 && len(openSinks(route.Sinks, saved)) == 0
 }
 
 // dropRemovedSinks ends the open delivery of the item to each sink the route no longer has and

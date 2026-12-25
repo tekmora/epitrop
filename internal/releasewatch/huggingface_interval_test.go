@@ -179,6 +179,11 @@ func TestUnsavedPollTimeFailsThePass(t *testing.T) {
 		t.Errorf("RunPass = %v, want the unsaved poll time", err)
 	}
 	// The source stays due, so the pass after the repair polls and saves.
+	for key, at := range svc.state.polled {
+		if at != "" {
+			t.Errorf("poll time of %s = %q after the failed save, want none", key, at)
+		}
+	}
 	svc.state.stateDir = t.TempDir()
 	mustPass(t, svc)
 	loaded, err := LoadState(svc.state.stateDir)
