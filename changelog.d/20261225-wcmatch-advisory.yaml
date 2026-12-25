@@ -1,0 +1,2 @@
+type: security
+title: 'The wcmatch override in tools/semgrep/requirements.txt moves from 11.2 to 13.0.2 (and bracex to 3.4), closing GHSA-5fhc-4v76-7q52, a slow match on patterns with several `**`'
