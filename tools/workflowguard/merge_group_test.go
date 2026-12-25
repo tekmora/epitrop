@@ -30,31 +30,63 @@ const (
 // empty on a merge group.
 const rangeBase = "${{ github.event.merge_group.base_sha || github.event.before }}"
 
+// groupCommit is the commit a merge group is tested at, and what a checkout takes by itself.
+const groupCommit = "${{ github.sha }}"
+
+// ownRunGroups are the concurrency groups that no two merge groups share: a merge group has no
+// pull request number, so the run id names the group. In a shared one, GitHub cancels a run that
+// is waiting when the next one arrives, even without cancel-in-progress.
+var ownRunGroups = []string{
+	"${{ github.workflow }}-${{ github.event.number || github.run_id }}",
+	"${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
+}
+
+// everyGroup are the filters of a merge_group trigger that leave no merge group out:
+// checks_requested is the event of a new group.
+var everyGroup = []string{"<nil>", "map[]", "map[types:checks_requested]", "map[types:[checks_requested]]"}
+
 type guardedStep struct {
 	Name            string            `yaml:"name"`
 	If              any               `yaml:"if"`
 	ContinueOnError any               `yaml:"continue-on-error"`
 	Env             map[string]string `yaml:"env"`
+	Uses            string            `yaml:"uses"`
+	With            map[string]any    `yaml:"with"`
+	Shell           string            `yaml:"shell"`
 	Run             string            `yaml:"run"`
 }
 
+type guardedDefaults struct {
+	Run struct {
+		Shell string `yaml:"shell"`
+	} `yaml:"run"`
+}
+
 type guardedJob struct {
-	Name            string        `yaml:"name"`
-	If              any           `yaml:"if"`
-	Needs           any           `yaml:"needs"`
-	Strategy        any           `yaml:"strategy"`
-	Uses            string        `yaml:"uses"`
-	ContinueOnError any           `yaml:"continue-on-error"`
-	Steps           []guardedStep `yaml:"steps"`
+	Name            string            `yaml:"name"`
+	If              any               `yaml:"if"`
+	Needs           any               `yaml:"needs"`
+	Strategy        any               `yaml:"strategy"`
+	Uses            string            `yaml:"uses"`
+	ContinueOnError any               `yaml:"continue-on-error"`
+	Concurrency     any               `yaml:"concurrency"`
+	Env             map[string]string `yaml:"env"`
+	Defaults        guardedDefaults   `yaml:"defaults"`
+	Steps           []guardedStep     `yaml:"steps"`
+}
+
+type guardedWorkflow struct {
+	On          any                   `yaml:"on"`
+	Concurrency any                   `yaml:"concurrency"`
+	Env         map[string]string     `yaml:"env"`
+	Defaults    guardedDefaults       `yaml:"defaults"`
+	Jobs        map[string]guardedJob `yaml:"jobs"`
 }
 
 // checkMergeGroup returns the required checks the workflow reports, and an error when one of
 // them would not decide on every merge group.
 func checkMergeGroup(raw []byte) ([]string, error) {
-	var wf struct {
-		On   any                   `yaml:"on"`
-		Jobs map[string]guardedJob `yaml:"jobs"`
-	}
+	var wf guardedWorkflow
 	if err := yaml.Load(raw, &wf); err != nil {
 		return nil, fmt.Errorf("decode workflow: %w", err)
 	}
@@ -75,7 +107,68 @@ func checkMergeGroup(raw []byte) ([]string, error) {
 	if len(found) == 0 {
 		return nil, nil
 	}
-	return found, checkMergeGroupTrigger(wf.On)
+	return found, checkWorkflowSettings(wf)
+}
+
+// checkWorkflowSettings refuses the settings of a whole workflow that keep a required check in
+// it from deciding on every merge group.
+func checkWorkflowSettings(wf guardedWorkflow) error {
+	if err := checkMergeGroupTrigger(wf.On); err != nil {
+		return err
+	}
+	if err := checkConcurrency(wf.Concurrency); err != nil {
+		return err
+	}
+	if err := checkShell(wf.Defaults.Run.Shell); err != nil {
+		return err
+	}
+	return checkRangeEnv(wf.Env)
+}
+
+// checkConcurrency refuses a group that two merge groups could share.
+func checkConcurrency(concurrency any) error {
+	group := concurrency
+	if settings, ok := concurrency.(map[string]any); ok {
+		group = settings["group"]
+	}
+	if concurrency != nil && !slices.Contains(ownRunGroups, fmt.Sprint(group)) {
+		return fmt.Errorf("concurrency group %v can cancel the check of another merge group, want one of %q", group, ownRunGroups)
+	}
+	return nil
+}
+
+// checkShell refuses a shell that could run a script without stopping at its first failure.
+// The default and bash both stop there.
+func checkShell(shell string) error {
+	if shell != "" && shell != "bash" {
+		return fmt.Errorf("runs scripts with the shell %q, want bash or the default", shell)
+	}
+	return nil
+}
+
+// checkRangeEnv refuses variables that take a commit range from the push event only.
+func checkRangeEnv(env map[string]string) error {
+	for key, value := range env {
+		if value != rangeBase && (key == "PUSH_BEFORE" || strings.Contains(value, "github.event.before")) {
+			return fmt.Errorf("starts its commit range at %s, want %s", value, rangeBase)
+		}
+	}
+	return nil
+}
+
+// checkCheckout refuses a checkout of anything but the commit of the merge group. The names of
+// an action and of its inputs are not case sensitive.
+func checkCheckout(step guardedStep) error {
+	if !strings.HasPrefix(strings.ToLower(step.Uses), "actions/checkout@") {
+		return nil
+	}
+	for key, value := range step.With {
+		key = strings.ToLower(key)
+		if key == "repository" || key == "ref" && value != groupCommit {
+			return fmt.Errorf("checks out %s %v, want the commit of the merge group", key, value)
+		}
+	}
+	return nil
 }
 
 // checkMergeGroupTrigger refuses a workflow that does not run on every merge group.
@@ -88,8 +181,7 @@ func checkMergeGroupTrigger(on any) error {
 		runs = slices.Contains(on, any("merge_group"))
 	case map[string]any:
 		var filters any
-		// checks_requested is the event of a new group, and naming it changes nothing.
-		if filters, runs = on["merge_group"]; filters != nil && fmt.Sprint(filters) != "map[types:[checks_requested]]" {
+		if filters, runs = on["merge_group"]; !slices.Contains(everyGroup, fmt.Sprint(filters)) {
 			return fmt.Errorf("merge_group has filters %v, want none", filters)
 		}
 	}
@@ -113,6 +205,20 @@ func checkRequiredJob(job guardedJob) error {
 		return fmt.Errorf("the job calls a workflow, which changes the name of the check")
 	case job.ContinueOnError != nil:
 		return fmt.Errorf("the job sets continue-on-error")
+	case job.Concurrency != nil:
+		return fmt.Errorf("the job has a concurrency group, which can cancel the check")
+	}
+	return checkJobSteps(job)
+}
+
+// checkJobSteps refuses a step, or a setting its steps inherit, that lets the check pass on a
+// failure or on another commit.
+func checkJobSteps(job guardedJob) error {
+	if err := checkShell(job.Defaults.Run.Shell); err != nil {
+		return err
+	}
+	if err := checkRangeEnv(job.Env); err != nil {
+		return err
 	}
 	for _, step := range job.Steps {
 		if err := checkRequiredStep(step); err != nil {
@@ -123,8 +229,8 @@ func checkRequiredJob(job guardedJob) error {
 }
 
 // checkRequiredStep refuses a step whose condition or continue-on-error would let the check
-// pass without it, and one that takes a commit range from the push event only. It does not
-// judge what a script does.
+// pass without it, one that reads another commit or a commit range from the push event only,
+// and a shell that runs past a failure. It does not judge what a script does.
 func checkRequiredStep(step guardedStep) error {
 	switch {
 	case !conditionAllowed(step):
@@ -134,12 +240,13 @@ func checkRequiredStep(step guardedStep) error {
 	case strings.Contains(step.Run, "github.event.") || strings.Contains(step.Run, "github.event["):
 		return fmt.Errorf("reads the event in its script, want it in env")
 	}
-	for key, value := range step.Env {
-		if value != rangeBase && (key == "PUSH_BEFORE" || strings.Contains(value, "github.event.before")) {
-			return fmt.Errorf("starts its commit range at %s, want %s", value, rangeBase)
-		}
+	if err := checkShell(step.Shell); err != nil {
+		return err
 	}
-	return nil
+	if err := checkCheckout(step); err != nil {
+		return err
+	}
+	return checkRangeEnv(step.Env)
 }
 
 // conditionAllowed reports whether a merge group and a pull request that is ready run the step,
@@ -153,13 +260,6 @@ func conditionAllowed(step guardedStep) bool {
 		condition = strings.TrimSpace(strings.TrimSuffix(inner, "}}"))
 	}
 	return condition == notOnDraft || condition == onDraft && strings.HasSuffix(strings.TrimSpace(step.Run), "\nexit 1")
-}
-
-// withoutComments returns the lines of a script that are not comments.
-func withoutComments(script string) string {
-	return strings.Join(slices.DeleteFunc(strings.Split(script, "\n"), func(line string) bool {
-		return strings.HasPrefix(strings.TrimSpace(line), "#")
-	}), "\n")
 }
 
 func TestRequiredChecksRunOnMergeGroups(t *testing.T) {
@@ -187,46 +287,71 @@ func TestRequiredChecksRunOnMergeGroups(t *testing.T) {
 	}
 }
 
-// TestCommitRangeStepsNameTheirBase pins the two steps of ci.yml that read a commit range:
-// without PUSH_BEFORE in their env, checkRequiredStep has nothing to compare. Each uses the
-// base once and refuses an empty one there.
+// rangeScripts are the commands with which the two steps of ci.yml read their commit range
+// outside a pull request. Each refuses an empty base.
+var rangeScripts = []string{
+	`git log -z --format='%H%n%B' "${PUSH_BEFORE:?no base commit}..$PUSH_HEAD" > "$RUNNER_TEMP/commit-messages"
+  go run ./tools/commitmsg -messages="$RUNNER_TEMP/commit-messages"`,
+	`go tool -modfile=tools/go/go.mod standardsctl docs references --path=. \
+    --base="${PUSH_BEFORE:?no base commit}" --head="$PUSH_HEAD"`,
+}
+
+// rangeScript returns the commands a step runs on a push and on a merge group, and false when
+// the step does not choose between them and a pull request in the one form the guard reads, or
+// does not take its range from the event.
+func rangeScript(step guardedStep) (string, bool) {
+	script, isChoice := strings.CutPrefix(strings.TrimSpace(step.Run), "if [ \"$EVENT_NAME\" = \"pull_request\" ]; then\n")
+	script, isWhole := strings.CutSuffix(script, "\nfi")
+	forPR, other, hasOther := strings.Cut(script, "\nelse\n")
+	return strings.TrimSpace(other), isChoice && isWhole && hasOther && !strings.Contains(forPR, "elif") && step.Env["EVENT_NAME"] == "${{ github.event_name }}" &&
+		step.Env["PUSH_BEFORE"] == rangeBase && step.Env["PUSH_HEAD"] == groupCommit
+}
+
+// TestCommitRangeStepsNameTheirBase pins what the two steps of ci.yml that read a commit range
+// do on a merge group, whole: a command that ignores the base, or its own failure, passes the
+// check on nothing.
 func TestCommitRangeStepsNameTheirBase(t *testing.T) {
 	raw, err := os.ReadFile("../../.github/workflows/ci.yml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var wf struct {
-		Jobs map[string]guardedJob `yaml:"jobs"`
-	}
+	var wf guardedWorkflow
 	if err := yaml.Load(raw, &wf); err != nil {
 		t.Fatal(err)
 	}
-	ranges := 0
+	var scripts []string
 	for _, step := range wf.Jobs["go"].Steps {
-		script := withoutComments(step.Run)
-		if strings.Contains(script, "${PUSH_BEFORE:?no base commit}") && strings.Count(script, "PUSH_BEFORE") == 1 && step.Env["PUSH_BEFORE"] == rangeBase {
-			ranges++
+		if script, ok := rangeScript(step); ok {
+			scripts = append(scripts, script)
 		}
 	}
-	if ranges != 2 {
-		t.Errorf("%d steps of ci.yml read a commit range from %s and refuse an empty one, want 2", ranges, rangeBase)
+	if !slices.Equal(scripts, rangeScripts) {
+		t.Errorf("the steps of ci.yml read their commit range with\n%q\nwant\n%q", scripts, rangeScripts)
 	}
 }
 
+const (
+	mg  = "on:\n  merge_group:\n"
+	job = "jobs:\n  go:\n"
+)
+
+var goJob = []string{"go"}
+
+type mergeGroupCase struct {
+	name, yaml string
+	found      []string
+	wantErr    string
+}
+
 func TestCheckMergeGroup(t *testing.T) {
-	const mg = "on:\n  merge_group:\n"
-	const job = "jobs:\n  go:\n"
-	goJob := []string{"go"}
-	cases := []struct {
-		name, yaml string
-		found      []string
-		wantErr    string
-	}{
+	runMergeGroupCases(t, []mergeGroupCase{
 		{"trigger and base", mg + job + "    steps:\n      - env:\n          PUSH_BEFORE: " + rangeBase + "\n", goJob, ""},
 		{"one event", "on: merge_group\n" + job + "    steps: []\n", goJob, ""},
 		{"list", "'on': [push, merge_group]\n" + job + "    steps: []\n", goJob, ""},
 		{"draft steps", mg + job + "    steps:\n      - if: github.event.pull_request.draft == true\n        run: |\n          echo draft\n          exit 1\n      - if: github.event.pull_request.draft != true\n      - if: ${{ github.event.pull_request.draft != true }}\n", goJob, ""},
 		{"default type", "on:\n  merge_group:\n    types: [checks_requested]\n" + job + "    steps: []\n", goJob, ""},
+		{"default type alone", "on:\n  merge_group:\n    types: checks_requested\n" + job + "    steps: []\n", goJob, ""},
+		{"empty filters", "on:\n  merge_group: {}\n" + job + "    steps: []\n", goJob, ""},
 		{"event name in a script", mg + job + "    steps:\n      - run: echo ${{ github.event_name }}\n", goJob, ""},
 		{"draft condition turned round", mg + job + "    steps:\n      - if: github.event.pull_request.draft == true\n        run: make lint\n", goJob, "has the condition"},
 		{"action on a draft only", mg + job + "    steps:\n      - if: github.event.pull_request.draft == true\n        uses: a/b@v1\n", goJob, "has the condition"},
@@ -250,7 +375,37 @@ func TestCheckMergeGroup(t *testing.T) {
 		{"push base only", mg + job + "    steps:\n      - env:\n          PUSH_BEFORE: ${{ github.event.before }}\n", goJob, "starts its commit range at"},
 		{"event in a script", mg + job + "    steps:\n      - run: git log ${{ github.event.before }}\n", goJob, "reads the event in its script"},
 		{"not yaml", "on: [", nil, "decode workflow"},
-	}
+	})
+}
+
+// TestCheckMergeGroupSettings covers the settings that change what a step reads or whether its
+// failure counts.
+func TestCheckMergeGroupSettings(t *testing.T) {
+	const checkout = mg + job + "    steps:\n      - uses: actions/checkout@v7\n        with:\n          "
+	const steps = job + "    steps: []\n"
+	runMergeGroupCases(t, []mergeGroupCase{
+		{"checkout of the group", checkout + "ref: ${{ github.sha }}\n          fetch-depth: 0\n", goJob, ""},
+		{"ref of another action", mg + job + "    steps:\n      - uses: a/b@v1\n        with:\n          ref: main\n", goJob, ""},
+		{"checkout of main", checkout + "ref: main\n", goJob, "checks out ref main"},
+		{"checkout of main, other case", mg + job + "    steps:\n      - uses: Actions/Checkout@v7\n        with:\n          REF: main\n", goJob, "checks out ref main"},
+		{"checkout of another repository", checkout + "repository: a/b\n", goJob, "checks out repository a/b"},
+		{"bash", mg + "defaults:\n  run:\n    shell: bash\n" + job + "    defaults:\n      run:\n        shell: bash\n    steps:\n      - shell: bash\n", goJob, ""},
+		{"shell of a step", mg + job + "    steps:\n      - shell: bash {0}\n", goJob, "runs scripts with the shell"},
+		{"shell of a job", mg + job + "    defaults:\n      run:\n        shell: bash {0}\n", goJob, "runs scripts with the shell"},
+		{"shell of a workflow", mg + "defaults:\n  run:\n    shell: bash {0}\n" + steps, goJob, "runs scripts with the shell"},
+		{"group of the run", mg + "concurrency:\n  group: " + ownRunGroups[0] + "\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n" + steps, goJob, ""},
+		{"group of the run by pull request", mg + "concurrency: " + ownRunGroups[1] + "\n" + steps, goJob, ""},
+		{"shared group that cancels", mg + "concurrency:\n  group: ci\n  cancel-in-progress: true\n" + steps, goJob, "can cancel the check"},
+		{"shared group that waits", mg + "concurrency: ci-${{ github.workflow }}\n" + steps, goJob, "can cancel the check"},
+		{"group of a job", mg + job + "    concurrency: ci\n", goJob, "can cancel the check"},
+		{"push base in a job", mg + job + "    env:\n      BASE: ${{ github.event.before }}\n", goJob, "starts its commit range at"},
+		{"push base in a workflow", mg + "env:\n  BASE: ${{ github.event.before }}\n" + steps, goJob, "starts its commit range at"},
+		{"other variables", mg + "env:\n  A: b\n" + job + "    env:\n      C: ${{ github.sha }}\n", goJob, ""},
+	})
+}
+
+func runMergeGroupCases(t *testing.T, cases []mergeGroupCase) {
+	t.Helper()
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			found, err := checkMergeGroup([]byte(tc.yaml))
