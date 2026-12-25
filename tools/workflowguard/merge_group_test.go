@@ -72,6 +72,7 @@ type guardedJob struct {
 	If              any               `yaml:"if"`
 	Needs           any               `yaml:"needs"`
 	Strategy        any               `yaml:"strategy"`
+	RunsOn          any               `yaml:"runs-on"`
 	Uses            string            `yaml:"uses"`
 	ContinueOnError any               `yaml:"continue-on-error"`
 	Concurrency     any               `yaml:"concurrency"`
@@ -145,9 +146,7 @@ func checkConcurrency(concurrency any) error {
 }
 
 // checkShell refuses a shell that could run a script without stopping at its first failure.
-// bash stops there, and so does the default of a Linux runner except in a pipeline, which
-// checkRequiredStep looks for. The runner of a job is not checked: the default on Windows does
-// not stop.
+// bash stops there. Whether the default does is for checkDefaultShell to say.
 func checkShell(shell string) error {
 	if shell != "" && shell != "bash" {
 		return fmt.Errorf("runs scripts with the shell %q, want bash or the default", shell)
@@ -233,7 +232,7 @@ func checkJobSteps(job guardedJob) error {
 	}
 	for _, step := range job.Steps {
 		step.Shell = cmp.Or(step.Shell, job.Defaults.Run.Shell)
-		if err := checkRequiredStep(step); err != nil {
+		if err := cmp.Or(checkRequiredStep(step), checkDefaultShell(job.RunsOn, step)); err != nil {
 			return fmt.Errorf("step %q %w", step.Name, err)
 		}
 	}
@@ -242,8 +241,8 @@ func checkJobSteps(job guardedJob) error {
 
 // checkRequiredStep refuses a step whose condition or continue-on-error would let the check
 // pass without it, one that reads another commit or a commit range from the push event only,
-// a shell that runs past a failure, and a pipe in the default shell. step.Shell is the shell the
-// step inherits when it names none itself. Beyond that, it does not judge what a script does.
+// and a shell that runs past a failure. step.Shell is the shell the step inherits when it names
+// none itself. Beyond that and checkDefaultShell, nothing judges what a script does.
 func checkRequiredStep(step guardedStep) error {
 	script := strings.ToLower(step.Run)
 	switch {
@@ -253,8 +252,6 @@ func checkRequiredStep(step guardedStep) error {
 		return fmt.Errorf("sets continue-on-error")
 	case strings.Contains(script, "github.event.") || strings.Contains(script, "github.event["):
 		return fmt.Errorf("reads the event in its script, want it in env")
-	case step.Shell == "" && hasPipe(step.Run):
-		return fmt.Errorf("has a pipe in its script, want the shell bash: the default has no pipefail")
 	}
 	if err := checkShell(step.Shell); err != nil {
 		return err
@@ -263,6 +260,22 @@ func checkRequiredStep(step guardedStep) error {
 		return err
 	}
 	return checkRangeEnv(step.Env)
+}
+
+// checkDefaultShell refuses a script that runs in the default shell where that one can run past
+// a failure: in a pipeline, and on a runner that is not known to be Linux, as the default on
+// Windows does not stop at a failing command. It knows the runners GitHub names ubuntu-.
+func checkDefaultShell(runner any, step guardedStep) error {
+	if step.Run == "" || step.Shell != "" {
+		return nil
+	}
+	if hasPipe(step.Run) {
+		return fmt.Errorf("has a | in its script and runs in the default shell, which has no pipefail: add shell: bash, also when the | is no pipe")
+	}
+	if name, ok := runner.(string); !ok || !strings.HasPrefix(name, "ubuntu-") {
+		return fmt.Errorf("runs in the default shell of the runner %v, which is not known to stop at a failure: add shell: bash", runner)
+	}
+	return nil
 }
 
 // hasPipe reports whether a script has a | that is not part of ||. It does not parse the script,
@@ -367,7 +380,7 @@ func TestCommitRangeStepsNameTheirBase(t *testing.T) {
 
 const (
 	mg  = "on:\n  merge_group:\n"
-	job = "jobs:\n  go:\n"
+	job = "jobs:\n  go:\n    runs-on: ubuntu-26.04\n"
 )
 
 var goJob = []string{"go"}
@@ -431,8 +444,8 @@ func TestCheckMergeGroupSettings(t *testing.T) {
 		{"push base by its index in capitals", mg + job + "    steps:\n      - env:\n          BASE: ${{ GitHub.Event['before'] }}\n", goJob, "starts its commit range at"},
 		{"event in a script in capitals", mg + job + "    steps:\n      - run: git log ${{ github.Event.Before }}\n", goJob, "reads the event in its script"},
 		{"event in a script by its index in capitals", mg + job + "    steps:\n      - run: git log ${{ github.Event['before'] }}\n", goJob, "reads the event in its script"},
-		{"pipe in the default shell", mg + job + "    steps:\n      - run: go test ./... | tee log\n", goJob, "has a pipe in its script"},
-		{"pipe after an or in the default shell", mg + job + "    steps:\n      - run: a || b |& tee log\n", goJob, "has a pipe in its script"},
+		{"pipe in the default shell", mg + job + "    steps:\n      - run: go test ./... | tee log\n", goJob, "has a | in its script"},
+		{"pipe after an or in the default shell", mg + job + "    steps:\n      - run: a || b |& tee log\n", goJob, "has a | in its script"},
 		{"or in the default shell", mg + job + "    steps:\n      - run: a || b\n", goJob, ""},
 		{"pipe in bash", mg + job + "    steps:\n      - shell: bash\n        run: a | b\n", goJob, ""},
 		{"pipe in bash of the job", mg + job + "    defaults:\n      run:\n        shell: bash\n    steps:\n      - run: a | b\n", goJob, ""},
@@ -449,6 +462,27 @@ func TestCheckMergeGroupSettings(t *testing.T) {
 		{"push base in a job", mg + job + "    env:\n      BASE: ${{ github.event.before }}\n", goJob, "starts its commit range at"},
 		{"push base in a workflow", mg + "env:\n  BASE: ${{ github.event.before }}\n" + steps, goJob, "starts its commit range at"},
 		{"other variables", mg + "env:\n  A: b\n" + job + "    env:\n      C: ${{ github.sha }}\n", goJob, ""},
+	})
+}
+
+// TestCheckMergeGroupDefaultShell covers the runners whose default shell a required check may use.
+func TestCheckMergeGroupDefaultShell(t *testing.T) {
+	const (
+		on       = "jobs:\n  go:\n    runs-on: "
+		commands = "    steps:\n      - run: |\n          false\n          echo done\n"
+		refused  = "runs in the default shell of the runner"
+	)
+	runMergeGroupCases(t, []mergeGroupCase{
+		{"ubuntu", mg + on + "ubuntu-latest\n" + commands, goJob, ""},
+		{"windows", mg + on + "windows-latest\n" + commands, goJob, refused + " windows-latest"},
+		{"windows, one command", mg + on + "windows-latest\n    steps:\n      - run: go vet ./...\n", goJob, refused},
+		{"windows, bash of the step", mg + on + "windows-latest\n    steps:\n      - shell: bash\n        run: go vet ./...\n", goJob, ""},
+		{"windows, bash of the workflow", mg + "defaults:\n  run:\n    shell: bash\n" + on + "windows-latest\n" + commands, goJob, ""},
+		{"windows, no script", mg + on + "windows-latest\n    steps:\n      - uses: a/b@v1\n", goJob, ""},
+		{"runner from an expression", mg + on + "${{ vars.RUNNER }}\n" + commands, goJob, refused},
+		{"list of labels", mg + on + "[self-hosted, ubuntu-26.04]\n" + commands, goJob, refused},
+		{"no runner", mg + "jobs:\n  go:\n" + commands, goJob, refused},
+		{"quoted pipe", mg + on + "ubuntu-latest\n    steps:\n      - run: echo \"a|b\"\n", goJob, "add shell: bash, also when the | is no pipe"},
 	})
 }
 
