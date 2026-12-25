@@ -7,6 +7,7 @@ package workflowguard
 import (
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -310,9 +311,19 @@ fi
 `,
 }
 
-// TestCommitRangeStepsNameTheirBase pins the scripts of these two steps whole, and the fields
-// that choose their branch and range: a script that ignores the base, or its own failure, passes
-// the check on nothing.
+// rangeEnv is the whole env of these two steps.
+var rangeEnv = map[string]string{
+	"EVENT_NAME":  "${{ github.event_name }}",
+	"PR_BASE":     "${{ github.event.pull_request.base.sha }}",
+	"PR_HEAD":     "${{ github.event.pull_request.head.sha }}",
+	"PR_BODY":     "${{ github.event.pull_request.body }}",
+	"PUSH_BEFORE": rangeBase,
+	"PUSH_HEAD":   groupCommit,
+}
+
+// TestCommitRangeStepsNameTheirBase pins the script and the env of these two steps whole: a
+// script that ignores the base, or its own failure, passes the check on nothing, and so does a
+// range that starts at its own end.
 func TestCommitRangeStepsNameTheirBase(t *testing.T) {
 	raw, err := os.ReadFile("../../.github/workflows/ci.yml")
 	if err != nil {
@@ -324,12 +335,12 @@ func TestCommitRangeStepsNameTheirBase(t *testing.T) {
 	}
 	var scripts []string
 	for _, step := range wf.Jobs["go"].Steps {
-		if step.Env["EVENT_NAME"] == "${{ github.event_name }}" && step.Env["PUSH_BEFORE"] == rangeBase && step.Env["PUSH_HEAD"] == groupCommit {
+		if maps.Equal(step.Env, rangeEnv) {
 			scripts = append(scripts, step.Run)
 		}
 	}
 	if !slices.Equal(scripts, rangeScripts) {
-		t.Errorf("the steps of ci.yml read their commit range with\n%q\nwant\n%q", scripts, rangeScripts)
+		t.Errorf("the steps of ci.yml with the env %q run\n%q\nwant\n%q", rangeEnv, scripts, rangeScripts)
 	}
 }
 
