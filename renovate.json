@@ -160,6 +160,13 @@
       "enabled": false
     },
     {
+      "description": "PRAETOR_REF in ci.yml moves with tools/go/go.mod in one re-adoption; the checks run the go.mod engine, so a lone PRAETOR_REF update would pass them",
+      "matchDepNames": [
+        "praetor-workflow-engine-pin"
+      ],
+      "enabled": false
+    },
+    {
       "description": "golusoris is this project's own framework: a release there has passed the same maintainers' gates, so it is adopted at once and does not wait the three days",
       "matchManagers": [
         "gomod"
