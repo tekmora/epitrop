@@ -89,7 +89,8 @@ type guardedWorkflow struct {
 }
 
 // checkMergeGroup returns the required checks the workflow reports, and an error when one of
-// them would not decide on every merge group.
+// them has a setting, among those the functions below name, that keeps it from deciding on every
+// merge group. It does not notice a step that reads a value only a pull request has.
 func checkMergeGroup(raw []byte) ([]string, error) {
 	var wf guardedWorkflow
 	if err := yaml.Load(raw, &wf); err != nil {
@@ -138,13 +139,15 @@ func checkConcurrency(concurrency any) error {
 		group = settings["group"]
 	}
 	if concurrency != nil && !slices.Contains(ownRunGroups, fmt.Sprint(group)) {
-		return fmt.Errorf("concurrency group %v can cancel the check of another merge group, want one of %q", group, ownRunGroups)
+		return fmt.Errorf("concurrency group %v is not known to be the run's own, and a shared one can cancel the check of another merge group: want one of %q", group, ownRunGroups)
 	}
 	return nil
 }
 
 // checkShell refuses a shell that could run a script without stopping at its first failure.
-// The default and bash both stop there.
+// bash stops there, and so does the default of a Linux runner except in a pipeline, which
+// checkRequiredStep looks for. The runner of a job is not checked: the default on Windows does
+// not stop.
 func checkShell(shell string) error {
 	if shell != "" && shell != "bash" {
 		return fmt.Errorf("runs scripts with the shell %q, want bash or the default", shell)
@@ -152,10 +155,12 @@ func checkShell(shell string) error {
 	return nil
 }
 
-// checkRangeEnv refuses variables that take a commit range from the push event only.
+// checkRangeEnv refuses variables that take a commit range from the push event only. Names in an
+// expression are not case sensitive.
 func checkRangeEnv(env map[string]string) error {
 	for key, value := range env {
-		if value != rangeBase && (key == "PUSH_BEFORE" || strings.Contains(value, "github.event.before") || strings.Contains(value, "github.event[")) {
+		lower := strings.ToLower(value)
+		if value != rangeBase && (key == "PUSH_BEFORE" || strings.Contains(lower, "github.event.before") || strings.Contains(lower, "github.event[")) {
 			return fmt.Errorf("starts its commit range at %s, want %s", value, rangeBase)
 		}
 	}
@@ -237,15 +242,16 @@ func checkJobSteps(job guardedJob) error {
 
 // checkRequiredStep refuses a step whose condition or continue-on-error would let the check
 // pass without it, one that reads another commit or a commit range from the push event only,
-// and a shell that runs past a failure. step.Shell is the shell the step inherits when it names
-// none itself. It does not judge what a script does.
+// a shell that runs past a failure, and a pipe in the default shell. step.Shell is the shell the
+// step inherits when it names none itself. Beyond that, it does not judge what a script does.
 func checkRequiredStep(step guardedStep) error {
+	script := strings.ToLower(step.Run)
 	switch {
 	case !conditionAllowed(step):
 		return fmt.Errorf("has the condition %v", step.If)
 	case step.ContinueOnError != nil:
 		return fmt.Errorf("sets continue-on-error")
-	case strings.Contains(step.Run, "github.event.") || strings.Contains(step.Run, "github.event["):
+	case strings.Contains(script, "github.event.") || strings.Contains(script, "github.event["):
 		return fmt.Errorf("reads the event in its script, want it in env")
 	case step.Shell == "" && hasPipe(step.Run):
 		return fmt.Errorf("has a pipe in its script, want the shell bash: the default has no pipefail")
@@ -260,7 +266,7 @@ func checkRequiredStep(step guardedStep) error {
 }
 
 // hasPipe reports whether a script has a | that is not part of ||. It does not parse the script,
-// so a | in a string or in a case pattern counts too.
+// so a | in a string, a comment, a case pattern or >| counts too.
 func hasPipe(script string) bool {
 	return strings.Contains(strings.ReplaceAll(script, "||", ""), "|")
 }
@@ -421,6 +427,10 @@ func TestCheckMergeGroupSettings(t *testing.T) {
 		{"checkout of another repository", checkout + "repository: a/b\n", goJob, "checks out repository a/b"},
 		{"checkout of this repository", checkout + "repository: ${{ github.repository }}\n", goJob, ""},
 		{"main of this repository", checkout + "repository: ${{ github.repository }}\n          ref: main\n", goJob, "checks out ref main"},
+		{"push base in capitals", mg + job + "    steps:\n      - env:\n          BASE: ${{ github.Event.Before }}\n", goJob, "starts its commit range at"},
+		{"push base by its index in capitals", mg + job + "    steps:\n      - env:\n          BASE: ${{ GitHub.Event['before'] }}\n", goJob, "starts its commit range at"},
+		{"event in a script in capitals", mg + job + "    steps:\n      - run: git log ${{ github.Event.Before }}\n", goJob, "reads the event in its script"},
+		{"event in a script by its index in capitals", mg + job + "    steps:\n      - run: git log ${{ github.Event['before'] }}\n", goJob, "reads the event in its script"},
 		{"pipe in the default shell", mg + job + "    steps:\n      - run: go test ./... | tee log\n", goJob, "has a pipe in its script"},
 		{"pipe after an or in the default shell", mg + job + "    steps:\n      - run: a || b |& tee log\n", goJob, "has a pipe in its script"},
 		{"or in the default shell", mg + job + "    steps:\n      - run: a || b\n", goJob, ""},
