@@ -757,7 +757,7 @@
                         },
                         "licenses": {
                           "type": "array",
-                          "description": "License ids that pass; an empty list lets every license pass.",
+                          "description": "License ids that pass; an empty list lets every license pass. A model whose license is unknown always passes, so listing unknown is refused at start.",
                           "default": [],
                           "maxItems": 32,
                           "items": {

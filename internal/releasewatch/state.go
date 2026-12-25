@@ -84,6 +84,9 @@ func LoadState(stateDir string) (*State, error) {
 	if sf.Pending != nil {
 		s.pending = sf.Pending
 	}
+	// An id removed from the file by hand is new again: what was left of its delivery must not
+	// keep it from the other sinks.
+	s.prunePendingLocked()
 	return s, nil
 }
 

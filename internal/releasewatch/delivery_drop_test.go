@@ -2,8 +2,11 @@ package releasewatch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +50,48 @@ func TestCorrectedSinkLogsWhatItDrops(t *testing.T) {
 	mustPass(t, svc)
 	if len(hub.issues) != 1 || len(hub.pushes) != 3 {
 		t.Errorf("%d issues and %d pushes, want 1 and 3 once a/1 left the seen-set", len(hub.issues), len(hub.pushes))
+	}
+}
+
+// Removing an id from seen in the file, as the architecture document says, makes the release new
+// for every sink, also while another sink still has an open delivery of it.
+func TestIDRemovedFromTheFileIsNewForEverySink(t *testing.T) {
+	cfg := hubConfig(t, rerankSource())
+	pushSinks(cfg, "c", "a", "b")
+	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
+	svc, _ := hubService(t, hub, cfg)
+	down := map[string]bool{"/a": true, "/b": true}
+	topicServer(t, svc, down)
+	mustFailPass(t, svc)
+	pushSinks(cfg, "c", "a2", "b")
+	svc, _ = hubService(t, hub, cfg)
+	topicServer(t, svc, down)
+	mustFailPass(t, svc)
+
+	path := filepath.Join(cfg.ReleaseWatch.StateDir, SeenFileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file map[string]any
+	if err = json.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	if file["pending"] == nil {
+		t.Fatalf("seen-set = %s, want an open delivery", data)
+	}
+	file["seen"] = map[string]string{}
+	if data, err = json.Marshal(file); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	svc, _ = hubService(t, hub, cfg)
+	tries := topicServer(t, svc, nil)
+	mustPass(t, svc)
+	if fmt.Sprint(tries) != "map[/a2:1 /b:1 /c:1]" {
+		t.Errorf("deliveries = %v, want one to each sink", tries)
 	}
 }
 
