@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,8 +92,7 @@ func TestIDRemovedFromTheFileIsNewForEverySink(t *testing.T) {
 // file, which has to hold the given block before.
 func forgetInFile(t *testing.T, stateDir, id, block string) {
 	t.Helper()
-	path := filepath.Join(stateDir, SeenFileName)
-	data, err := os.ReadFile(path)
+	data, err := fs.ReadFile(os.DirFS(stateDir), SeenFileName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func forgetInFile(t *testing.T, stateDir, id, block string) {
 	if data, err = json.Marshal(file); err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(path, data, 0o600); err != nil {
+	if err = os.WriteFile(filepath.Join(stateDir, SeenFileName), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
