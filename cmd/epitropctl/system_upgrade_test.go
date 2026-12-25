@@ -360,11 +360,11 @@ func checkUpgradeNegativeSeenVersion(t *testing.T, bin string) {
 	if err != nil {
 		t.Fatalf("ReadFile(%s) = %v", seenPath, err)
 	}
-	v2Seen := strings.Replace(string(data), `"version": 1`, `"version": 2`, 1)
-	if v2Seen == string(data) {
+	v3Seen := strings.Replace(string(data), `"version": 1`, `"version": 3`, 1)
+	if v3Seen == string(data) {
 		t.Fatalf("seen file holds no \"version\": 1 to change: %s", data)
 	}
-	if err := os.WriteFile(seenPath, []byte(v2Seen), 0o600); err != nil { // #nosec G703 -- seenPath is in the prepared upgrade fixture
+	if err := os.WriteFile(seenPath, []byte(v3Seen), 0o600); err != nil { // #nosec G703 -- seenPath is in the prepared upgrade fixture
 		t.Fatalf("WriteFile(%s) = %v", seenPath, err)
 	}
 
@@ -376,9 +376,9 @@ func checkUpgradeNegativeSeenVersion(t *testing.T, bin string) {
 		"--github-base="+ghServer.URL, "--ntfy-base="+ntfyServer.URL)
 
 	if code == 0 {
-		t.Fatalf("watch run on a version 2 seen file: code = 0, err = %v, want a refusal", err)
+		t.Fatalf("watch run on a version 3 seen file: code = 0, err = %v, want a refusal", err)
 	}
-	if !strings.Contains(stderr, "has version 2, want 1") {
+	if !strings.Contains(stderr, "has version 3, want 1 or 2") {
 		t.Errorf("watch run stderr = %q, want the version refusal", stderr)
 	}
 	if got := ntfyDeliveries.Load(); got != 0 {
