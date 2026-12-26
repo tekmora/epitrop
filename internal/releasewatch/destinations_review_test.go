@@ -122,7 +122,9 @@ func TestUnsavedStartPointBlocksLaterPassUntilSaved(t *testing.T) {
 func assertNoMoreDeliveriesAfterReload(t *testing.T, hub *fakeHub, cfg config.Config, svc *Service, tries map[string]int) {
 	t.Helper()
 	clear(tries)
+	svc.state.stateDir = unwritableDir(t)
 	mustPass(t, svc)
+	svc.state.stateDir = cfg.ReleaseWatch.StateDir
 	if len(tries) != 0 {
 		t.Fatalf("pass 4 tries in same process = %v, want none", tries)
 	}

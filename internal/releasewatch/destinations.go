@@ -141,9 +141,6 @@ func (s *Service) syncDestinations() {
 func (s *State) syncDestinations(byTarget map[string][]string) []droppedDelivery {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(byTarget) == 0 && s.loadedVersion == 0 {
-		return nil
-	}
 	targets := slices.Sorted(maps.Keys(byTarget))
 	switch s.loadedVersion {
 	case 0:
@@ -187,8 +184,8 @@ func (s *State) initStartedDestinationsLocked(targets []string, markSeenDelivere
 	}
 	if markSeenDelivered || len(targets) > 0 {
 		s.unsaved = true
+		s.loadedVersion = destinationsFileVersion
 	}
-	s.loadedVersion = destinationsFileVersion
 }
 
 func (s *State) reconcileDestinationsLocked(byTarget map[string][]string) ([]droppedDelivery, bool) {
@@ -253,22 +250,14 @@ func (s *State) dropTargetEverywhereLocked(target string) []droppedDelivery {
 		dropped = append(dropped, s.dropTargetFromPendingLocked(id, "", target)...)
 	}
 	s.dropTargetFromDeliveredLocked(target)
-	s.dropTargetFromHeldLocked(target)
 	return dropped
 }
 
 func (s *State) dropTargetFromDeliveredLocked(target string) {
 	canon := canonicalTarget(target)
 	for id, list := range s.delivered {
-		pos, ok := slices.BinarySearch(list, canon)
-		if !ok {
-			continue
-		}
-		list = slices.Delete(list, pos, pos+1)
-		if len(list) == 0 {
-			delete(s.delivered, id)
-		} else {
-			s.delivered[id] = list
+		if pos, ok := slices.BinarySearch(list, canon); ok {
+			s.delivered[id] = slices.Delete(list, pos, pos+1)
 		}
 	}
 }

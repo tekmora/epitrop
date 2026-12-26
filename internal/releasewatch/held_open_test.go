@@ -274,3 +274,146 @@ func TestSinkAddedAfterOpenDeliveryWithoutHeldEntryGetsNothing(t *testing.T) {
 		t.Fatalf("tries to added sinks on recovery pass = extra:%d new:%d, want 0 and 0", h.tries["/topic-extra"], h.tries["/topic-new"])
 	}
 }
+
+// An unfiltered source trying a held destination does not drop or rewrite the route's filtered
+// open delivery when that open delivery's sink left the route; the filtered source drops it.
+func TestUnfilteredHeldPassLeavesRemovedFilteredPendingSinkForFilteredSource(t *testing.T) {
+	h := newMultiHFStandIn(t)
+	_, srcB, srcC := threeSharedSources()
+	unfilteredA := config.ReleaseWatchSource{HuggingFaceOrg: "a"}
+	cfg := initStartedAndHeldRoute(t, h, unfilteredA, srcB, false)
+	cfg.ReleaseWatch.Routes = append(cfg.ReleaseWatch.Routes, config.ReleaseWatchRoute{
+		Name:    "keep-topic-1",
+		Sources: []config.ReleaseWatchSource{srcC},
+		Sinks:   []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic-1"}}},
+	})
+	rel := model("a/r", "text-ranking", 1, apache)
+	h.models["b"] = "[" + rel + "]"
+	h.downSinks["/topic-1"] = true
+	svc, _ := h.service(t, cfg)
+	topic1Key := openSinks(svc.client.sinkServers(), cfg.ReleaseWatch.Routes[0].Sinks, nil)[0].key
+	mustFailPass(t, svc)
+
+	// Remove topic-1 from rt (still configured on keep-topic-1); let only unfiltered A poll R.
+	cfg.ReleaseWatch.Routes[0].Sinks = cfg.ReleaseWatch.Routes[0].Sinks[1:]
+	h.models["b"] = "[]"
+	h.models["a"] = "[" + rel + "," + model("a/0", "text-ranking", 1, apache) + "]"
+	unfilteredSvc, unfilteredLog := h.service(t, cfg)
+	mustPass(t, unfilteredSvc)
+	assertPushCounts(t, h, "unfiltered A delivers held topic-d", 0, 1)
+	if strings.Contains(unfilteredLog.String(), "dropped the open delivery") {
+		t.Fatalf("unfiltered pass dropped filtered pending: %s", unfilteredLog)
+	}
+	assertPendingFilteredSink(t, cfg.ReleaseWatch.StateDir, "hf:a/r", "rt", topic1Key)
+
+	h.models["b"] = "[" + rel + "]"
+	filteredSvc, filteredLog := h.service(t, cfg)
+	mustPass(t, filteredSvc)
+	wantDrop := fmt.Sprintf("release-watch: dropped the open delivery of hf:a/r to %s: route rt no longer has that sink\n", topic1Key)
+	if strings.Count(filteredLog.String(), wantDrop) != 1 {
+		t.Fatalf("filtered pass log = %s, want one %q", filteredLog, wantDrop)
+	}
+	checkSeenFile(t, cfg, nil, []string{`"pending"`})
+}
+
+// When an already-seen item fails at sink 1, succeeds and saves at sink 2, and fails at sink 3
+// after state_dir breaks, commit cleared dirty so no redundant save marks the state unsaved.
+func TestMiddleSinkSaveClearsDirtyPending(t *testing.T) {
+	h := newMultiHFStandIn(t)
+	srcA, _, _ := threeSharedSources()
+	cfg := config.Default()
+	cfg.ReleaseWatch = config.ReleaseWatchConfig{
+		StateDir: t.TempDir(), RateLimitFloor: 100, MaxActionsPerRun: 12, PerSourceCap: 3,
+		Routes: []config.ReleaseWatchRoute{
+			{
+				Name:    "route-seen",
+				Sources: []config.ReleaseWatchSource{srcA},
+				Sinks:   []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic-0"}}},
+			},
+			{
+				Name:    "route-three",
+				Sources: []config.ReleaseWatchSource{srcA},
+				Sinks: []config.ReleaseWatchSink{
+					{Ntfy: &config.NtfySink{Topic: "topic-1"}},
+					{Ntfy: &config.NtfySink{Topic: "topic-2"}},
+					{Ntfy: &config.NtfySink{Topic: "topic-3"}},
+				},
+			},
+		},
+	}
+	h.models["a"] = "[" + model("a/m", "text-ranking", 1, apache) + "]"
+	h.downSinks["/topic-1"] = true
+	h.downSinks["/topic-3"] = true
+
+	svc, _ := h.service(t, cfg)
+	broken := unwritableDir(t)
+	h.onPost = func(path, _ string) {
+		if path == "/topic-3" {
+			svc.state.mu.Lock()
+			svc.state.stateDir = broken
+			svc.state.mu.Unlock()
+		}
+	}
+	err := svc.RunPass(t.Context())
+	if err == nil || strings.Contains(err.Error(), "seen-set") || svc.state.Unsaved() {
+		t.Fatalf("RunPass = %v, unsaved = %t, want delivery failure only and saved state", err, svc.state.Unsaved())
+	}
+}
+
+// When an alone held sink succeeds before an unheld sink fails on a route without an existing
+// open delivery, the unheld sink's new filtered open delivery is still saved to disk.
+func TestAloneHeldSinkBeforeFailingUnheldSinkSavesPending(t *testing.T) {
+	h := newMultiHFStandIn(t)
+	srcA, srcB, _ := threeSharedSources()
+	cfg := config.Default()
+	cfg.ReleaseWatch = config.ReleaseWatchConfig{
+		StateDir: t.TempDir(), RateLimitFloor: 100, MaxActionsPerRun: 12, PerSourceCap: 3,
+		Routes: []config.ReleaseWatchRoute{{
+			Name:    "route-main",
+			Sources: []config.ReleaseWatchSource{srcA},
+			Sinks:   []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic-1"}}},
+		}},
+	}
+	svc, _ := h.service(t, cfg)
+	mustPass(t, svc)
+
+	cfg.ReleaseWatch.Routes = []config.ReleaseWatchRoute{
+		{
+			Name:    "route-hold",
+			Sources: []config.ReleaseWatchSource{srcB},
+			Sinks:   []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic-d"}}},
+		},
+		{
+			Name:    "route-main",
+			Sources: []config.ReleaseWatchSource{srcA},
+			Sinks: []config.ReleaseWatchSink{
+				{Ntfy: &config.NtfySink{Topic: "topic-d"}},
+				{Ntfy: &config.NtfySink{Topic: "topic-1"}},
+			},
+		},
+	}
+	h.status["b"] = http.StatusServiceUnavailable
+	svc, _ = h.service(t, cfg)
+	mustFailPass(t, svc)
+
+	rel := model("a/r", "text-ranking", 1, apache)
+	h.status["b"] = 0
+	h.models["b"] = "[" + rel + "]"
+	svc, _ = h.service(t, cfg)
+	mustPass(t, svc)
+
+	h.models["b"] = "[]"
+	h.models["a"] = "[" + rel + "]"
+	h.downSinks["/topic-1"] = true
+	svc, _ = h.service(t, cfg)
+	topic1Key := openSinks(svc.client.sinkServers(), cfg.ReleaseWatch.Routes[1].Sinks, nil)[1].key
+	mustFailPass(t, svc)
+	assertPendingFilteredSink(t, cfg.ReleaseWatch.StateDir, "hf:a/r", "route-main", topic1Key)
+
+	// Reload with only unfiltered org source listing a/r and topic-1 up: filtered pending blocks it.
+	cfg.ReleaseWatch.Routes[1].Sources = []config.ReleaseWatchSource{{HuggingFaceOrg: "a"}}
+	h.downSinks["/topic-1"] = false
+	reloaded, _ := h.service(t, cfg)
+	mustPass(t, reloaded)
+	assertPushCounts(t, h, "unfiltered blocked by saved filtered pending", 0, 1)
+}

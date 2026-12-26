@@ -100,8 +100,9 @@ func (f sinkFailures) spent(sink openSink) bool {
 
 // deliverItem delivers the item to every sink of the route that it is open or held-due for and
 // that has failures left. It reports whether it filed anything, also when a sink failed. Each
-// sink that takes the item saves its target in delivered; open pending sinks update pending
-// while held sinks leave pending untouched and keep their held entry on failure.
+// sink that takes the item saves its target in delivered together with any remaining open or
+// same-target sinks on the route; a held destination where no sink takes the item keeps its
+// held entry and leaves pending untouched.
 func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRoute, srcKey string, item ReleaseItem, failures sinkFailures) (bool, error) {
 	saved := s.state.Pending(item.ID, route.Name)
 	halfDelivered := len(saved.Sinks) > 0
@@ -117,21 +118,18 @@ func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRout
 	if len(open) == 0 {
 		return false, nil
 	}
-	if !halfDelivered && s.state.Has(item.ID) {
-		saved = pendingDelivery{Sinks: pendingSinkKeys(open), Filtered: item.Filtered}
-	}
 	return s.deliverOpenSinks(ctx, route.Name, item, open, halfDelivered, saved, failures)
 }
 
 func (s *Service) deliverOpenSinks(ctx context.Context, routeName string, item ReleaseItem, open []openSink, halfDelivered bool, saved pendingDelivery, failures sinkFailures) (bool, error) {
-	progress := pendingProgress{missing: pendingSinkKeys(open), saved: saved, halfDelivered: halfDelivered}
+	progress := newPendingProgress(s.state, item, open, halfDelivered, saved)
 	anyFiled := false
 	var failed error
 	for i := 0; i < len(open); i++ {
 		if failures.spent(open[i]) {
 			continue
 		}
-		rest, next := progress.stage(s.state, routeName, item, open[i])
+		rest, next, staged := progress.stage(s.state, routeName, item, open[i])
 		filed, err := s.deliverToSink(ctx, routeName, open[i].sink, item)
 		if filed {
 			anyFiled = true
@@ -142,11 +140,11 @@ func (s *Service) deliverOpenSinks(ctx context.Context, routeName string, item R
 		}
 		if err != nil {
 			failures.count[open[i].key]++
-			progress.revert(s.state, item.ID, routeName, open[i])
+			progress.revert(s.state, item.ID, routeName)
 			failed = joinFailure(failed, err)
 			continue
 		}
-		progress.commit(open[i], rest, next)
+		progress.commit(open[i].target, rest, next, staged)
 	}
 	return anyFiled, s.saveNewPending(progress.dirty, failed)
 }
@@ -161,12 +159,6 @@ func (s *Service) saveNewPending(dirty bool, failed error) error {
 		return joinFailure(failed, err)
 	}
 	return failed
-}
-
-// recordFiltered reports whether an open delivery of the item is left to filtered sources only.
-// A retry keeps what the first delivery recorded, so whoever could finish it still can.
-func recordFiltered(item ReleaseItem, halfDelivered bool, saved pendingDelivery) bool {
-	return item.Filtered && (!halfDelivered || saved.Filtered)
 }
 
 // onlyDrops reports whether delivering the item only removes an open delivery whose sinks left

@@ -27,16 +27,6 @@ func (s *State) dropHeldLocked(id, target string) {
 	}
 }
 
-func (s *State) dropTargetFromHeldLocked(target string) {
-	canon := canonicalTarget(target)
-	if canon == "" {
-		return
-	}
-	for id := range s.held {
-		s.dropHeldLocked(id, canon)
-	}
-}
-
 func (s *State) hasHeldTargetLocked(id, target string) bool {
 	return len(s.held[id][target]) > 0
 }
@@ -50,11 +40,7 @@ func (s *State) isUnheldDueLocked(id, target string) bool {
 
 // isHeldDueLocked reports whether target holds id for a start point that still owes srcKey.
 func (s *State) isHeldDueLocked(id, target, srcKey string) bool {
-	canon := canonicalTarget(target)
-	if canon == "" || s.hasDeliveredLocked(id, canon) {
-		return false
-	}
-	_, ok := slices.BinarySearch(s.held[id][canon], srcKey)
+	_, ok := slices.BinarySearch(s.held[id][canonicalTarget(target)], srcKey)
 	return ok
 }
 
@@ -99,38 +85,107 @@ func pendingSinkKeys(sinks []openSink) []string {
 }
 
 type pendingProgress struct {
-	missing       []string
-	saved         pendingDelivery
-	halfDelivered bool
-	anyDelivered  bool
-	dirty         bool
+	missing        []string
+	origSinks      []string
+	origFiltered   bool
+	committed      pendingDelivery
+	unheldFallback pendingDelivery
+	heldByTarget   map[string][]string
+	anyDelivered   bool
+	dirty          bool
 }
 
-func (p pendingProgress) stage(state *State, routeName string, item ReleaseItem, sink openSink) ([]string, pendingDelivery) {
-	if sink.held {
-		return p.missing, p.saved
+func newPendingProgress(state *State, item ReleaseItem, open []openSink, halfDelivered bool, saved pendingDelivery) pendingProgress {
+	p := pendingProgress{heldByTarget: multiSinkHeldTargets(open)}
+	if halfDelivered {
+		p.missing = slices.Clone(saved.Sinks)
+		p.origSinks = slices.Clone(saved.Sinks)
+		p.origFiltered = saved.Filtered
+		p.committed = saved
+		return p
 	}
-	rest := slices.DeleteFunc(slices.Clone(p.missing), func(k string) bool { return k == sink.key })
-	next := pendingDelivery{Sinks: rest, Filtered: recordFiltered(item, p.halfDelivered, p.saved)}
+	p.missing = pendingSinkKeys(open)
+	if state.Has(item.ID) {
+		p.unheldFallback = pendingDelivery{Sinks: slices.Clone(p.missing), Filtered: item.Filtered}
+	}
+	return p
+}
+
+func multiSinkHeldTargets(open []openSink) map[string][]string {
+	counts := make(map[string]int, len(open))
+	for i := 0; i < len(open); i++ {
+		counts[open[i].target]++
+	}
+	byTarget := make(map[string][]string)
+	for i := 0; i < len(open); i++ {
+		if open[i].held && counts[open[i].target] > 1 {
+			byTarget[open[i].target] = append(byTarget[open[i].target], open[i].key)
+		}
+	}
+	return byTarget
+}
+
+func (p pendingProgress) stage(state *State, routeName string, item ReleaseItem, sink openSink) ([]string, pendingDelivery, bool) {
+	inMissing := slices.Contains(p.missing, sink.key)
+	siblings := p.heldByTarget[sink.target]
+	if !inMissing && len(siblings) == 0 {
+		return nil, pendingDelivery{}, false
+	}
+	rest := withoutKey(p.missing, sink.key)
+	for i := 0; i < len(siblings); i++ {
+		if siblings[i] != sink.key {
+			rest = append(rest, siblings[i])
+		}
+	}
+	next := pendingDelivery{
+		Sinks:    rest,
+		Filtered: pendingFiltered(rest, p.origSinks, p.origFiltered, item.Filtered),
+	}
 	state.SetPending(item.ID, routeName, next)
-	return rest, next
+	return rest, next, true
 }
 
-func (p *pendingProgress) revert(state *State, id, routeName string, sink openSink) {
-	if sink.held {
-		return
+func withoutKey(keys []string, drop string) []string {
+	out := make([]string, 0, len(keys))
+	for i := 0; i < len(keys); i++ {
+		if keys[i] != drop {
+			out = append(out, keys[i])
+		}
 	}
-	state.SetPending(id, routeName, p.saved)
-	if !p.halfDelivered && !p.anyDelivered && len(p.saved.Sinks) > 0 {
+	return out
+}
+
+// pendingFiltered reports whether rest stays restricted to filtered sources only. Every
+// remaining pre-existing sink keeps origFiltered and every newly added sink takes
+// itemFiltered; when one record holds both a filtered and an unfiltered sink, Filtered
+// becomes false so the unfiltered source can still finish its sink.
+func pendingFiltered(rest, origSinks []string, origFiltered, itemFiltered bool) bool {
+	for i := 0; i < len(rest); i++ {
+		allowed := itemFiltered
+		if slices.Contains(origSinks, rest[i]) {
+			allowed = origFiltered
+		}
+		if !allowed {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *pendingProgress) revert(state *State, id, routeName string) {
+	if !p.anyDelivered && len(p.unheldFallback.Sinks) > 0 {
+		p.committed = p.unheldFallback
 		p.dirty = true
 	}
+	state.SetPending(id, routeName, p.committed)
 }
 
-func (p *pendingProgress) commit(sink openSink, rest []string, next pendingDelivery) {
+func (p *pendingProgress) commit(target string, rest []string, next pendingDelivery, staged bool) {
 	p.dirty = false
-	if !sink.held {
+	if staged {
 		p.anyDelivered = true
-		p.missing, p.saved = rest, next
+		p.missing, p.committed = rest, next
+		delete(p.heldByTarget, target)
 	}
 }
 

@@ -286,3 +286,41 @@ func TestUnreadablePollTimeIsDue(t *testing.T) {
 		t.Error("want the unreadable poll time due and the readable one not")
 	}
 }
+
+// Removing a failed sink from a route while its destination stays configured on the route still
+// ends and logs the open delivery on the next poll without deferring or keeping the source due.
+func TestRemovedSecondSinkOfSameDestinationDropsOpenDelivery(t *testing.T) {
+	h := newMultiHFStandIn(t)
+	srcA, _, _ := threeSharedSources()
+	srcA.HuggingFace.IntervalHours = 24
+	cfg := config.Default()
+	cfg.ReleaseWatch = config.ReleaseWatchConfig{
+		StateDir: t.TempDir(), RateLimitFloor: 100, MaxActionsPerRun: 12, PerSourceCap: 1,
+		Routes: []config.ReleaseWatchRoute{{
+			Name:    "rt",
+			Sources: []config.ReleaseWatchSource{srcA},
+			Sinks: []config.ReleaseWatchSink{
+				{Ntfy: &config.NtfySink{Topic: "topic-same", Priority: 3}},
+				{Ntfy: &config.NtfySink{Topic: "topic-same", Priority: 5}},
+			},
+		}},
+	}
+	h.models["a"] = "[" + model("a/1", "text-ranking", 1, apache) + "]"
+	h.downSinks["/topic-same@5"] = true
+
+	svc, _ := h.service(t, cfg)
+	droppedKey := openSinks(svc.client.sinkServers(), cfg.ReleaseWatch.Routes[0].Sinks, nil)[1].key
+	mustFailPass(t, svc)
+	checkSeenFile(t, cfg, []string{`"pending"`}, []string{`"polled"`})
+
+	cfg.ReleaseWatch.Routes[0].Sinks = cfg.ReleaseWatch.Routes[0].Sinks[:1]
+	h.downSinks["/topic-same@5"] = false
+	reloaded, stdout := h.service(t, cfg)
+	mustPass(t, reloaded)
+
+	wantDrop := fmt.Sprintf("release-watch: dropped the open delivery of hf:a/1 to %s: route rt no longer has that sink\n", droppedKey)
+	if strings.Count(stdout.String(), wantDrop) != 1 || strings.Contains(stdout.String(), "deferred") {
+		t.Fatalf("log = %s, want one %q and no deferral", stdout, wantDrop)
+	}
+	checkSeenFile(t, cfg, []string{`"polled"`}, []string{`"pending"`})
+}

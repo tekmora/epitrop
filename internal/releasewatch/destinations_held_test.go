@@ -20,6 +20,7 @@ type multiHFStandIn struct {
 	models     map[string]string
 	status     map[string]int
 	downSinks  map[string]bool
+	onPost     func(path, prio string)
 	tries      map[string]int
 	pushed     map[string][]string
 	priorities []string
@@ -64,6 +65,9 @@ func (h *multiHFStandIn) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodPost {
 		prio := r.Header.Get("Priority")
+		if h.onPost != nil {
+			h.onPost(r.URL.Path, prio)
+		}
 		h.tries[r.URL.Path]++
 		if h.downSinks[r.URL.Path] || h.downSinks[r.URL.Path+"@"+prio] {
 			http.Error(w, "down", http.StatusBadGateway)
@@ -401,7 +405,7 @@ func checkMergeAndCleanHeldOnLoad(t *testing.T) {
   "delivered": {"r1": ["github_issue:done/repo:SrvA"]},
   "held": {
     "r1": {
-      "github_issue:Wait/Repo:SrvA": ["github:o/b", ""],
+      "github_issue:Wait/Repo:SrvA": ["github:o/c", ""],
       "github_issue:wait/repo:SrvA": ["github:o/b", "github:o/a"],
       "github_issue:Done/Repo:SrvA": ["github:o/a"],
       "ntfy:empty": []
@@ -415,8 +419,8 @@ func checkMergeAndCleanHeldOnLoad(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := st.held["r1"]
-		if len(st.held) != 1 || len(got) != 1 || !slices.Equal(got["github_issue:wait/repo:SrvA"], []string{"github:o/a", "github:o/b"}) {
-			t.Fatalf("loaded held = %+v, want only canonical wait/repo with [github:o/a github:o/b]", st.held)
+		if len(st.held) != 1 || len(got) != 1 || !slices.Equal(got["github_issue:wait/repo:SrvA"], []string{"github:o/a", "github:o/b", "github:o/c"}) {
+			t.Fatalf("loaded held = %+v, want only canonical wait/repo with [github:o/a github:o/b github:o/c]", st.held)
 		}
 	}
 }
