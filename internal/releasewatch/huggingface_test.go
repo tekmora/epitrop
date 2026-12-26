@@ -418,9 +418,9 @@ func TestUnfilteredOrgSourceIsUnchanged(t *testing.T) {
 	}
 }
 
-// The seen-set covers every route, so a model two routes match is filed only by the first
-// route that delivers it.
-func TestOverlappingRoutesFileAModelOnce(t *testing.T) {
+// Each destination tracks its own deliveries, so a model two routes with different
+// destinations match goes to each of them once.
+func TestOverlappingRoutesDeliverAModelToEachDestination(t *testing.T) {
 	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]"}
 	cfg := hubConfig(t, rerankSource())
 	second := cfg.ReleaseWatch.Routes[0]
@@ -429,7 +429,8 @@ func TestOverlappingRoutesFileAModelOnce(t *testing.T) {
 	cfg.ReleaseWatch.Routes = append(cfg.ReleaseWatch.Routes, second)
 	svc, _ := hubService(t, hub, cfg)
 	mustPass(t, svc)
-	if len(hub.queries) != 2 || len(hub.issues) != 1 || len(hub.pushes) != 0 {
-		t.Errorf("%d queries, %d issues, %d pushes, want 2, 1 and 0", len(hub.queries), len(hub.issues), len(hub.pushes))
+	mustPass(t, svc)
+	if len(hub.queries) != 4 || len(hub.issues) != 1 || len(hub.pushes) != 1 {
+		t.Errorf("%d queries, %d issues, %d pushes, want 4, 1 and 1", len(hub.queries), len(hub.issues), len(hub.pushes))
 	}
 }

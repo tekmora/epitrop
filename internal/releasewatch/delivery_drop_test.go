@@ -36,7 +36,7 @@ func TestCorrectedSinkLogsWhatItDrops(t *testing.T) {
 	if len(hub.issues) != 0 {
 		t.Errorf("%d issues, want none for the dropped deliveries", len(hub.issues))
 	}
-	checkSeenFile(t, cfg, []string{"hf:a/1", `"version": 1`}, []string{`"pending"`})
+	checkSeenFile(t, cfg, []string{"hf:a/1", `"version": 3`}, []string{`"pending"`})
 	stdout.Reset()
 	mustPass(t, svc)
 	if strings.Contains(stdout.String(), "dropped") {
@@ -188,18 +188,36 @@ func TestRemovedSinkLeavesTheOtherOpen(t *testing.T) {
 	}
 }
 
-// A drop that cannot be saved fails the delivery instead of passing without a trace.
+// A drop that cannot be saved fails the pass: in saveAgain when the destination left every
+// route, and in the route's delivery when another route still keeps the destination.
 func TestUnsavedDropFailsThePass(t *testing.T) {
-	cfg := hubConfig(t, rerankSource())
-	twoSinks(cfg, false)
-	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]", failPushes: true}
-	svc, _ := hubService(t, hub, cfg)
-	mustFailPass(t, svc)
-	cfg.ReleaseWatch.Routes[0].Sinks = cfg.ReleaseWatch.Routes[0].Sinks[:1]
-	svc, _ = hubService(t, hub, cfg)
-	svc.state.stateDir = unwritableDir(t)
-	if err := svc.RunPass(context.Background()); !strings.Contains(fmt.Sprint(err), "delivery:hf:a/m") {
-		t.Errorf("RunPass = %v, want the failed save", err)
+	for _, tc := range []struct {
+		name     string
+		keepDest bool
+		wantErr  string
+	}{
+		{"destination_removed", false, "seen-set"},
+		{"route_sink_removed", true, "delivery:hf:a/m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := hubConfig(t, rerankSource())
+			twoSinks(cfg, false)
+			hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]", failPushes: true}
+			svc, _ := hubService(t, hub, cfg)
+			mustFailPass(t, svc)
+			cfg.ReleaseWatch.Routes[0].Sinks = cfg.ReleaseWatch.Routes[0].Sinks[:1]
+			if tc.keepDest {
+				cfg.ReleaseWatch.Routes = append(cfg.ReleaseWatch.Routes, config.ReleaseWatchRoute{
+					Name: "keep", Sources: cfg.ReleaseWatch.Routes[0].Sources,
+					Sinks: []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic"}}},
+				})
+			}
+			svc, _ = hubService(t, hub, cfg)
+			svc.state.stateDir = unwritableDir(t)
+			if err := svc.RunPass(context.Background()); !strings.Contains(fmt.Sprint(err), tc.wantErr) {
+				t.Errorf("RunPass = %v, want %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -225,9 +243,9 @@ func TestExistingIssueReportsAFailedSave(t *testing.T) {
 	hub := &fakeHub{listed: `[{"number":1,"body":"<!-- release-watch: hf:a/m -->"}]`}
 	svc, _ := hubService(t, hub, cfg)
 	svc.state.stateDir = unwritableDir(t)
-	filed, err := DeliverGitHubIssue(context.Background(), svc.client, svc.state, &config.GitHubIssueSink{Repo: "owner/consumer"}, ReleaseItem{ID: "hf:a/m"})
+	filed, err := deliverGitHubIssue(context.Background(), svc.client, svc.state, "rt", &config.GitHubIssueSink{Repo: "owner/consumer"}, ReleaseItem{ID: "hf:a/m"})
 	if filed || !errors.Is(err, errUnsaved) {
-		t.Errorf("DeliverGitHubIssue = %t, %v, want false and the failed save", filed, err)
+		t.Errorf("deliverGitHubIssue = %t, %v, want false and the failed save", filed, err)
 	}
 }
 

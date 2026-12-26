@@ -21,11 +21,12 @@ const (
 	// so every pass meets two releases it has already filed.
 	soakWindow  = 3
 	soakTimeout = 2 * time.Minute
-	// A seen-set entry is an id plus an RFC 3339 time in indented JSON, under 96 bytes.
-	soakEntryBytes     = 96
+	// A seen-set entry holds its id and RFC 3339 time in seen plus its delivered target list
+	// in indented JSON, under 192 bytes; destinations adds a fixed header per target.
+	soakEntryBytes     = 192
 	soakHeapGrowthCap  = 4 << 20
 	soakWarmupPasses   = 20
-	soakStateFileSlack = 64
+	soakStateFileSlack = 256
 )
 
 // soakUpstream is a stand-in GitHub API: release list, an empty marker search, and an

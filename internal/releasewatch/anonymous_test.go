@@ -49,7 +49,7 @@ func testDeliverIssue(t *testing.T, handler http.HandlerFunc, token string) (*St
 	sink := &config.GitHubIssueSink{Repo: "owner/consumer"}
 	item := ReleaseItem{ID: "github:owner/upstream@v1.0.0"}
 
-	filed, deliverErr := DeliverGitHubIssue(context.Background(), client, state, sink, item)
+	filed, deliverErr := deliverGitHubIssue(context.Background(), client, state, "rt", sink, item)
 	return state, filed, deliverErr
 }
 
@@ -59,7 +59,7 @@ func testAnonymousSinkSearchMissingTokenForStatus(t *testing.T, status int) {
 		w.WriteHeader(status)
 	}, "")
 	if err == nil {
-		t.Fatal("DeliverGitHubIssue = nil error, want ErrMissingToken")
+		t.Fatal("deliverGitHubIssue = nil error, want ErrMissingToken")
 	}
 	if !errors.Is(err, ErrMissingToken) {
 		t.Fatalf("errors.Is(err, ErrMissingToken) = false, err = %v", err)
@@ -77,7 +77,7 @@ func TestTokenPresentSinkSearch404NotMissingToken(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}, "test-token")
 	if err == nil {
-		t.Fatal("DeliverGitHubIssue = nil error, want 404 error")
+		t.Fatal("deliverGitHubIssue = nil error, want 404 error")
 	}
 	if errors.Is(err, ErrMissingToken) {
 		t.Fatalf("errors.Is(err, ErrMissingToken) = true with token present, err = %v", err)
@@ -95,7 +95,7 @@ func TestAnonymousSinkSearch500NotMissingToken(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}, "")
 	if err == nil {
-		t.Fatal("DeliverGitHubIssue = nil error, want 500 error")
+		t.Fatal("deliverGitHubIssue = nil error, want 500 error")
 	}
 	if errors.Is(err, ErrMissingToken) {
 		t.Fatalf("errors.Is(err, ErrMissingToken) = true on 500, err = %v", err)
@@ -115,7 +115,7 @@ func TestAnonymousSinkSearchMarkerFoundMarksSeen(t *testing.T) {
 		testWrite(w, fmt.Sprintf(`[{"number":1,"body":%q}]`, "Existing issue\n\n"+marker))
 	}, "")
 	if err != nil {
-		t.Fatalf("DeliverGitHubIssue = %v, want nil", err)
+		t.Fatalf("deliverGitHubIssue = %v, want nil", err)
 	}
 	if filed {
 		t.Fatal("filed = true, want false for already filed issue")

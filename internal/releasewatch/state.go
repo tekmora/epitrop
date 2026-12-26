@@ -16,21 +16,24 @@ import (
 	"github.com/tekmora/epitrop/internal/config"
 )
 
-// seenFileVersion is the format of the seen-set file this code reads and writes. A file
-// of another version is refused, not read as this one: a newer binary's file could hold
-// fields this one would drop on its next save.
-const seenFileVersion = 1
-
-// pendingFileVersion is the format of a file that holds a half delivered item. A binary that
-// does not know those records would drop them and leave the missing sinks without the item, so
-// the file has a version such a binary refuses until every delivery is finished.
-const pendingFileVersion = 2
+// seenFileVersion and pendingFileVersion are older seen-set formats this code reads and
+// upgrades on save.
+const (
+	seenFileVersion    = 1
+	pendingFileVersion = 2
+	// destinationsFileVersion is the format this code always writes. Older builds refuse it
+	// rather than dropping per-destination delivery and start-point records.
+	destinationsFileVersion = 3
+)
 
 type SeenFile struct {
 	Version int               `json:"version"`
 	Seen    map[string]string `json:"seen"`
-	// Polled holds when a source with an interval was last polled to the end. A binary that
-	// does not know it drops it, which costs one early poll, so the version stays the same.
+	// Delivered holds, for each release id, the sorted targets that already have it.
+	Delivered map[string][]string `json:"delivered,omitempty"`
+	// Destinations holds each configured target and whether its start point is set.
+	Destinations map[string]destinationState `json:"destinations,omitempty"`
+	// Polled holds when a source with an interval was last polled to the end.
 	Polled map[string]string `json:"polled,omitempty"`
 	// Pending holds, for an item only some sinks of a route have, what is left to deliver, by
 	// item and route.
@@ -38,21 +41,28 @@ type SeenFile struct {
 }
 
 type State struct {
-	mu       sync.Mutex
-	stateDir string
-	seen     map[string]string
-	polled   map[string]string
-	pending  map[string]map[string]pendingDelivery
-	// unsaved says that the file is behind: the last save failed, or a trim is not saved yet.
+	mu            sync.Mutex
+	stateDir      string
+	seen          map[string]string
+	delivered     map[string][]string
+	destinations  map[string]destinationState
+	polled        map[string]string
+	pending       map[string]map[string]pendingDelivery
+	loadedVersion int
+	backupVersion int
+	backupBytes   []byte
+	// unsaved says that the file is behind: the last save failed, or a change is not saved yet.
 	unsaved bool
 }
 
 func newState(stateDir string) *State {
 	return &State{
-		stateDir: stateDir,
-		seen:     make(map[string]string),
-		polled:   make(map[string]string),
-		pending:  make(map[string]map[string]pendingDelivery),
+		stateDir:     stateDir,
+		seen:         make(map[string]string),
+		delivered:    make(map[string][]string),
+		destinations: make(map[string]destinationState),
+		polled:       make(map[string]string),
+		pending:      make(map[string]map[string]pendingDelivery),
 	}
 }
 
@@ -74,8 +84,19 @@ func LoadState(stateDir string) (*State, error) {
 	if err = json.Unmarshal(data, &sf); err != nil {
 		return nil, fmt.Errorf("parse seen-set %s: %w", filePath, err)
 	}
-	if sf.Version != seenFileVersion && sf.Version != pendingFileVersion {
-		return nil, fmt.Errorf("seen-set %s has version %d, want %d or %d", filePath, sf.Version, seenFileVersion, pendingFileVersion)
+	if sf.Version != seenFileVersion && sf.Version != pendingFileVersion && sf.Version != destinationsFileVersion {
+		return nil, fmt.Errorf("seen-set %s has version %d, want %d, %d or %d",
+			filePath, sf.Version, seenFileVersion, pendingFileVersion, destinationsFileVersion)
+	}
+	s.applySeenFileLocked(sf, data)
+	return s, nil
+}
+
+func (s *State) applySeenFileLocked(sf SeenFile, raw []byte) {
+	s.loadedVersion = sf.Version
+	if sf.Version == seenFileVersion || sf.Version == pendingFileVersion {
+		s.backupVersion = sf.Version
+		s.backupBytes = raw
 	}
 	if sf.Seen != nil {
 		s.seen = sf.Seen
@@ -83,13 +104,82 @@ func LoadState(stateDir string) (*State, error) {
 	if sf.Polled != nil {
 		s.polled = sf.Polled
 	}
-	if sf.Pending != nil {
-		s.pending = sf.Pending
+	s.loadPendingLocked(sf.Pending)
+	for id, targets := range sf.Delivered {
+		s.addDeliveredLocked(id, targets...)
 	}
-	// An id removed from the file by hand is new again: what was left of its delivery must not
-	// keep it from the other sinks.
+	s.loadDestinationsLocked(sf.Destinations)
+	// An id removed from the file by hand is new again: what was recorded for it must not
+	// keep it from any sink.
 	s.prunePendingLocked()
-	return s, nil
+	s.pruneDeliveredLocked()
+}
+
+// canonicalTarget lower-cases the repository part of a GitHub issue target so state files
+// written with mixed-case repository names match the current target key.
+func canonicalTarget(target string) string {
+	rest, ok := strings.CutPrefix(target, "github_issue:")
+	if !ok {
+		return target
+	}
+	repo, server, hasServer := strings.Cut(rest, ":")
+	if !hasServer {
+		return "github_issue:" + strings.ToLower(repo)
+	}
+	return "github_issue:" + strings.ToLower(repo) + ":" + server
+}
+
+// canonicalSinkKey lower-cases the repository in a GitHub target before "@" and leaves the
+// settings behind "@" unchanged.
+func canonicalSinkKey(key string) string {
+	target, settings, hasSettings := strings.Cut(key, "@")
+	if !hasSettings {
+		return canonicalTarget(target)
+	}
+	return canonicalTarget(target) + "@" + settings
+}
+
+func canonicalSinkKeys(sinks []string) []string {
+	out := make([]string, 0, len(sinks))
+	for i := 0; i < len(sinks); i++ {
+		key := canonicalSinkKey(sinks[i])
+		if key != "" && !slices.Contains(out, key) {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+func (s *State) loadPendingLocked(raw map[string]map[string]pendingDelivery) {
+	for id, routes := range raw {
+		for route, left := range routes {
+			s.setPendingLocked(id, route, pendingDelivery{
+				Sinks:    canonicalSinkKeys(left.Sinks),
+				Filtered: left.Filtered,
+			})
+		}
+	}
+}
+
+func (s *State) loadDestinationsLocked(raw map[string]destinationState) {
+	for target, dest := range raw {
+		canon := canonicalTarget(target)
+		if canon == "" {
+			continue
+		}
+		s.destinations[canon] = mergeDestinationState(s.destinations[canon], dest)
+	}
+}
+
+func mergeDestinationState(prev, next destinationState) destinationState {
+	if prev.Started || next.Started {
+		return destinationState{Started: true}
+	}
+	sources := slices.Clone(prev.Sources)
+	for i := 0; i < len(next.Sources); i++ {
+		sources = insertSorted(sources, next.Sources[i])
+	}
+	return destinationState{Started: false, Sources: sources}
 }
 
 func (s *State) Has(id string) bool {
@@ -102,9 +192,38 @@ func (s *State) Has(id string) bool {
 func (s *State) MarkSeen(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.markSeenLocked(id)
+}
+
+// markSeenLocked records id when it is new and keeps an existing time: a delivery must not
+// move an older release ahead of newer ones when the seen-set is pruned.
+func (s *State) markSeenLocked(id string) {
 	if _, ok := s.seen[id]; !ok {
-		s.seen[id] = time.Now().UTC().Format(time.RFC3339)
+		s.touchSeenLocked(id)
 	}
+}
+
+// touchSeenLocked sets the seen time of id to now even when id is already in seen, so saving a
+// start point or seed over a full seen-set prunes unlisted ids instead of listed ones.
+func (s *State) touchSeenLocked(id string) {
+	s.seen[id] = time.Now().UTC().Format(time.RFC3339)
+}
+
+func (s *State) addDeliveredLocked(id string, targets ...string) {
+	list := s.delivered[id]
+	for i := 0; i < len(targets); i++ {
+		list = insertSorted(list, canonicalTarget(targets[i]))
+	}
+	if len(list) > 0 {
+		s.delivered[id] = list
+	}
+}
+
+// DeliveredTargets returns the sorted targets recorded as having id.
+func (s *State) DeliveredTargets(id string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.delivered[id])
 }
 
 // PollDue reports whether interval has passed since the last recorded poll under key. A poll
@@ -162,25 +281,55 @@ func (s *State) saveLocked() error {
 	if err := os.MkdirAll(s.stateDir, 0o750); err != nil {
 		return fmt.Errorf("create state_dir %s: %w", s.stateDir, err)
 	}
+	if err := s.writeBackupLocked(); err != nil {
+		return err
+	}
 	s.prunePendingLocked()
 	s.pruneSeenLocked()
+	s.pruneDeliveredLocked()
 	s.prunePolledLocked(time.Now())
 
 	sf := SeenFile{
-		Version: seenFileVersion,
-		Seen:    s.seen,
-		Polled:  s.polled,
-		Pending: s.pending,
-	}
-	if len(s.pending) > 0 {
-		sf.Version = pendingFileVersion
+		Version:      destinationsFileVersion,
+		Seen:         s.seen,
+		Delivered:    s.delivered,
+		Destinations: s.destinations,
+		Polled:       s.polled,
+		Pending:      s.pending,
 	}
 	data, err := json.MarshalIndent(sf, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal seen-set: %w", err)
 	}
 	data = append(data, '\n')
-	return atomicfile.Replace(filepath.Join(s.stateDir, SeenFileName), data, 0o600)
+	if err := atomicfile.Replace(filepath.Join(s.stateDir, SeenFileName), data, 0o600); err != nil {
+		return err
+	}
+	s.backupVersion = 0
+	s.backupBytes = nil
+	return nil
+}
+
+// writeBackupLocked copies a version 1 or 2 file before the first save replaces it, so an
+// older build can be restored. A failed copy stops the save before the old file is touched.
+func (s *State) writeBackupLocked() error {
+	if s.backupVersion == 0 {
+		return nil
+	}
+	backupPath := filepath.Join(s.stateDir, fmt.Sprintf("%s.v%d", SeenFileName, s.backupVersion))
+	if err := atomicfile.Replace(backupPath, s.backupBytes, 0o600); err != nil {
+		return fmt.Errorf("back up version %d seen-set to %s: %w", s.backupVersion, backupPath, err)
+	}
+	return nil
+}
+
+// pruneDeliveredLocked drops delivered entries of ids that are no longer in seen.
+func (s *State) pruneDeliveredLocked() {
+	for id, targets := range s.delivered {
+		if _, ok := s.seen[id]; !ok || len(targets) == 0 {
+			delete(s.delivered, id)
+		}
+	}
 }
 
 // prunePolledLocked drops poll times older than the longest interval: they decide nothing any
