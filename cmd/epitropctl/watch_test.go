@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tekmora/epitrop/internal/config"
+	"github.com/tekmora/epitrop/internal/filelock"
 	"github.com/tekmora/epitrop/internal/releasewatch"
 )
 
@@ -238,4 +240,223 @@ func TestFlagErrUnwrap(t *testing.T) {
 			t.Fatalf("wrapped.ExitCode() = %d, want 2", wrapped.ExitCode())
 		}
 	})
+}
+
+func checkWatchLockFree(t *testing.T, stateDir string) {
+	t.Helper()
+	lock, err := releasewatch.LockState(stateDir)
+	if err != nil {
+		t.Fatalf("LockState(%s) after watch command = %v, want free lock", stateDir, err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatalf("lock.Close() = %v, want nil", err)
+	}
+}
+
+func watchCountingStandIn(t *testing.T, requests, posts *atomic.Int32, failUpstream *atomic.Bool) *httptest.Server {
+	t.Helper()
+	var innerPosts int32
+	base := watchStandIn(t, &innerPosts)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if failUpstream != nil && failUpstream.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		before := atomic.LoadInt32(&innerPosts)
+		base.Config.Handler.ServeHTTP(w, r)
+		if delta := atomic.LoadInt32(&innerPosts) - before; delta > 0 && posts != nil {
+			posts.Add(delta)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestRunWatchRefusesHeldStateLock(t *testing.T) {
+	var requests, posts atomic.Int32
+	server := watchCountingStandIn(t, &requests, &posts, nil)
+	cfgPath, stateDir := writeWatchConfig(t, server)
+
+	held, err := releasewatch.LockState(stateDir)
+	if err != nil {
+		t.Fatalf("LockState(hold) = %v, want nil", err)
+	}
+	checkHeldWatchRefused(t, cfgPath, stateDir, &requests)
+	if err := held.Close(); err != nil {
+		t.Fatalf("held.Close() = %v, want nil", err)
+	}
+
+	checkWatchRunAfterRelease(t, cfgPath, stateDir, &posts)
+	if err := runWatch([]string{"seed", "--config", cfgPath}); err != nil {
+		t.Fatalf("runWatch(seed after release) = %v, want nil", err)
+	}
+	checkWatchLockFree(t, stateDir)
+}
+
+func checkHeldWatchRefused(t *testing.T, cfgPath, stateDir string, requests *atomic.Int32) {
+	t.Helper()
+	for _, args := range [][]string{
+		{"run", "--config", cfgPath, "--once"},
+		{"seed", "--config", cfgPath},
+	} {
+		err := runWatch(args)
+		if !errors.Is(err, filelock.ErrHeld) {
+			t.Fatalf("runWatch(%v) while held = %v, want filelock.ErrHeld", args, err)
+		}
+		if !strings.Contains(err.Error(), stateDir) {
+			t.Fatalf("runWatch(%v) error = %q, want stateDir %q", args, err.Error(), stateDir)
+		}
+	}
+	if got := requests.Load(); got != 0 {
+		t.Fatalf("stand-in requests while held = %d, want 0", got)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, releasewatch.SeenFileName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Stat(seen-set while held) = %v, want fs.ErrNotExist", err)
+	}
+}
+
+// checkWatchRunAfterRelease runs the watch on the directory that was locked before.
+func checkWatchRunAfterRelease(t *testing.T, cfgPath, stateDir string, posts *atomic.Int32) {
+	t.Helper()
+	if err := runWatch([]string{"run", "--config", cfgPath, "--once"}); err != nil {
+		t.Fatalf("runWatch(run after release) = %v, want nil", err)
+	}
+	if got := posts.Load(); got != 1 {
+		t.Fatalf("issues filed after run = %d, want 1", got)
+	}
+	state, err := releasewatch.LoadState(stateDir)
+	if err != nil || !state.Has("github:owner/upstream@v1.0.0") {
+		t.Fatalf("LoadState() = %v, want release recorded", err)
+	}
+	checkWatchLockFree(t, stateDir)
+}
+
+func TestRunWatchFreesStateLockAfterFailedPass(t *testing.T) {
+	var requests atomic.Int32
+	var failUpstream atomic.Bool
+	failUpstream.Store(true)
+	server := watchCountingStandIn(t, &requests, nil, &failUpstream)
+	cfgPath, stateDir := writeWatchConfig(t, server)
+
+	for _, args := range [][]string{
+		{"run", "--config", cfgPath, "--once"},
+		{"seed", "--config", cfgPath},
+	} {
+		if err := runWatch(args); err == nil {
+			t.Fatalf("runWatch(%v) on failing upstream = nil, want error", args)
+		}
+		checkWatchLockFree(t, stateDir)
+	}
+}
+
+func TestRunWatchWithoutStateDirSkipsLock(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "empty-watch.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"release_watch":{}}`), 0o600); err != nil {
+		t.Fatalf("WriteFile = %v", err)
+	}
+	oldLock := lockWatchState
+	t.Cleanup(func() { lockWatchState = oldLock })
+	lockWatchState = func(stateDir string) (io.Closer, error) {
+		t.Fatalf("lockWatchState(%q) called when config has no state_dir", stateDir)
+		return nil, nil
+	}
+	if err := runWatch([]string{"run", "--config", cfgPath, "--once"}); err != nil {
+		t.Fatalf("runWatch(run without state_dir) = %v, want nil", err)
+	}
+	if err := runWatch([]string{"seed", "--config", cfgPath}); err == nil {
+		t.Fatal("runWatch(seed without state_dir) = nil, want save state error")
+	}
+}
+
+type failingWatchLock struct {
+	err error
+}
+
+func (l failingWatchLock) Close() error {
+	return l.err
+}
+
+func TestRunWatchReportsFailedLockRelease(t *testing.T) {
+	var posts int32
+	cfgPath, _ := writeWatchConfig(t, watchStandIn(t, &posts))
+	wantCloseErr := errors.New("simulated unlock failure")
+
+	oldLock := lockWatchState
+	t.Cleanup(func() { lockWatchState = oldLock })
+	lockWatchState = func(string) (io.Closer, error) {
+		return failingWatchLock{err: wantCloseErr}, nil
+	}
+
+	err := runWatch([]string{"seed", "--config", cfgPath})
+	if !errors.Is(err, wantCloseErr) {
+		t.Fatalf("runWatch(seed with failing Close) = %v, want %v", err, wantCloseErr)
+	}
+
+	wantSvcErr := errors.New("simulated service failure")
+	prevSvc := newWatchService
+	newWatchService = func(config.Config, releasewatch.ClientOptions) (*releasewatch.Service, error) {
+		return nil, wantSvcErr
+	}
+	t.Cleanup(func() { newWatchService = prevSvc })
+
+	err = runWatch([]string{"run", "--config", cfgPath, "--once"})
+	if !errors.Is(err, wantSvcErr) || !errors.Is(err, wantCloseErr) {
+		t.Fatalf("runWatch(run with service and Close errors) = %v, want both %v and %v", err, wantSvcErr, wantCloseErr)
+	}
+}
+
+// The lock is held before the seen-set is read, not only when it is written: a state read
+// earlier would overwrite what another command saved in between. It stays held while the
+// command polls.
+func TestWatchHoldsStateLockFromLoadToEnd(t *testing.T) {
+	for _, args := range [][]string{{"seed"}, {"run", "--once"}} {
+		t.Run(args[0], func(t *testing.T) { checkLockHeldThroughout(t, args) })
+	}
+}
+
+func checkLockHeldThroughout(t *testing.T, args []string) {
+	t.Helper()
+	var requests, posts atomic.Int32
+	var stateDir string
+	inner := watchCountingStandIn(t, &requests, &posts, nil)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkWatchLockHeld(t, stateDir, r.Method+" "+r.URL.Path)
+		inner.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	cfgPath, dir := writeWatchConfig(t, server)
+	stateDir = dir
+
+	loads := 0
+	load := newWatchService
+	newWatchService = func(cfg config.Config, opts releasewatch.ClientOptions) (*releasewatch.Service, error) {
+		loads++
+		checkWatchLockHeld(t, stateDir, "loading the state")
+		return load(cfg, opts)
+	}
+	if err := runWatch(append(args, "--config", cfgPath)); err != nil {
+		t.Fatalf("runWatch(%v) = %v, want nil", args, err)
+	}
+	if loads != 1 || requests.Load() == 0 {
+		t.Fatalf("runWatch(%v): %d loads and %d requests, want 1 and at least 1", args, loads, requests.Load())
+	}
+	checkWatchLockFree(t, stateDir)
+}
+
+// checkWatchLockHeld reports with Errorf only: the stand-in server calls it too, outside the
+// goroutine of the test.
+func checkWatchLockHeld(t *testing.T, stateDir, when string) {
+	t.Helper()
+	lock, err := releasewatch.LockState(stateDir)
+	if errors.Is(err, filelock.ErrHeld) {
+		return
+	}
+	t.Errorf("LockState at %s = %v, want filelock.ErrHeld", when, err)
+	if err == nil {
+		if closeErr := lock.Close(); closeErr != nil {
+			t.Errorf("lock.Close() = %v, want nil", closeErr)
+		}
+	}
 }

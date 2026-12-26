@@ -15,10 +15,12 @@ import (
 	corereceipt "github.com/golusoris/golusoris/core/crypto/receipt"
 	"github.com/golusoris/golusoris/core/retry"
 	"github.com/jonboulle/clockwork"
+
+	"github.com/tekmora/epitrop/internal/filelock"
 )
 
 // retryStable runs op until it succeeds, fails with an error no retry can fix, or budget
-// has passed, trying every lockRetryDelay as a writer tries the lock. budget is the lock
+// has passed, trying every filelock.RetryDelay as a writer tries the lock. budget is the lock
 // timeout: an append in flight holds the lock, so a writer that waits longer would itself
 // give up on the lock. It returns op's own result and error, never retry's wrapping of them;
 // only an ended ctx adds its error.
@@ -27,8 +29,8 @@ func retryStable[T any](ctx context.Context, budget time.Duration, op func() (T,
 		return op()
 	}
 	policy := retry.Policy{
-		Initial:     lockRetryDelay,
-		Max:         lockRetryDelay,
+		Initial:     filelock.RetryDelay,
+		Max:         filelock.RetryDelay,
 		Multiplier:  1,
 		MaxAttempts: stableAttempts(budget),
 		Retryable:   transientReplayError,
@@ -710,11 +712,11 @@ func seqFromName(name string) (uint64, error) {
 	return seq, nil
 }
 
-// stableAttempts bounds retryStable's tries over budget: one every lockRetryDelay, as a
+// stableAttempts bounds retryStable's tries over budget: one every filelock.RetryDelay, as a
 // writer tries the lock, plus the first and the last.
 func stableAttempts(budget time.Duration) int {
 	if budget <= 0 {
 		return 1
 	}
-	return int(budget/lockRetryDelay) + 2
+	return int(budget/filelock.RetryDelay) + 2
 }

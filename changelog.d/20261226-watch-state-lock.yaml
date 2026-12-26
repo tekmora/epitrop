@@ -1,0 +1,2 @@
+type: fixed
+title: '`epitropctl watch run` and `watch seed` hold an exclusive file lock in `release_watch.state_dir` while running, refusing a second watch command on the same directory so concurrent runs cannot overwrite `release-watch-seen.json` (#508)'

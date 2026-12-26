@@ -126,14 +126,15 @@ event_log:
 #       schedule: always
 #       restart: {policy: on-failure, max_restarts: 3, backoff_seconds: 300, window_seconds: 3600}
 #       sandbox:
-#         workspace: /var/tmp/epitrop/release-watch   # = state_dir; the seen-set is all it writes
+#         workspace: /var/tmp/epitrop/release-watch   # = state_dir; the seen-set and its lock are all it writes
 #         inputs: [/etc/epitrop/release-watch.yaml]
 #         env_allow: [GITHUB_TOKEN]
 #         network: egress
 # The job reads a separate file that holds only the release_watch block: the sandbox
 # refuses the control-plane config as an input. Run `epitropctl watch seed` once before
-# the first `watch run`, or the first pass files an issue for every release it can see,
-# within the caps. Give the job GITHUB_TOKEN: unauthenticated GitHub allows 60 requests an
+# the first `watch run`, while no watch job runs on that state directory, or the first
+# pass files an issue for every release it can see, within the caps. Give the job
+# GITHUB_TOKEN: unauthenticated GitHub allows 60 requests an
 # hour, below the default rate_limit_floor, so every pass would stop after one request.
 # If the floor is at or above that limit, the run logs both numbers once and keeps going,
 # with its GitHub requests throttled.
