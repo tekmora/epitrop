@@ -249,3 +249,38 @@ func TestWatchesSeenReadsVersionThree(t *testing.T) {
 		t.Fatalf("Seen(version 3) = %v, want %v", seen, want)
 	}
 }
+
+// After a version 2 seen-set upgrades on the first pass, later passes of the same Service run
+// version 3 reconciliation instead of upgrading again, so a release delivered on route 1 in
+// pass 1 still reaches route 2's destination when route 2's source lists it in pass 2.
+func TestUpgradeFromVersionTwoAdvancesLoadedVersionInProcess(t *testing.T) {
+	h := newMultiHFStandIn(t)
+	srcA, srcB := pairSources()
+	cfg := twoTopicRoutesConfig(t, srcA, false)
+	cfg.ReleaseWatch.Routes[1].Sources = []config.ReleaseWatchSource{srcB}
+	v2Bytes := []byte("{\"version\":2,\"seen\":{\"hf:a/old\":\"2026-12-25T00:00:00Z\"}}\n")
+	if err := os.WriteFile(filepath.Join(cfg.ReleaseWatch.StateDir, SeenFileName), v2Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rel := model("a/r", "text-ranking", 1, apache)
+	old := model("a/old", "text-ranking", 1, apache)
+	h.models["a"] = "[" + rel + "," + old + "]"
+	h.models["b"] = "[" + old + "]"
+	svc, _ := h.service(t, cfg)
+	mustPass(t, svc)
+	if len(h.pushed["/topic-a"]) != 1 || len(h.pushed["/topic-b"]) != 0 {
+		t.Fatalf("pass 1 pushes = %v, want topic-a=1 and topic-b=0", h.pushed)
+	}
+
+	h.models["b"] = "[" + rel + "," + old + "]"
+	mustPass(t, svc)
+	if len(h.pushed["/topic-a"]) != 1 || len(h.pushed["/topic-b"]) != 1 {
+		t.Fatalf("pass 2 pushes = %v, want topic-a=1 and topic-b=1", h.pushed)
+	}
+
+	mustPass(t, svc)
+	if len(h.pushed["/topic-a"]) != 1 || len(h.pushed["/topic-b"]) != 1 {
+		t.Fatalf("pass 3 pushes = %v, want no further deliveries", h.pushed)
+	}
+}

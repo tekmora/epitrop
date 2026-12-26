@@ -2,6 +2,7 @@ package releasewatch
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -315,5 +316,42 @@ func TestHeldTwoSinksBothDownKeepsHeldOnly(t *testing.T) {
 	mustPass(t, svc3)
 	if !slices.Equal(h.priorities, []string{"3", "5"}) {
 		t.Fatalf("priorities on extra pass = %v, want still [3 5]", h.priorities)
+	}
+}
+
+// On a route with two unheld sinks of one destination and one sink of another destination, when
+// one of the two and the other destination are down, the open delivery written to the seen-set
+// file lists each missing sink key once.
+func TestUnheldMultiSinkOpenDeliveryListsEachMissingKeyOnce(t *testing.T) {
+	h := newMultiHFStandIn(t)
+	srcA, _, _ := threeSharedSources()
+	cfg := config.Default()
+	cfg.ReleaseWatch = config.ReleaseWatchConfig{
+		StateDir: t.TempDir(), RateLimitFloor: 100, MaxActionsPerRun: 12, PerSourceCap: 3,
+		Routes: []config.ReleaseWatchRoute{{
+			Name:    "rt",
+			Sources: []config.ReleaseWatchSource{srcA},
+			Sinks: []config.ReleaseWatchSink{
+				{Ntfy: &config.NtfySink{Topic: "topic-same", Priority: 3}},
+				{Ntfy: &config.NtfySink{Topic: "topic-same", Priority: 5}},
+				{Ntfy: &config.NtfySink{Topic: "topic-other", Priority: 4}},
+			},
+		}},
+	}
+	h.models["a"] = "[" + model("a/1", "text-ranking", 1, apache) + "]"
+	h.downSinks["/topic-same@5"] = true
+	h.downSinks["/topic-other"] = true
+
+	svc, _ := h.service(t, cfg)
+	sinks := openSinks(svc.client.sinkServers(), cfg.ReleaseWatch.Routes[0].Sinks, nil)
+	wantMissing := []string{sinks[1].key, sinks[2].key}
+	mustFailPass(t, svc)
+
+	var sf SeenFile
+	if err := json.Unmarshal(readStateFileBytes(t, cfg.ReleaseWatch.StateDir, SeenFileName), &sf); err != nil {
+		t.Fatal(err)
+	}
+	if got := sf.Pending["hf:a/1"]["rt"].Sinks; !slices.Equal(got, wantMissing) {
+		t.Fatalf("written pending sinks = %v, want each missing key once %v", got, wantMissing)
 	}
 }

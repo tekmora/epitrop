@@ -129,7 +129,7 @@ func (s *Service) deliverOpenSinks(ctx context.Context, routeName string, item R
 		if failures.spent(open[i]) {
 			continue
 		}
-		rest, next, staged := progress.stage(s.state, routeName, item, open[i])
+		rest, next := progress.stage(s.state, routeName, item, open[i])
 		filed, err := s.deliverToSink(ctx, routeName, open[i].sink, item)
 		if filed {
 			anyFiled = true
@@ -144,7 +144,7 @@ func (s *Service) deliverOpenSinks(ctx context.Context, routeName string, item R
 			failed = joinFailure(failed, err)
 			continue
 		}
-		progress.commit(open[i].target, rest, next, staged)
+		progress.commit(open[i].target, rest, next)
 	}
 	return anyFiled, s.saveNewPending(progress.dirty, failed)
 }

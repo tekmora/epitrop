@@ -96,7 +96,7 @@ type pendingProgress struct {
 }
 
 func newPendingProgress(state *State, item ReleaseItem, open []openSink, halfDelivered bool, saved pendingDelivery) pendingProgress {
-	p := pendingProgress{heldByTarget: multiSinkHeldTargets(open)}
+	p := pendingProgress{heldByTarget: heldSinksByTarget(open)}
 	if halfDelivered {
 		p.missing = slices.Clone(saved.Sinks)
 		p.origSinks = slices.Clone(saved.Sinks)
@@ -111,27 +111,19 @@ func newPendingProgress(state *State, item ReleaseItem, open []openSink, halfDel
 	return p
 }
 
-func multiSinkHeldTargets(open []openSink) map[string][]string {
-	counts := make(map[string]int, len(open))
-	for i := 0; i < len(open); i++ {
-		counts[open[i].target]++
-	}
+func heldSinksByTarget(open []openSink) map[string][]string {
 	byTarget := make(map[string][]string)
 	for i := 0; i < len(open); i++ {
-		if open[i].held && counts[open[i].target] > 1 {
+		if open[i].held {
 			byTarget[open[i].target] = append(byTarget[open[i].target], open[i].key)
 		}
 	}
 	return byTarget
 }
 
-func (p pendingProgress) stage(state *State, routeName string, item ReleaseItem, sink openSink) ([]string, pendingDelivery, bool) {
-	inMissing := slices.Contains(p.missing, sink.key)
-	siblings := p.heldByTarget[sink.target]
-	if !inMissing && len(siblings) == 0 {
-		return nil, pendingDelivery{}, false
-	}
+func (p pendingProgress) stage(state *State, routeName string, item ReleaseItem, sink openSink) ([]string, pendingDelivery) {
 	rest := withoutKey(p.missing, sink.key)
+	siblings := p.heldByTarget[sink.target]
 	for i := 0; i < len(siblings); i++ {
 		if siblings[i] != sink.key {
 			rest = append(rest, siblings[i])
@@ -142,7 +134,7 @@ func (p pendingProgress) stage(state *State, routeName string, item ReleaseItem,
 		Filtered: pendingFiltered(rest, p.origSinks, p.origFiltered, item.Filtered),
 	}
 	state.SetPending(item.ID, routeName, next)
-	return rest, next, true
+	return rest, next
 }
 
 func withoutKey(keys []string, drop string) []string {
@@ -180,13 +172,11 @@ func (p *pendingProgress) revert(state *State, id, routeName string) {
 	state.SetPending(id, routeName, p.committed)
 }
 
-func (p *pendingProgress) commit(target string, rest []string, next pendingDelivery, staged bool) {
+func (p *pendingProgress) commit(target string, rest []string, next pendingDelivery) {
 	p.dirty = false
-	if staged {
-		p.anyDelivered = true
-		p.missing, p.committed = rest, next
-		delete(p.heldByTarget, target)
-	}
+	p.anyDelivered = true
+	p.missing, p.committed = rest, next
+	delete(p.heldByTarget, target)
 }
 
 func (s *State) loadHeldLocked(raw map[string]map[string][]string) {

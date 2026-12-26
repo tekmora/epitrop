@@ -319,7 +319,7 @@ func TestRemovedSecondSinkOfSameDestinationDropsOpenDelivery(t *testing.T) {
 	mustPass(t, reloaded)
 
 	wantDrop := fmt.Sprintf("release-watch: dropped the open delivery of hf:a/1 to %s: route rt no longer has that sink\n", droppedKey)
-	if strings.Count(stdout.String(), wantDrop) != 1 || strings.Contains(stdout.String(), "deferred") {
+	if strings.Count(stdout.String(), wantDrop) != 1 || strings.Contains(stdout.String(), "release-watch: deferred ") {
 		t.Fatalf("log = %s, want one %q and no deferral", stdout, wantDrop)
 	}
 	checkSeenFile(t, cfg, []string{`"polled"`}, []string{`"pending"`})
