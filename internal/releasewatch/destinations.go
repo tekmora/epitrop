@@ -354,7 +354,6 @@ func (s *State) recordTargetStartItemsLocked(target string, earlier []string, it
 		id := items[i].ID
 		s.touchSeenLocked(id)
 		switch {
-		case s.hasDeliveredLocked(id, canon):
 		case s.hasHeldTargetLocked(id, canon):
 		case len(earlier) > 0:
 			s.setHeldLocked(id, canon, slices.Clone(earlier))
