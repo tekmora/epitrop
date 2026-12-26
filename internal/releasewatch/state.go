@@ -29,6 +29,10 @@ const (
 type SeenFile struct {
 	Version int               `json:"version"`
 	Seen    map[string]string `json:"seen"`
+	// Listed holds, for each release id recorded by a start point or seed, when that last
+	// happened (RFC 3339 with nanoseconds, UTC), so seen keeps the first-seen time while
+	// pruning keeps listed releases ahead of unlisted ones from the same second.
+	Listed map[string]string `json:"listed,omitempty"`
 	// Delivered holds, for each release id, the sorted targets that already have it.
 	Delivered map[string][]string `json:"delivered,omitempty"`
 	// Destinations holds each configured target and whether its start point is set.
@@ -44,6 +48,7 @@ type State struct {
 	mu            sync.Mutex
 	stateDir      string
 	seen          map[string]string
+	listed        map[string]string
 	delivered     map[string][]string
 	destinations  map[string]destinationState
 	polled        map[string]string
@@ -53,12 +58,15 @@ type State struct {
 	backupBytes   []byte
 	// unsaved says that the file is behind: the last save failed, or a change is not saved yet.
 	unsaved bool
+	// unsavedStart says that a start point recorded in this process has not been saved yet.
+	unsavedStart bool
 }
 
 func newState(stateDir string) *State {
 	return &State{
 		stateDir:     stateDir,
 		seen:         make(map[string]string),
+		listed:       make(map[string]string),
 		delivered:    make(map[string][]string),
 		destinations: make(map[string]destinationState),
 		polled:       make(map[string]string),
@@ -101,6 +109,9 @@ func (s *State) applySeenFileLocked(sf SeenFile, raw []byte) {
 	if sf.Seen != nil {
 		s.seen = sf.Seen
 	}
+	if sf.Listed != nil {
+		s.listed = sf.Listed
+	}
 	if sf.Polled != nil {
 		s.polled = sf.Polled
 	}
@@ -113,6 +124,8 @@ func (s *State) applySeenFileLocked(sf SeenFile, raw []byte) {
 	// keep it from any sink.
 	s.prunePendingLocked()
 	s.pruneDeliveredLocked()
+	s.pruneListedLocked()
+	s.pruneOwedLocked()
 }
 
 // canonicalTarget lower-cases the repository part of a GitHub issue target so state files
@@ -171,17 +184,6 @@ func (s *State) loadDestinationsLocked(raw map[string]destinationState) {
 	}
 }
 
-func mergeDestinationState(prev, next destinationState) destinationState {
-	if prev.Started || next.Started {
-		return destinationState{Started: true}
-	}
-	sources := slices.Clone(prev.Sources)
-	for i := 0; i < len(next.Sources); i++ {
-		sources = insertSorted(sources, next.Sources[i])
-	}
-	return destinationState{Started: false, Sources: sources}
-}
-
 func (s *State) Has(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -199,24 +201,36 @@ func (s *State) MarkSeen(id string) {
 // move an older release ahead of newer ones when the seen-set is pruned.
 func (s *State) markSeenLocked(id string) {
 	if _, ok := s.seen[id]; !ok {
-		s.touchSeenLocked(id)
+		s.seen[id] = time.Now().UTC().Format(time.RFC3339)
 	}
 }
 
-// touchSeenLocked sets the seen time of id to now even when id is already in seen, so saving a
-// start point or seed over a full seen-set prunes unlisted ids instead of listed ones.
+// touchSeenLocked marks id seen when it is new and sets its listed time to now, so seen keeps
+// the first-seen time while saving a start point or seed over a full seen-set prunes unlisted
+// ids instead of listed ones.
 func (s *State) touchSeenLocked(id string) {
-	s.seen[id] = time.Now().UTC().Format(time.RFC3339)
+	now := time.Now().UTC()
+	if _, ok := s.seen[id]; !ok {
+		s.seen[id] = now.Format(time.RFC3339)
+	}
+	s.listed[id] = now.Format(time.RFC3339Nano)
 }
 
 func (s *State) addDeliveredLocked(id string, targets ...string) {
 	list := s.delivered[id]
 	for i := 0; i < len(targets); i++ {
-		list = insertSorted(list, canonicalTarget(targets[i]))
+		canon := canonicalTarget(targets[i])
+		list = insertSorted(list, canon)
+		s.dropOwedFromTargetLocked(canon, id)
 	}
 	if len(list) > 0 {
 		s.delivered[id] = list
 	}
+}
+
+func (s *State) hasDeliveredLocked(id, target string) bool {
+	_, ok := slices.BinarySearch(s.delivered[id], canonicalTarget(target))
+	return ok
 }
 
 // DeliveredTargets returns the sorted targets recorded as having id.
@@ -269,6 +283,12 @@ func (s *State) Unsaved() bool {
 	return s.unsaved
 }
 
+func (s *State) hasUnsavedStart() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unsavedStart
+}
+
 func (s *State) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -287,11 +307,14 @@ func (s *State) saveLocked() error {
 	s.prunePendingLocked()
 	s.pruneSeenLocked()
 	s.pruneDeliveredLocked()
+	s.pruneListedLocked()
+	s.pruneOwedLocked()
 	s.prunePolledLocked(time.Now())
 
 	sf := SeenFile{
 		Version:      destinationsFileVersion,
 		Seen:         s.seen,
+		Listed:       s.listed,
 		Delivered:    s.delivered,
 		Destinations: s.destinations,
 		Polled:       s.polled,
@@ -307,6 +330,7 @@ func (s *State) saveLocked() error {
 	}
 	s.backupVersion = 0
 	s.backupBytes = nil
+	s.unsavedStart = false
 	return nil
 }
 
@@ -328,6 +352,15 @@ func (s *State) pruneDeliveredLocked() {
 	for id, targets := range s.delivered {
 		if _, ok := s.seen[id]; !ok || len(targets) == 0 {
 			delete(s.delivered, id)
+		}
+	}
+}
+
+// pruneListedLocked drops listed entries of ids that are no longer in seen.
+func (s *State) pruneListedLocked() {
+	for id := range s.listed {
+		if _, ok := s.seen[id]; !ok {
+			delete(s.listed, id)
 		}
 	}
 }
@@ -356,30 +389,64 @@ func (s *State) pruneSeenLocked() {
 	}
 }
 
-// oldestFirstLocked returns the seen ids that keep holds for, the longest seen first. A time
-// that does not parse counts as the oldest.
+// oldestFirstLocked returns the seen ids that keep holds for, the oldest first. An id counts
+// with the later of its seen and listed times, and on equal times one with a valid listed
+// time counts as newer than one without. A seen time that does not parse counts as the oldest;
+// a listed time that does not parse counts as absent.
 func (s *State) oldestFirstLocked(keep func(id string) bool) []string {
 	type entry struct {
-		id   string
-		seen time.Time
+		id     string
+		at     time.Time
+		listed bool
 	}
 	entries := make([]entry, 0, len(s.seen))
-	for id, at := range s.seen {
+	for id, raw := range s.seen {
 		if !keep(id) {
 			continue
 		}
-		seen, err := time.Parse(time.RFC3339, at)
-		if err != nil {
-			seen = time.Unix(0, 0)
-		}
-		entries = append(entries, entry{id: id, seen: seen})
+		at, listed := s.effectiveTimeLocked(id, raw)
+		entries = append(entries, entry{id: id, at: at, listed: listed})
 	}
 	slices.SortFunc(entries, func(a, b entry) int {
-		return cmp.Or(a.seen.Compare(b.seen), strings.Compare(a.id, b.id))
+		return cmp.Or(
+			a.at.Compare(b.at),
+			compareListedAge(a.listed, b.listed),
+			strings.Compare(a.id, b.id),
+		)
 	})
 	ids := make([]string, 0, len(entries))
 	for i := 0; i < len(entries); i++ {
 		ids = append(ids, entries[i].id)
 	}
 	return ids
+}
+
+func (s *State) effectiveTimeLocked(id, seenRaw string) (time.Time, bool) {
+	seenAt, seenErr := time.Parse(time.RFC3339Nano, seenRaw)
+	if seenErr != nil {
+		seenAt = time.Unix(0, 0)
+	}
+	listedRaw, ok := s.listed[id]
+	if !ok {
+		return seenAt, false
+	}
+	listedAt, err := time.Parse(time.RFC3339Nano, listedRaw)
+	if err != nil {
+		return seenAt, false
+	}
+	if seenErr != nil || listedAt.After(seenAt) {
+		return listedAt, true
+	}
+	return seenAt, true
+}
+
+func compareListedAge(aListed, bListed bool) int {
+	switch {
+	case aListed == bListed:
+		return 0
+	case !aListed:
+		return -1
+	default:
+		return 1
+	}
 }

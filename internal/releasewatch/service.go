@@ -190,6 +190,7 @@ func (s *Service) processSource(ctx context.Context, route config.ReleaseWatchRo
 		tally.failed = append(tally.failed, "seen-set")
 		return nil
 	}
+	s.oweUnstartedDestinations(route, src, items)
 	open := tally.deferred + len(tally.failed)
 	if err = s.processSourceItems(ctx, route, items, tally, maxActions); err != nil {
 		return err
