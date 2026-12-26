@@ -35,6 +35,9 @@ type SeenFile struct {
 	Listed map[string]string `json:"listed,omitempty"`
 	// Delivered holds, for each release id, the sorted targets that already have it.
 	Delivered map[string][]string `json:"delivered,omitempty"`
+	// Held holds, for each release id and target, the sorted source keys for which the release
+	// is still due after another source recorded its start point on that target.
+	Held map[string]map[string][]string `json:"held,omitempty"`
 	// Destinations holds each configured target and whether its start point is set.
 	Destinations map[string]destinationState `json:"destinations,omitempty"`
 	// Polled holds when a source with an interval was last polled to the end.
@@ -50,6 +53,7 @@ type State struct {
 	seen          map[string]string
 	listed        map[string]string
 	delivered     map[string][]string
+	held          map[string]map[string][]string
 	destinations  map[string]destinationState
 	polled        map[string]string
 	pending       map[string]map[string]pendingDelivery
@@ -68,6 +72,7 @@ func newState(stateDir string) *State {
 		seen:         make(map[string]string),
 		listed:       make(map[string]string),
 		delivered:    make(map[string][]string),
+		held:         make(map[string]map[string][]string),
 		destinations: make(map[string]destinationState),
 		polled:       make(map[string]string),
 		pending:      make(map[string]map[string]pendingDelivery),
@@ -119,13 +124,14 @@ func (s *State) applySeenFileLocked(sf SeenFile, raw []byte) {
 	for id, targets := range sf.Delivered {
 		s.addDeliveredLocked(id, targets...)
 	}
+	s.loadHeldLocked(sf.Held)
 	s.loadDestinationsLocked(sf.Destinations)
 	// An id removed from the file by hand is new again: what was recorded for it must not
 	// keep it from any sink.
 	s.prunePendingLocked()
 	s.pruneDeliveredLocked()
+	s.pruneHeldLocked()
 	s.pruneListedLocked()
-	s.pruneOwedLocked()
 }
 
 // canonicalTarget lower-cases the repository part of a GitHub issue target so state files
@@ -221,7 +227,7 @@ func (s *State) addDeliveredLocked(id string, targets ...string) {
 	for i := 0; i < len(targets); i++ {
 		canon := canonicalTarget(targets[i])
 		list = insertSorted(list, canon)
-		s.dropOwedFromTargetLocked(canon, id)
+		s.dropHeldLocked(id, canon)
 	}
 	if len(list) > 0 {
 		s.delivered[id] = list
@@ -307,8 +313,8 @@ func (s *State) saveLocked() error {
 	s.prunePendingLocked()
 	s.pruneSeenLocked()
 	s.pruneDeliveredLocked()
+	s.pruneHeldLocked()
 	s.pruneListedLocked()
-	s.pruneOwedLocked()
 	s.prunePolledLocked(time.Now())
 
 	sf := SeenFile{
@@ -316,6 +322,7 @@ func (s *State) saveLocked() error {
 		Seen:         s.seen,
 		Listed:       s.listed,
 		Delivered:    s.delivered,
+		Held:         s.held,
 		Destinations: s.destinations,
 		Polled:       s.polled,
 		Pending:      s.pending,

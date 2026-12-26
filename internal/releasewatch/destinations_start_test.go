@@ -91,11 +91,11 @@ func checkSeedRefreshesFullSeenSet(t *testing.T) {
 	}
 }
 
-// Removing every route on a version 3 state clears and saves destinations so a returning route
-// starts fresh after a restart, while version 1/2, missing files and empty state_dir stay untouched.
+// Removing every route clears and saves destinations on version 3, upgrades version 1/2 with a
+// backup copy, and leaves missing files and empty state_dir untouched.
 func TestPassWithoutRoutesClearsDestinations(t *testing.T) {
 	t.Run("version_3_forgets_destinations", checkPassWithoutRoutesForgetsVersionThree)
-	t.Run("older_or_missing_files_untouched", checkPassWithoutRoutesLeavesOlderFiles)
+	t.Run("older_upgraded_and_missing_untouched", checkPassWithoutRoutesOlderAndMissing)
 }
 
 func checkPassWithoutRoutesForgetsVersionThree(t *testing.T) {
@@ -126,17 +126,17 @@ func checkPassWithoutRoutesForgetsVersionThree(t *testing.T) {
 	}
 }
 
-func checkPassWithoutRoutesLeavesOlderFiles(t *testing.T) {
+func checkPassWithoutRoutesOlderAndMissing(t *testing.T) {
 	for _, ver := range []int{1, 2} {
 		raw := []byte(fmt.Sprintf("{\n  \"version\": %d,\n  \"seen\": {\n    \"hf:a/old\": \"2026-10-16T00:00:00Z\"\n  }\n}\n", ver))
 		dir := writeSeenFile(t, string(raw))
 		runNoRoutesPass(t, dir)
-		if got := readStateFileBytes(t, dir, SeenFileName); !bytes.Equal(got, raw) {
-			t.Fatalf("version %d file after no-routes pass = %q, want %q", ver, got, raw)
+		if got := readStateFileBytes(t, dir, fmt.Sprintf("%s.v%d", SeenFileName, ver)); !bytes.Equal(got, raw) {
+			t.Fatalf("version %d backup after no-routes pass = %q, want %q", ver, got, raw)
 		}
-		backup := filepath.Join(dir, fmt.Sprintf("%s.v%d", SeenFileName, ver))
-		if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("Stat(%s) = %v, want no backup file", backup, err)
+		saved := string(readStateFileBytes(t, dir, SeenFileName))
+		if !strings.Contains(saved, `"version": 3`) || !strings.Contains(saved, `"hf:a/old"`) || strings.Contains(saved, `"destinations"`) {
+			t.Fatalf("version %d upgraded file = %s, want version 3 with seen kept and no destinations", ver, saved)
 		}
 	}
 	emptyDir := t.TempDir()

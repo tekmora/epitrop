@@ -11,12 +11,10 @@ import (
 )
 
 // destinationState records whether a destination has had a complete poll from every source
-// that routes to it, and while it has not, which sources have given their start point and
-// which releases those sources already owe it.
+// that routes to it, and while it has not, which sources have given their start point.
 type destinationState struct {
 	Started bool     `json:"started"`
 	Sources []string `json:"sources,omitempty"`
-	Owed    []string `json:"owed,omitempty"`
 }
 
 func mergeDestinationState(prev, next destinationState) destinationState {
@@ -26,7 +24,6 @@ func mergeDestinationState(prev, next destinationState) destinationState {
 	return destinationState{
 		Started: false,
 		Sources: mergeSortedStrings(prev.Sources, next.Sources),
-		Owed:    mergeSortedStrings(prev.Owed, next.Owed),
 	}
 }
 
@@ -39,39 +36,6 @@ func mergeSortedStrings(first, second []string) []string {
 		out = insertSorted(out, second[i])
 	}
 	return out
-}
-
-func (s *State) dropOwedFromTargetLocked(target, id string) {
-	dest, ok := s.destinations[target]
-	if !ok || len(dest.Owed) == 0 {
-		return
-	}
-	if pos, found := slices.BinarySearch(dest.Owed, id); found {
-		dest.Owed = slices.Delete(dest.Owed, pos, pos+1)
-		if len(dest.Owed) == 0 {
-			dest.Owed = nil
-		}
-		s.destinations[target] = dest
-	}
-}
-
-func (s *State) pruneOwedLocked() {
-	for target, dest := range s.destinations {
-		if dest.Started || len(dest.Sources) == 0 {
-			if len(dest.Owed) > 0 {
-				dest.Owed = nil
-				s.destinations[target] = dest
-			}
-			continue
-		}
-		dest.Owed = slices.DeleteFunc(dest.Owed, func(id string) bool {
-			return s.hasDeliveredLocked(id, target)
-		})
-		if len(dest.Owed) == 0 {
-			dest.Owed = nil
-		}
-		s.destinations[target] = dest
-	}
 }
 
 // sourceKey identifies a source by its kind and settings without its route name, so renaming
@@ -177,7 +141,7 @@ func (s *Service) syncDestinations() {
 func (s *State) syncDestinations(byTarget map[string][]string) []droppedDelivery {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(byTarget) == 0 && s.loadedVersion != destinationsFileVersion {
+	if len(byTarget) == 0 && s.loadedVersion == 0 {
 		return nil
 	}
 	targets := slices.Sorted(maps.Keys(byTarget))
@@ -212,6 +176,7 @@ func sortDroppedDeliveries(dropped []droppedDelivery) {
 
 func (s *State) initStartedDestinationsLocked(targets []string, markSeenDelivered bool) {
 	s.destinations = make(map[string]destinationState, len(targets))
+	clear(s.held)
 	for i := 0; i < len(targets); i++ {
 		s.destinations[targets[i]] = destinationState{Started: true}
 	}
@@ -247,6 +212,9 @@ func (s *State) reconcileDestinationsLocked(byTarget map[string][]string) ([]dro
 			s.destinations[target] = next
 			changed = true
 		}
+	}
+	if s.reconcileHeldLocked(byTarget) {
+		changed = true
 	}
 	return dropped, changed
 }
@@ -285,6 +253,7 @@ func (s *State) dropTargetEverywhereLocked(target string) []droppedDelivery {
 		dropped = append(dropped, s.dropTargetFromPendingLocked(id, "", target)...)
 	}
 	s.dropTargetFromDeliveredLocked(target)
+	s.dropTargetFromHeldLocked(target)
 	return dropped
 }
 
@@ -308,21 +277,12 @@ func trimUnstartedSources(dest destinationState, want []string) (destinationStat
 	if dest.Started {
 		return dest, false
 	}
-	var kept []string
-	for i := 0; i < len(dest.Sources); i++ {
-		if _, ok := slices.BinarySearch(want, dest.Sources[i]); ok {
-			kept = append(kept, dest.Sources[i])
-		}
-	}
+	kept := keepSortedStrings(dest.Sources, want)
 	if coversSorted(kept, want) {
 		return destinationState{Started: true}, true
 	}
-	owed := dest.Owed
-	if len(kept) == 0 {
-		owed = nil
-	}
-	if !slices.Equal(kept, dest.Sources) || len(owed) != len(dest.Owed) {
-		return destinationState{Started: false, Sources: kept, Owed: owed}, true
+	if !slices.Equal(kept, dest.Sources) {
+		return destinationState{Started: false, Sources: kept}, true
 	}
 	return dest, false
 }
@@ -387,7 +347,7 @@ func (s *State) recordStartPoint(targets []string, key string, items []ReleaseIt
 		if !ok || dest.Started || slices.Contains(dest.Sources, key) {
 			continue
 		}
-		recorded := s.recordTargetStartItemsLocked(target, dest.Owed, items)
+		recorded := s.recordTargetStartItemsLocked(target, dest.Sources, items)
 		s.advanceDestinationLocked(target, dest, key, byTarget[target])
 		started = append(started, startedDestination{target: target, recorded: recorded})
 	}
@@ -398,60 +358,25 @@ func (s *State) recordStartPoint(targets []string, key string, items []ReleaseIt
 	return started
 }
 
-func (s *State) recordTargetStartItemsLocked(target string, owed []string, items []ReleaseItem) int {
+func (s *State) recordTargetStartItemsLocked(target string, earlier []string, items []ReleaseItem) int {
+	canon := canonicalTarget(target)
 	recorded := 0
 	for i := 0; i < len(items); i++ {
-		if _, ok := slices.BinarySearch(owed, items[i].ID); ok {
-			continue
+		id := items[i].ID
+		s.touchSeenLocked(id)
+		switch {
+		case s.hasDeliveredLocked(id, canon):
+		case s.hasHeldTargetLocked(id, canon):
+		case len(earlier) > 0:
+			s.setHeldLocked(id, canon, slices.Clone(earlier))
+		default:
+			s.addDeliveredLocked(id, canon)
 		}
-		s.touchSeenLocked(items[i].ID)
-		s.addDeliveredLocked(items[i].ID, target)
-		recorded++
+		if !s.hasPendingTargetLocked(id, canon) {
+			recorded++
+		}
 	}
 	return recorded
-}
-
-// oweUnstartedDestinations marks items as owed on each unstarted destination of route for
-// which src has already given its start point and the item is not delivered yet, so a later
-// start point from another source does not swallow a release that is already due.
-func (s *Service) oweUnstartedDestinations(route config.ReleaseWatchRoute, src config.ReleaseWatchSource, items []ReleaseItem) {
-	key := sourceKey(src)
-	if key == "" || len(items) == 0 {
-		return
-	}
-	s.state.recordOwed(s.routeTargets(route), key, items)
-}
-
-func (s *State) recordOwed(targets []string, key string, items []ReleaseItem) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := 0; i < len(targets); i++ {
-		target := targets[i]
-		dest, ok := s.destinations[target]
-		if !ok || dest.Started || !slices.Contains(dest.Sources, key) {
-			continue
-		}
-		if owed, changed := s.addOwedItemsLocked(target, dest.Owed, items); changed {
-			dest.Owed = owed
-			s.destinations[target] = dest
-			s.unsaved = true
-		}
-	}
-}
-
-func (s *State) addOwedItemsLocked(target string, owed []string, items []ReleaseItem) ([]string, bool) {
-	changed := false
-	for i := 0; i < len(items); i++ {
-		id := items[i].ID
-		if id == "" || s.hasDeliveredLocked(id, target) {
-			continue
-		}
-		if pos, ok := slices.BinarySearch(owed, id); !ok {
-			owed = slices.Insert(owed, pos, id)
-			changed = true
-		}
-	}
-	return owed, changed
 }
 
 func (s *State) advanceDestinationLocked(target string, dest destinationState, key string, want []string) {

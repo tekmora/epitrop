@@ -103,7 +103,7 @@ func (f sinkFailures) spent(sink openSink) bool {
 // takes the item saves its target in delivered together with what is still missing on the
 // route. When every sink of the route fails for an item already in seen, the missing sinks are
 // saved in pending so pruning and bounds cover them.
-func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRoute, item ReleaseItem, failures sinkFailures) (bool, error) {
+func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRoute, srcKey string, item ReleaseItem, failures sinkFailures) (bool, error) {
 	halfDelivered := len(s.state.Pending(item.ID, route.Name).Sinks) > 0
 	saved, err := s.dropRemovedSinks(route, item.ID)
 	if err != nil || (halfDelivered && len(saved.Sinks) == 0) {
@@ -113,7 +113,7 @@ func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRout
 	if halfDelivered {
 		open = openSinks(s.client.sinkServers(), route.Sinks, saved.Sinks)
 	} else {
-		open = s.unservedSinks(route.Sinks, item.ID)
+		open = s.unservedSinks(route.Sinks, item.ID, srcKey)
 	}
 	if !halfDelivered && s.state.Has(item.ID) {
 		saved = pendingDelivery{Sinks: sinkKeys(open), Filtered: item.Filtered}
@@ -163,14 +163,14 @@ func (s *Service) saveNewPending(halfDelivered, anyDelivered bool, saved pending
 	return failed
 }
 
-// unservedSinks returns the sinks of a route without a pending record whose target does not
-// have id in delivered yet.
-func (s *Service) unservedSinks(sinks []config.ReleaseWatchSink, id string) []openSink {
+// unservedSinks returns the sinks of a route without a pending record for which id is due
+// through srcKey.
+func (s *Service) unservedSinks(sinks []config.ReleaseWatchSink, id, srcKey string) []openSink {
 	all := openSinks(s.client.sinkServers(), sinks, nil)
-	delivered := s.state.DeliveredTargets(id)
+	s.state.mu.Lock()
+	defer s.state.mu.Unlock()
 	return slices.DeleteFunc(all, func(o openSink) bool {
-		_, ok := slices.BinarySearch(delivered, o.target)
-		return o.target == "" || ok
+		return !s.state.isDueLocked(id, o.target, srcKey)
 	})
 }
 

@@ -190,9 +190,8 @@ func (s *Service) processSource(ctx context.Context, route config.ReleaseWatchRo
 		tally.failed = append(tally.failed, "seen-set")
 		return nil
 	}
-	s.oweUnstartedDestinations(route, src, items)
 	open := tally.deferred + len(tally.failed)
-	if err = s.processSourceItems(ctx, route, items, tally, maxActions); err != nil {
+	if err = s.processSourceItems(ctx, route, sourceKey(src), items, tally, maxActions); err != nil {
 		return err
 	}
 	// A deferred or failed item is tried on the next pass, so its source stays due.
@@ -233,8 +232,8 @@ func (s *Service) recordPoll(routeName string, src config.ReleaseWatchSource, no
 	return s.state.RecordPoll(key, now)
 }
 
-func (s *Service) processSourceItems(ctx context.Context, route config.ReleaseWatchRoute, items []ReleaseItem, tally *passTally, maxActions int) error {
-	todo, unseen := s.itemsToDeliver(route, items)
+func (s *Service) processSourceItems(ctx context.Context, route config.ReleaseWatchRoute, srcKey string, items []ReleaseItem, tally *passTally, maxActions int) error {
+	todo, unseen := s.itemsToDeliver(route, srcKey, items)
 	tally.newItems += unseen
 	perCap := s.perSourceCap()
 	used := 0
@@ -248,7 +247,7 @@ func (s *Service) processSourceItems(ctx context.Context, route config.ReleaseWa
 			continue
 		}
 		drops := s.onlyDrops(route, item.ID)
-		filed, err := s.deliverItem(ctx, route, item, failures)
+		filed, err := s.deliverItem(ctx, route, srcKey, item, failures)
 		if isNew || filed || usesRoom(drops, err) {
 			used++
 		}
@@ -289,10 +288,11 @@ func (s *Service) perSourceCap() int {
 }
 
 // itemsToDeliver returns the items to deliver and how many of them are new. New items have no
-// pending record on the route and at least one sink whose destination lacks the item; they come
-// before retries so a sink that stays down does not use up the per-source cap of the others. A
-// pending record that the filtered rule refuses blocks the route without falling through.
-func (s *Service) itemsToDeliver(route config.ReleaseWatchRoute, items []ReleaseItem) ([]ReleaseItem, int) {
+// pending record on the route and at least one sink for which the item is due through srcKey;
+// they come before retries so a sink that stays down does not use up the per-source cap of the
+// others. A pending record that the filtered rule refuses blocks the route without falling
+// through.
+func (s *Service) itemsToDeliver(route config.ReleaseWatchRoute, srcKey string, items []ReleaseItem) ([]ReleaseItem, int) {
 	unseen := make([]ReleaseItem, 0, len(items))
 	var half []ReleaseItem
 	for i := len(items) - 1; i >= 0; i-- {
@@ -302,7 +302,7 @@ func (s *Service) itemsToDeliver(route config.ReleaseWatchRoute, items []Release
 			if saved.open(items[i]) {
 				half = append(half, items[i])
 			}
-		case len(s.unservedSinks(route.Sinks, items[i].ID)) > 0:
+		case len(s.unservedSinks(route.Sinks, items[i].ID, srcKey)) > 0:
 			unseen = append(unseen, items[i])
 		}
 	}

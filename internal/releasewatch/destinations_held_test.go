@@ -89,7 +89,7 @@ func (h *twoHFStandIn) service(t *testing.T, cfg config.Config) (*Service, *byte
 	return svc, &stdout
 }
 
-func owedSources() (config.ReleaseWatchSource, config.ReleaseWatchSource) {
+func pairSources() (config.ReleaseWatchSource, config.ReleaseWatchSource) {
 	srcA := config.HuggingFaceSource{Org: "a", Order: config.HuggingFaceOrderNewest}
 	srcB := rerankSource()
 	return config.ReleaseWatchSource{HuggingFace: &srcA}, config.ReleaseWatchSource{HuggingFace: &srcB}
@@ -97,7 +97,7 @@ func owedSources() (config.ReleaseWatchSource, config.ReleaseWatchSource) {
 
 func initWaitingDestinationWithSourceA(t *testing.T, h *twoHFStandIn) config.Config {
 	t.Helper()
-	srcA, srcB := owedSources()
+	srcA, srcB := pairSources()
 	cfg := config.Default()
 	cfg.ReleaseWatch = config.ReleaseWatchConfig{
 		StateDir: t.TempDir(), RateLimitFloor: 100, MaxActionsPerRun: 12, PerSourceCap: 3,
@@ -124,16 +124,16 @@ func initWaitingDestinationWithSourceA(t *testing.T, h *twoHFStandIn) config.Con
 	return cfg
 }
 
-// A release that became due to an unstarted destination through an already-started source
-// stays due when a second source later gives its start point and lists the same release.
-func TestUnstartedDestinationKeepsReleasesOwedByStartedSource(t *testing.T) {
-	t.Run("failed_only_sink_survives_second_source_start_and_reload", checkOwedAfterOnlySinkFails)
-	t.Run("deferred_by_per_source_cap", checkOwedAfterPerSourceCapDeferral)
-	t.Run("pending_after_other_sink_took_release", checkOwedWhenInPendingBesideOtherSink)
+// A release that is due to an unstarted destination through an already-started source stays due
+// when a second source later gives its start point and lists the same release.
+func TestUnstartedDestinationKeepsReleasesFromStartedSource(t *testing.T) {
+	t.Run("failed_only_sink_survives_second_source_start_and_reload", checkHeldAfterOnlySinkFails)
+	t.Run("deferred_by_per_source_cap", checkHeldAfterPerSourceCapDeferral)
+	t.Run("pending_after_other_sink_took_release", checkHeldWhenInPendingBesideOtherSink)
 	t.Run("listed_by_second_source_only_not_filed", checkListedBySecondSourceOnlyNotFiled)
 }
 
-func checkOwedAfterOnlySinkFails(t *testing.T) {
+func checkHeldAfterOnlySinkFails(t *testing.T) {
 	h := newTwoHFStandIn(t)
 	cfg := initWaitingDestinationWithSourceA(t, h)
 
@@ -152,8 +152,8 @@ func checkOwedAfterOnlySinkFails(t *testing.T) {
 	if err := svc.RunPass(context.Background()); err == nil {
 		t.Fatal("RunPass while sink still down on B start = nil, want failure")
 	}
-	if !strings.Contains(stdout.String(), "starts now: 0 releases of hf:text-ranking recorded as seen, nothing filed\n") {
-		t.Fatalf("B start log = %s, want 0 releases recorded", stdout)
+	if !strings.Contains(stdout.String(), "starts now: 1 releases of hf:text-ranking recorded as seen, nothing filed\n") {
+		t.Fatalf("B start log = %s, want 1 release recorded", stdout)
 	}
 
 	h.downTopics["/topic-d"] = false
@@ -167,7 +167,7 @@ func checkOwedAfterOnlySinkFails(t *testing.T) {
 	}
 }
 
-func checkOwedAfterPerSourceCapDeferral(t *testing.T) {
+func checkHeldAfterPerSourceCapDeferral(t *testing.T) {
 	h := newTwoHFStandIn(t)
 	cfg := initWaitingDestinationWithSourceA(t, h)
 	cfg.ReleaseWatch.PerSourceCap = 1
@@ -194,17 +194,17 @@ func checkOwedAfterPerSourceCapDeferral(t *testing.T) {
 	reloaded, stdout := h.service(t, cfg)
 	mustPass(t, reloaded)
 	mustPass(t, reloaded)
-	if !strings.Contains(stdout.String(), "starts now: 0 releases of hf:text-ranking recorded as seen, nothing filed\n") {
-		t.Fatalf("B start log = %s, want 0 releases recorded", stdout)
+	if !strings.Contains(stdout.String(), "starts now: 1 releases of hf:text-ranking recorded as seen, nothing filed\n") {
+		t.Fatalf("B start log = %s, want 1 release recorded", stdout)
 	}
 	if len(h.pushed["/topic-d"]) != 2 || !strings.Contains(h.pushed["/topic-d"][1], "a/r") {
 		t.Fatalf("pushes after cap deferral = %v, want [a/first, a/r]", h.pushed["/topic-d"])
 	}
 }
 
-func checkOwedWhenInPendingBesideOtherSink(t *testing.T) {
+func checkHeldWhenInPendingBesideOtherSink(t *testing.T) {
 	h := newTwoHFStandIn(t)
-	srcA, srcB := owedSources()
+	srcA, srcB := pairSources()
 	cfg := config.Default()
 	cfg.ReleaseWatch = config.ReleaseWatchConfig{
 		StateDir: t.TempDir(), RateLimitFloor: 100, MaxActionsPerRun: 12, PerSourceCap: 3,
@@ -248,7 +248,7 @@ func checkOwedWhenInPendingBesideOtherSink(t *testing.T) {
 	target := reloaded.client.sinkServers().target(config.ReleaseWatchSink{Ntfy: &config.NtfySink{Topic: "topic-d"}})
 	wantLine := fmt.Sprintf("release-watch: destination %s starts now: 1 releases of hf:text-ranking recorded as seen, nothing filed\n", target)
 	if strings.Count(stdout.String(), wantLine) != 1 {
-		t.Fatalf("log = %s, want one %q (excluding owed a/r from count)", stdout, wantLine)
+		t.Fatalf("log = %s, want one %q (excluding open a/r from count)", stdout, wantLine)
 	}
 	if len(h.pushed["/topic-d"]) != 1 || !strings.Contains(h.pushed["/topic-d"][0], "a/r") {
 		t.Fatalf("topic-d pushes = %v, want [a/r] once and no b/only", h.pushed["/topic-d"])
@@ -273,11 +273,10 @@ func checkListedBySecondSourceOnlyNotFiled(t *testing.T) {
 }
 
 // When a new destination starts from source A and then from source B in one pass and both
-// list the same release, source A's start-point delivery is not added to owed: both start
-// lines count 1 release and nothing is filed.
+// list the same release, both start lines count 1 release and nothing is filed.
 func TestBothSourcesStartingInOnePassCountSharedRelease(t *testing.T) {
 	h := newTwoHFStandIn(t)
-	srcA, srcB := owedSources()
+	srcA, srcB := pairSources()
 	cfg := config.Default()
 	cfg.ReleaseWatch = config.ReleaseWatchConfig{
 		StateDir: t.TempDir(), RateLimitFloor: 100, MaxActionsPerRun: 12, PerSourceCap: 3,
@@ -312,51 +311,115 @@ func TestBothSourcesStartingInOnePassCountSharedRelease(t *testing.T) {
 	}
 }
 
-// Owed entries survive partial source trims, clear when a destination starts, loses all started
-// sources or is seeded, merge across mixed-case GitHub keys, and drop delivered ids on load/save.
-func TestOwedStateLifecycle(t *testing.T) {
-	t.Run("trim_sources", checkTrimSourcesUpdatesOwed)
-	t.Run("merge_and_prune_delivered", checkMergeAndPruneOwed)
-	t.Run("seed_clears_owed", checkSeedClearsOwed)
+// Changing the settings of source A after source B's start point held R for A promotes R to
+// delivered so neither the changed source nor switching back files old releases.
+func TestChangedSourceSettingsAfterHeldStartPointFilesNothingOld(t *testing.T) {
+	h := newTwoHFStandIn(t)
+	cfg := initWaitingDestinationWithSourceA(t, h)
+	slices.Reverse(cfg.ReleaseWatch.Routes[0].Sources)
+
+	rel := model("a/r", "text-ranking", 1, apache)
+	h.statusA, h.statusB = http.StatusServiceUnavailable, 0
+	h.modelsB = "[" + rel + "]"
+	svc, _ := h.service(t, cfg)
+	mustFailPass(t, svc)
+	checkSeenFile(t, cfg, []string{`"started": true`, `"held"`, "hf:a/r"}, nil)
+
+	// Change A's filter (index 1 after reverse), bring A up listing a/r: old held release is not filed.
+	h.statusA = 0
+	h.modelsA = "[" + rel + "," + model("a/0", "text-ranking", 1, apache) + "]"
+	changedA := *cfg.ReleaseWatch.Routes[0].Sources[1].HuggingFace
+	changedA.MaxParameters = 2000
+	cfg.ReleaseWatch.Routes[0].Sources[1].HuggingFace = &changedA
+	reloaded, _ := h.service(t, cfg)
+	mustPass(t, reloaded)
+	checkSeenFile(t, cfg, []string{`"delivered"`}, []string{`"held"`})
+	if len(h.tries) != 0 {
+		t.Fatalf("tries after changing A settings = %v, want none", h.tries)
+	}
+
+	// Even if A reverts to its original filter, a/r is now delivered and still not filed.
+	origA := changedA
+	origA.MaxParameters = 0
+	cfg.ReleaseWatch.Routes[0].Sources[1].HuggingFace = &origA
+	reverted, _ := h.service(t, cfg)
+	mustPass(t, reverted)
+	if len(h.tries) != 0 {
+		t.Fatalf("tries after reverting A settings = %v, want none", h.tries)
+	}
 }
 
-func checkTrimSourcesUpdatesOwed(t *testing.T) {
-	dest := destinationState{
-		Sources: []string{"github:o/a", "github:o/b"},
-		Owed:    []string{"r1"},
-	}
-	assertPartialTrimKeepsOwed(t, dest)
-	assertTrimClearsOwed(t, dest)
+// Held entries survive save and reload, prune with their id on load and cap, leave with removed
+// destinations, merge mixed-case GitHub targets on load, trim source keys, and clear on seed.
+func TestHeldStateLifecycle(t *testing.T) {
+	t.Run("save_reload_and_prune_with_id", checkHeldSaveReloadAndPrune)
+	t.Run("removed_destination_clears_held", checkRemovedDestinationClearsHeld)
+	t.Run("merge_mixed_case_and_drop_invalid", checkMergeAndCleanHeldOnLoad)
+	t.Run("reconcile_source_trim", checkReconcileHeldSources)
+	t.Run("seed_clears_held", checkSeedClearsHeld)
 }
 
-func assertPartialTrimKeepsOwed(t *testing.T, dest destinationState) {
-	t.Helper()
-	keptOne, changed := trimUnstartedSources(dest, []string{"github:o/a", "github:o/c"})
-	if !changed || keptOne.Started || !slices.Equal(keptOne.Owed, []string{"r1"}) {
-		t.Fatalf("partial trim = %+v, %t, want unstarted with Owed kept", keptOne, changed)
+func checkHeldSaveReloadAndPrune(t *testing.T) {
+	dir := writeSeenFile(t, `{"version":3,"seen":{"kept":"2026-12-25T00:00:00Z"},"held":{"kept":{"ntfy:d":["github:o/a"]},"orphan":{"ntfy:d":["github:o/a"]}}}`)
+	st, err := LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := st.held["orphan"]; ok || !slices.Equal(st.held["kept"]["ntfy:d"], []string{"github:o/a"}) {
+		t.Fatalf("held after load = %+v, want only kept", st.held)
+	}
+
+	st.seen["kept"] = "1970-01-01T00:00:00Z"
+	fillSeen(st, MaxSeenRecords+1)
+	st.setHeldLocked("hf:x/00001", "ntfy:d", []string{"github:o/a"})
+	if err = st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloaded.held["kept"]; ok || !slices.Equal(reloaded.held["hf:x/00001"]["ntfy:d"], []string{"github:o/a"}) {
+		t.Fatalf("held after cap prune and reload = %+v, want kept pruned and hf:x/00001 retained", reloaded.held)
+	}
+	reloaded.setPendingLocked("hf:x/00001", "rt", pendingDelivery{Sinks: []string{"ntfy:d@s"}})
+	reloaded.TrimPending(0)
+	if len(reloaded.held) != 0 || !reloaded.hasDeliveredLocked("hf:x/00001", "ntfy:d") {
+		t.Fatalf("after TrimPending: held=%+v delivered=%v, want empty held and target delivered", reloaded.held, reloaded.delivered)
 	}
 }
 
-func assertTrimClearsOwed(t *testing.T, dest destinationState) {
-	t.Helper()
-	noneLeft, changed := trimUnstartedSources(dest, []string{"github:o/c"})
-	if !changed || noneLeft.Started || len(noneLeft.Sources) != 0 || len(noneLeft.Owed) != 0 {
-		t.Fatalf("trim to none = %+v, %t, want Sources and Owed cleared", noneLeft, changed)
-	}
-	started, changed := trimUnstartedSources(dest, []string{"github:o/a"})
-	if !changed || !started.Started || len(started.Owed) != 0 {
-		t.Fatalf("trim to started = %+v, %t, want Started=true with Owed cleared", started, changed)
-	}
+func checkRemovedDestinationClearsHeld(t *testing.T) {
+	h := newTwoHFStandIn(t)
+	cfg := initWaitingDestinationWithSourceA(t, h)
+	slices.Reverse(cfg.ReleaseWatch.Routes[0].Sources)
+	rel := model("a/r", "text-ranking", 1, apache)
+	h.statusA, h.statusB = http.StatusServiceUnavailable, 0
+	h.modelsB = "[" + rel + "]"
+	svc, _ := h.service(t, cfg)
+	mustFailPass(t, svc)
+	checkSeenFile(t, cfg, []string{`"held"`}, nil)
+
+	noRoutes := cfg
+	noRoutes.ReleaseWatch.Routes = nil
+	idle, _ := h.service(t, noRoutes)
+	mustPass(t, idle)
+	checkSeenFile(t, cfg, []string{"hf:a/r"}, []string{`"held"`, `"delivered"`, `"destinations"`})
 }
 
-func checkMergeAndPruneOwed(t *testing.T) {
+func checkMergeAndCleanHeldOnLoad(t *testing.T) {
 	raw := `{
   "version": 3,
-  "seen": {"r-done": "2026-12-25T00:00:00Z"},
-  "delivered": {"r-done": ["github_issue:wait/repo:SrvA"]},
-  "destinations": {
-    "github_issue:Wait/Repo:SrvA": {"started": false, "owed": ["r-owed", "r-done"]},
-    "github_issue:wait/repo:SrvA": {"started": false, "sources": ["github:o/a"], "owed": ["r-a", "r-owed"]}
+  "seen": {"r1": "2026-12-25T00:00:00Z", "r2": "2026-12-25T00:00:00Z"},
+  "delivered": {"r1": ["github_issue:done/repo:SrvA"]},
+  "held": {
+    "r1": {
+      "github_issue:Wait/Repo:SrvA": ["github:o/b", ""],
+      "github_issue:wait/repo:SrvA": ["github:o/b", "github:o/a"],
+      "github_issue:Done/Repo:SrvA": ["github:o/a"],
+      "ntfy:empty": []
+    },
+    "r2": {"ntfy:empty": []}
   }
 }`
 	for i := 0; i < 8; i++ {
@@ -364,36 +427,53 @@ func checkMergeAndPruneOwed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := st.destinations["github_issue:wait/repo:SrvA"]
-		if got.Started || !slices.Equal(got.Sources, []string{"github:o/a"}) || !slices.Equal(got.Owed, []string{"r-a", "r-owed"}) {
-			t.Fatalf("merged destination = %+v, want sources [github:o/a] and owed [r-a r-owed]", got)
+		got := st.held["r1"]
+		if len(st.held) != 1 || len(got) != 1 || !slices.Equal(got["github_issue:wait/repo:SrvA"], []string{"github:o/a", "github:o/b"}) {
+			t.Fatalf("loaded held = %+v, want only canonical wait/repo with [github:o/a github:o/b]", st.held)
 		}
 	}
 }
 
-func checkSeedClearsOwed(t *testing.T) {
+func checkReconcileHeldSources(t *testing.T) {
+	st := newState(t.TempDir())
+	st.seen["r1"] = "2026-12-25T00:00:00Z"
+	st.setHeldLocked("r1", "ntfy:d", []string{"github:o/a", "github:o/b"})
+
+	if !st.reconcileHeldLocked(map[string][]string{"ntfy:d": {"github:o/a", "github:o/c"}}) {
+		t.Fatal("partial trim reported unchanged")
+	}
+	if !slices.Equal(st.held["r1"]["ntfy:d"], []string{"github:o/a"}) || st.hasDeliveredLocked("r1", "ntfy:d") {
+		t.Fatalf("after partial trim: held=%+v delivered=%v", st.held, st.delivered)
+	}
+	if !st.reconcileHeldLocked(map[string][]string{"ntfy:d": {"github:o/c"}}) {
+		t.Fatal("empty trim reported unchanged")
+	}
+	if len(st.held) != 0 || !st.hasDeliveredLocked("r1", "ntfy:d") {
+		t.Fatalf("after empty trim: held=%+v delivered=%v, want empty held and target delivered", st.held, st.delivered)
+	}
+}
+
+func checkSeedClearsHeld(t *testing.T) {
 	h := newTwoHFStandIn(t)
 	cfg := initWaitingDestinationWithSourceA(t, h)
-	h.modelsA = "[" + model("a/r", "text-ranking", 1, apache) + "," + model("a/0", "text-ranking", 1, apache) + "]"
-	h.downTopics["/topic-d"] = true
-	svc, _ := h.service(t, cfg)
-	if err := svc.RunPass(context.Background()); err == nil {
-		t.Fatal("RunPass with down sink = nil, want failure")
-	}
-	checkSeenFile(t, cfg, []string{`"owed"`, "hf:a/r"}, nil)
-
-	h.statusB = 0
+	slices.Reverse(cfg.ReleaseWatch.Routes[0].Sources)
+	h.statusA, h.statusB = http.StatusServiceUnavailable, 0
 	h.modelsB = "[" + model("a/r", "text-ranking", 1, apache) + "]"
-	h.downTopics["/topic-d"] = false
+	svc, _ := h.service(t, cfg)
+	mustFailPass(t, svc)
+	checkSeenFile(t, cfg, []string{`"held"`, "hf:a/r"}, nil)
+
+	h.statusA = 0
+	h.modelsA = "[" + model("a/r", "text-ranking", 1, apache) + "," + model("a/0", "text-ranking", 1, apache) + "]"
 	seeder, _ := h.service(t, cfg)
 	if err := seeder.Seed(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	checkSeenFile(t, cfg, []string{`"started": true`}, []string{`"owed"`})
+	checkSeenFile(t, cfg, []string{`"started": true`, `"delivered"`}, []string{`"held"`})
 	clear(h.tries)
 	after, _ := h.service(t, cfg)
 	mustPass(t, after)
 	if len(h.tries) != 0 {
-		t.Fatalf("tries after seed cleared owed = %v, want none", h.tries)
+		t.Fatalf("tries after seed cleared held = %v, want none", h.tries)
 	}
 }

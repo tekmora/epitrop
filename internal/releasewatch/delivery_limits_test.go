@@ -151,7 +151,7 @@ func TestSpentSinksSaveNothing(t *testing.T) {
 	item := ReleaseItem{ID: "hf:a/m"}
 	svc.state.MarkSeen(item.ID)
 	route := cfg.ReleaseWatch.Routes[0]
-	filed, err := svc.deliverItem(context.Background(), route, item, sinkFailures{count: map[string]int{}, limit: 0})
+	filed, err := svc.deliverItem(context.Background(), route, sourceKey(route.Sources[0]), item, sinkFailures{count: map[string]int{}, limit: 0})
 	if filed || err != nil {
 		t.Fatalf("deliverItem = %t, %v, want false, nil", filed, err)
 	}
