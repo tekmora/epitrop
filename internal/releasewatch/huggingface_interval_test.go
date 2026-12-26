@@ -70,6 +70,38 @@ func TestIntervalWaitsForOpenDeliveries(t *testing.T) {
 	}
 }
 
+// An open delivery whose release is absent from the next poll does not keep the source due:
+// that poll succeeded with nothing deferred or failed, so the interval starts and a later
+// pass within the interval does not poll even after the release returns upstream.
+func TestMissingOpenReleaseDoesNotKeepSourceDue(t *testing.T) {
+	src := rerankSource()
+	src.IntervalHours = 24
+	cfg := hubConfig(t, src)
+	twoSinks(cfg, false)
+	listed := "[" + model("a/1", "text-ranking", 1, apache) + "]"
+
+	hub := &fakeHub{models: listed, failPushes: true}
+	svc, _ := hubService(t, hub, cfg)
+	if err := svc.RunPass(context.Background()); err == nil {
+		t.Fatal("first RunPass = nil, want failed push")
+	}
+	checkSeenFile(t, cfg, []string{`"pending"`}, []string{`"polled"`})
+
+	hub.failPushes = false
+	hub.models = `[]`
+	mustPass(t, svc)
+	if len(hub.queries) != 2 {
+		t.Fatalf("polls after empty list = %d, want 2", len(hub.queries))
+	}
+	checkSeenFile(t, cfg, []string{`"polled"`, `"pending"`}, nil)
+
+	hub.models = listed
+	mustPass(t, svc)
+	if len(hub.queries) != 2 || len(hub.pushes) != 0 {
+		t.Fatalf("within interval after release returned: %d polls and %d pushes, want 2 and 0", len(hub.queries), len(hub.pushes))
+	}
+}
+
 // Each way a pass can leave a match unfiled keeps the source due: the next pass polls it
 // again and files the rest, and only then does the interval start.
 func TestIntervalWaitsForTheActionLimits(t *testing.T) {

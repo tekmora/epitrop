@@ -19,6 +19,8 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 	corereceipt "github.com/golusoris/golusoris/core/crypto/receipt"
+
+	"github.com/tekmora/epitrop/internal/filelock"
 )
 
 func TestAppendReplayRoundTrip(t *testing.T) {
@@ -722,8 +724,8 @@ func TestStableAttemptsCoverTheBudget(t *testing.T) {
 	}{
 		{-time.Second, 1},
 		{0, 1},
-		{lockRetryDelay - 1, 2},
-		{lockRetryDelay, 3},
+		{filelock.RetryDelay - 1, 2},
+		{filelock.RetryDelay, 3},
 		{time.Second, 102},
 	}
 	for i := 0; i < len(tests); i++ {

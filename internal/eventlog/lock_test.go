@@ -17,6 +17,19 @@ func TestAcquireLock(t *testing.T) {
 	t.Run("a held lock and no time to wait", testAcquireLockZeroTimeout)
 	t.Run("a held lock and an ended context", testAcquireLockEndedContext)
 	t.Run("a free lock and a deadline already past", testAcquireLockFreeAfterDeadline)
+	t.Run("a failed release names the event log", testLockReleaseFailureNamed)
+}
+
+type failingFile struct{ err error }
+
+func (f failingFile) Close() error { return f.err }
+
+func testLockReleaseFailureNamed(t *testing.T) {
+	unlockErr := errors.New("unlock /events/.lock: bad file descriptor")
+	err := (&eventsLock{file: failingFile{err: unlockErr}}).Close()
+	if !errors.Is(err, unlockErr) || err.Error() != "eventlog: "+unlockErr.Error() {
+		t.Fatalf("Close() = %v, want %q wrapped with the eventlog prefix", err, unlockErr)
+	}
 }
 
 // holdLock takes the lock on dir for the rest of the test.

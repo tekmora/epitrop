@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/signal"
@@ -35,6 +37,11 @@ const maxWatchRuntime = 365 * 24 * time.Hour
 
 var newWatchService = func(cfg config.Config, opts releasewatch.ClientOptions) (*releasewatch.Service, error) {
 	return releasewatch.NewService(cfg, opts)
+}
+
+// lockWatchState is a variable so a test can fail the release of the lock.
+var lockWatchState = func(stateDir string) (io.Closer, error) {
+	return releasewatch.LockState(stateDir)
 }
 
 func runWatch(args []string) error {
@@ -113,6 +120,31 @@ func runWatchAction(action string, args []string) error {
 	if err != nil {
 		return err
 	}
+	return withWatchStateLock(cfg.ReleaseWatch.StateDir, func() error {
+		return executeWatchAction(action, cfg, flags)
+	})
+}
+
+// withWatchStateLock runs fn while this process holds the state directory. The service reads the
+// seen-set when it is made, so it has to be made inside fn: a state read before the lock could
+// be older than what the other command saved. Without a directory there is no state to guard.
+func withWatchStateLock(stateDir string, fn func() error) (err error) {
+	if stateDir == "" {
+		return fn()
+	}
+	lock, err := lockWatchState(stateDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := lock.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("release state lock: %w", closeErr))
+		}
+	}()
+	return fn()
+}
+
+func executeWatchAction(action string, cfg config.Config, flags watchFlags) error {
 	opts := releasewatch.ClientOptions{
 		GitHubBase:      flags.githubBase,
 		HuggingFaceBase: flags.hfBase,
