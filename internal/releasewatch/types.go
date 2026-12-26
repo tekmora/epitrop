@@ -10,7 +10,10 @@ const (
 	DefaultHuggingFaceAPIBase = "https://huggingface.co"
 	DefaultNtfyBase           = "https://ntfy.sh"
 	MaxSeenRecords            = 10000
-	MaxNotesRunes             = 2000
+	// MaxPendingRecords bounds the releases with an open delivery. It is far below
+	// MaxSeenRecords, so dropping old ids never has to touch one of them.
+	MaxPendingRecords = 1000
+	MaxNotesRunes     = 2000
 	// SearchIssuesPerPage is the page size of the marker search. An issue body may hold
 	// 65536 characters, which is up to about 400 KiB of JSON once escaped, so a page of
 	// 10 stays under maxIssuePageBytes; a page of 100 did not fit the 1 MiB source cap.
@@ -27,12 +30,16 @@ var (
 )
 
 type ReleaseItem struct {
-	ID          string
-	SourceType  string
-	SourceName  string
-	TagOrModel  string
-	URL         string
-	Notes       string
+	ID         string
+	SourceType string
+	SourceName string
+	TagOrModel string
+	URL        string
+	Notes      string
+	// Unknown names what a filtered source could not check about the item.
+	Unknown []string
+	// Filtered says that a filtered source listed the item, so Unknown is complete.
+	Filtered    bool
 	PublishedAt time.Time
 }
 

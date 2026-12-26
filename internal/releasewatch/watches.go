@@ -58,19 +58,27 @@ func SourceKind(src config.ReleaseWatchSource) string {
 	return "huggingface"
 }
 
-// SourceName is the repository or organization a source watches.
+// SourceName is the repository or organization a source watches, or the kind of model of a
+// filtered source without an organization.
 func SourceName(src config.ReleaseWatchSource) string {
 	if src.GitHub != "" {
 		return src.GitHub
+	}
+	if src.HuggingFace != nil {
+		return huggingFaceSourceName(src.HuggingFace)
 	}
 	return src.HuggingFaceOrg
 }
 
 // SeenPrefix is the prefix every release id of src starts with in the seen-set; the ids are
-// made in sources.go.
+// made in sources.go and huggingface.go. A filtered source without an organization can see
+// models of every owner, so its prefix matches every Hugging Face model in the seen-set.
 func SeenPrefix(src config.ReleaseWatchSource) string {
 	if src.GitHub != "" {
 		return "github:" + src.GitHub + "@"
 	}
-	return "hf:" + src.HuggingFaceOrg + "/"
+	if src.HuggingFace != nil && src.HuggingFace.Org == "" {
+		return "hf:"
+	}
+	return "hf:" + SourceName(src) + "/"
 }

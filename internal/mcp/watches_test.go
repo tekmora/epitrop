@@ -93,6 +93,23 @@ func TestSourceOfBreaksATieByID(t *testing.T) {
 	}
 }
 
+// The seen-set does not say which source saw a model, so a filtered source names no last one.
+func TestSourceOfFilteredSourceNamesNoLastSeen(t *testing.T) {
+	seen := map[string]string{"hf:a/m": "2026-10-17T02:00:00Z", "hf:b/m": "2026-10-17T03:00:00Z"}
+	cases := []struct {
+		src  config.HuggingFaceSource
+		want WatchSource
+	}{
+		{config.HuggingFaceSource{PipelineTag: "text-ranking"}, WatchSource{Kind: "huggingface", Name: "text-ranking", Seen: 2}},
+		{config.HuggingFaceSource{Org: "a", PipelineTag: "text-ranking"}, WatchSource{Kind: "huggingface", Name: "a", Seen: 1}},
+	}
+	for _, tc := range cases {
+		if got := sourceOf(config.ReleaseWatchSource{HuggingFace: &tc.src}, seen); got != tc.want {
+			t.Errorf("sourceOf(%+v) = %+v, want %+v", tc.src, got, tc.want)
+		}
+	}
+}
+
 func TestWatchToolRefusals(t *testing.T) {
 	cs := connect(t, Sources{Jobs: &fakeJobs{}, Units: testUnits(t), Watches: testWatches(t)})
 	res := call(t, cs, ToolWatchStatus, map[string]any{"name": "nope"}, nil)

@@ -46,9 +46,8 @@ func DeliverGitHubIssue(ctx context.Context, client *Client, state *State, sink 
 		return false, wrapMissingTokenError(err, sink.Repo, client.GitHubToken())
 	}
 	if found {
-		state.MarkSeen(item.ID)
-		if saveErr := state.Save(); saveErr != nil {
-			return false, saveErr
+		if err = markDelivered(state, item.ID); err != nil {
+			return false, err
 		}
 		client.Logf("release-watch: already filed %s in %s\n", item.ID, sink.Repo)
 		return false, nil
@@ -72,9 +71,8 @@ func DeliverGitHubIssue(ctx context.Context, client *Client, state *State, sink 
 		return false, err
 	}
 
-	state.MarkSeen(item.ID)
-	if err = state.Save(); err != nil {
-		return false, err
+	if err = markDelivered(state, item.ID); err != nil {
+		return true, err
 	}
 	client.Logf("release-watch: filed %s#%d for %s\n", sink.Repo, num, item.ID)
 	return true, nil
@@ -159,6 +157,9 @@ func DeliverNtfy(ctx context.Context, client *Client, state *State, sink *config
 	url := fmt.Sprintf("%s/%s", client.NtfyBaseURL(), sink.Topic)
 	title := fmt.Sprintf("Upstream release: %s %s", item.SourceName, item.TagOrModel)
 	content := title + "\n\n" + item.URL
+	if len(item.Unknown) > 0 {
+		content += "\n\nunknown: " + strings.Join(item.Unknown, ", ")
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(content))
 	if err != nil {
 		return false, fmt.Errorf("build ntfy request: %w", err)
@@ -177,9 +178,8 @@ func DeliverNtfy(ctx context.Context, client *Client, state *State, sink *config
 		return false, fmt.Errorf("ntfy post to %s returned HTTP %d", sink.Topic, status)
 	}
 
-	state.MarkSeen(item.ID)
-	if err = state.Save(); err != nil {
-		return false, err
+	if err = markDelivered(state, item.ID); err != nil {
+		return true, err
 	}
 	return true, nil
 }

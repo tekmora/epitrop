@@ -712,7 +712,71 @@
                     },
                     "huggingface_org": {
                       "type": "string",
-                      "pattern": "^[A-Za-z0-9_.-]+$"
+                      "pattern": "^[A-Za-z0-9_.-]+$",
+                      "not": { "enum": [".", ".."] }
+                    },
+                    "huggingface": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "description": "Hugging Face models of a kind, of an organization, or both, within the limits given. At least one of org and pipeline_tag is required.",
+                      "anyOf": [
+                        {
+                          "required": [
+                            "org"
+                          ]
+                        },
+                        {
+                          "required": [
+                            "pipeline_tag"
+                          ]
+                        }
+                      ],
+                      "properties": {
+                        "org": {
+                          "type": "string",
+                          "pattern": "^[A-Za-z0-9_.-]+$",
+                          "not": { "enum": [".", ".."] }
+                        },
+                        "pipeline_tag": {
+                          "type": "string",
+                          "maxLength": 128,
+                          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+                        },
+                        "order": {
+                          "type": "string",
+                          "default": "newest",
+                          "enum": [
+                            "newest",
+                            "trending"
+                          ]
+                        },
+                        "max_parameters": {
+                          "type": "integer",
+                          "description": "Highest parameter count that passes; 0 sets no limit. A model whose count Hugging Face does not state passes.",
+                          "default": 0,
+                          "minimum": 0,
+                          "maximum": 9007199254740991
+                        },
+                        "licenses": {
+                          "type": "array",
+                          "description": "License ids that pass; an empty list lets every license pass. A model whose license is unknown always passes, so listing unknown is refused.",
+                          "default": [],
+                          "maxItems": 32,
+                          "items": {
+                            "type": "string",
+                            "maxLength": 128,
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+                            "not": { "pattern": "^[Uu][Nn][Kk][Nn][Oo][Ww][Nn]$" }
+                          }
+                        },
+                        "interval_hours": {
+                          "type": "integer",
+                          "description": "Least time between two polls of this source; 0 polls on every pass. A poll that failed, or that left a release deferred or not delivered, is repeated on the next pass.",
+                          "default": 0,
+                          "minimum": 0,
+                          "maximum": 8760
+                        }
+                      }
                     }
                   }
                 }

@@ -189,6 +189,8 @@ type ReleaseWatchRoute struct {
 type ReleaseWatchSource struct {
 	GitHub         string `koanf:"github" json:"github,omitempty"`
 	HuggingFaceOrg string `koanf:"huggingface_org" json:"huggingface_org,omitempty"`
+	// HuggingFace watches Hugging Face models through filters.
+	HuggingFace *HuggingFaceSource `koanf:"huggingface" json:"huggingface,omitempty"`
 }
 
 type ReleaseWatchSink struct {
@@ -1182,6 +1184,7 @@ func applyReleaseWatchDefaults(rw *ReleaseWatchConfig) {
 		rw.PerSourceCap = DefaultPerSourceCap
 	}
 	for i := 0; i < len(rw.Routes); i++ {
+		applyHuggingFaceDefaults(rw.Routes[i].Sources)
 		for j := 0; j < len(rw.Routes[i].Sinks); j++ {
 			if rw.Routes[i].Sinks[j].Ntfy != nil && rw.Routes[i].Sinks[j].Ntfy.Priority == 0 {
 				rw.Routes[i].Sinks[j].Ntfy.Priority = DefaultNtfyPriority
@@ -1291,15 +1294,23 @@ func validateRouteSources(routeName string, sources []ReleaseWatchSource) error 
 }
 
 func validateRouteSource(routeName string, index int, src ReleaseWatchSource) error {
-	hasGitHub := src.GitHub != ""
-	hasHF := src.HuggingFaceOrg != ""
-	if hasGitHub == hasHF {
-		return fmt.Errorf("config: release_watch route %q sources/%d: must specify exactly one of github or huggingface_org", routeName, index)
+	kinds := 0
+	for _, named := range [...]bool{src.GitHub != "", src.HuggingFaceOrg != "", src.HuggingFace != nil} {
+		if named {
+			kinds++
+		}
 	}
-	if hasGitHub && !validRepository(src.GitHub) {
+	if kinds != 1 {
+		return fmt.Errorf("config: release_watch route %q sources/%d: must specify exactly one of github or huggingface_org or huggingface", routeName, index)
+	}
+	switch {
+	case src.HuggingFace != nil:
+		if err := validateHuggingFaceSource(src.HuggingFace); err != nil {
+			return fmt.Errorf("config: release_watch route %q sources/%d/huggingface: %w", routeName, index, err)
+		}
+	case src.GitHub != "" && !validRepository(src.GitHub):
 		return fmt.Errorf("config: release_watch route %q sources/%d/github: invalid repository %q (must be owner/name)", routeName, index, src.GitHub)
-	}
-	if hasHF && (!hfOrgPattern.MatchString(src.HuggingFaceOrg) || isDotSegment(src.HuggingFaceOrg)) {
+	case src.HuggingFaceOrg != "" && !validHuggingFaceOrg(src.HuggingFaceOrg):
 		return fmt.Errorf("config: release_watch route %q sources/%d/huggingface_org: invalid org %q", routeName, index, src.HuggingFaceOrg)
 	}
 	return nil
