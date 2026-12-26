@@ -52,3 +52,17 @@ We enforce Conventional Commits:
 - `feat!:` / `fix!:` Breaking API changes (must include `Migration:` footer)
 
 A commit message or a pull request text names no model and no coding tool as an author of the change: no co-author trailer for one, no "generated with" line. `tools/commitmsg` refuses both shapes. CI runs it on the commits and the text of every pull request and on every push to `main`; `make commit-messages` runs it on the commits your branch adds to `origin/main`, and on a branch that adds no commit to `origin/main` it prints a skip line and passes.
+
+### Documentation Waivers
+
+CI's documentation drift check fails when a change touches a surface listed under `docs_surfaces` in `.standards.yaml` but none of the documents listed for it. Update one of those documents, or give the reason why none needs a change on a line of its own in a commit message of your branch:
+
+```text
+Docs-Waiver: <reason>
+```
+
+The line has to survive the squash: this repository builds the squash message from the commit messages, so leave the line in when you edit that message.
+
+A `no docs needed: <reason>` line in the pull request text counts only for the check on the pull request itself. The runs on a merge queue group and on `main` read the commit messages and never see that text. If your pull request passes only because of that line, add the document change or a commit with the `Docs-Waiver:` line before it lands.
+
+Editing the pull request text starts no new run, and running a failed check again reads the text as it was. After a failure, push a commit that holds the document change or the `Docs-Waiver:` line. `make docs-drift` runs the check on your branch before you push.
