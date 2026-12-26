@@ -241,12 +241,12 @@ func (s *Service) processSourceItems(ctx context.Context, route config.ReleaseWa
 	for i := 0; i < len(todo); i++ {
 		item := todo[i]
 		isNew := i < unseen
-		if used >= perCap || tally.filed >= maxActions || (!isNew && !s.canRetry(route, item, failures)) {
+		if used >= perCap || tally.filed >= maxActions || (!isNew && !s.canRetry(route, srcKey, item, failures)) {
 			s.client.Logf("release-watch: deferred %s (cap)\n", item.ID)
 			tally.deferred++
 			continue
 		}
-		drops := s.onlyDrops(route, item.ID)
+		drops := s.onlyDrops(route, srcKey, item)
 		filed, err := s.deliverItem(ctx, route, srcKey, item, failures)
 		if isNew || filed || usesRoom(drops, err) {
 			used++
@@ -287,23 +287,46 @@ func (s *Service) perSourceCap() int {
 	return config.DefaultPerSourceCap
 }
 
+type itemKind uint8
+
+const (
+	itemSkip itemKind = iota
+	itemNew
+	itemRetry
+)
+
+func (s *Service) classifyItem(route config.ReleaseWatchRoute, srcKey string, item ReleaseItem) itemKind {
+	saved := s.state.Pending(item.ID, route.Name)
+	halfDelivered := len(saved.Sinks) > 0
+	pendingOpen := saved.open(item)
+	open := s.dueSinks(route.Sinks, item.ID, srcKey, halfDelivered, pendingOpen, saved.Sinks)
+	if halfDelivered {
+		if pendingOpen || len(open) > 0 {
+			return itemRetry
+		}
+		return itemSkip
+	}
+	if slices.ContainsFunc(open, func(o openSink) bool { return !o.held }) {
+		return itemNew
+	}
+	if len(open) > 0 {
+		return itemRetry
+	}
+	return itemSkip
+}
+
 // itemsToDeliver returns the items to deliver and how many of them are new. New items have no
-// pending record on the route and at least one sink for which the item is due through srcKey;
-// they come before retries so a sink that stays down does not use up the per-source cap of the
-// others. A pending record that the filtered rule refuses blocks the route without falling
-// through.
+// pending record on the route and at least one unheld unserved sink; they come before retries
+// and held items so a sink that stays down does not use up the per-source cap of the others.
 func (s *Service) itemsToDeliver(route config.ReleaseWatchRoute, srcKey string, items []ReleaseItem) ([]ReleaseItem, int) {
 	unseen := make([]ReleaseItem, 0, len(items))
 	var half []ReleaseItem
 	for i := len(items) - 1; i >= 0; i-- {
-		saved := s.state.Pending(items[i].ID, route.Name)
-		switch {
-		case len(saved.Sinks) > 0:
-			if saved.open(items[i]) {
-				half = append(half, items[i])
-			}
-		case len(s.unservedSinks(route.Sinks, items[i].ID, srcKey)) > 0:
+		switch s.classifyItem(route, srcKey, items[i]) {
+		case itemNew:
 			unseen = append(unseen, items[i])
+		case itemRetry:
+			half = append(half, items[i])
 		}
 	}
 	return append(unseen, half...), len(unseen)

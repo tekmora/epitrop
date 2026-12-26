@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,84 +14,6 @@ import (
 
 	"github.com/tekmora/epitrop/internal/config"
 )
-
-type multiHFStandIn struct {
-	models     map[string]string
-	status     map[string]int
-	downSinks  map[string]bool
-	pushed     map[string][]string
-	priorities []string
-	srv        *httptest.Server
-}
-
-func newMultiHFStandIn(t *testing.T) *multiHFStandIn {
-	t.Helper()
-	h := &multiHFStandIn{
-		models:    map[string]string{"a": "[]", "b": "[]", "c": "[]"},
-		status:    make(map[string]int),
-		downSinks: make(map[string]bool),
-		pushed:    make(map[string][]string),
-	}
-	h.srv = httptest.NewServer(http.HandlerFunc(h.serve))
-	t.Cleanup(h.srv.Close)
-	return h
-}
-
-func (h *multiHFStandIn) whichSource(r *http.Request) string {
-	q := r.URL.Query()
-	if q.Get("author") == "a" {
-		return "a"
-	}
-	if q.Get("sort") == "trendingScore" {
-		return "c"
-	}
-	return "b"
-}
-
-func (h *multiHFStandIn) serve(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/api/models" {
-		key := h.whichSource(r)
-		if code := h.status[key]; code != 0 {
-			w.WriteHeader(code)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		testWrite(w, h.models[key])
-		return
-	}
-	if r.Method == http.MethodPost {
-		prio := r.Header.Get("Priority")
-		if h.downSinks[r.URL.Path] || h.downSinks[r.URL.Path+"@"+prio] {
-			http.Error(w, "down", http.StatusBadGateway)
-			return
-		}
-		var buf bytes.Buffer
-		if _, err := buf.ReadFrom(r.Body); err != nil {
-			http.Error(w, "read", http.StatusBadRequest)
-			return
-		}
-		h.pushed[r.URL.Path] = append(h.pushed[r.URL.Path], buf.String())
-		h.priorities = append(h.priorities, prio)
-		return
-	}
-	http.NotFound(w, r)
-}
-
-func (h *multiHFStandIn) service(t *testing.T, cfg config.Config) (*Service, *bytes.Buffer) {
-	t.Helper()
-	var stdout bytes.Buffer
-	svc, err := NewService(cfg, ClientOptions{
-		GitHubBase:      h.srv.URL,
-		HuggingFaceBase: h.srv.URL,
-		NtfyBase:        h.srv.URL,
-		Stdout:          &stdout,
-		LookupEnv:       func(string) (string, bool) { return "fake-token", true },
-	})
-	if err != nil {
-		t.Fatalf("NewService: %v", err)
-	}
-	return svc, &stdout
-}
 
 func threeSharedSources() (config.ReleaseWatchSource, config.ReleaseWatchSource, config.ReleaseWatchSource) {
 	srcA := config.HuggingFaceSource{Org: "a", Order: config.HuggingFaceOrderNewest}
@@ -128,6 +49,7 @@ func initTargetWithFirstSource(t *testing.T, h *multiHFStandIn, sources []config
 	}
 	h.status["b"] = 0
 	h.status["c"] = 0
+	clear(h.tries)
 	h.pushed = make(map[string][]string)
 	h.priorities = nil
 	return cfg

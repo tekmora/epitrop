@@ -1,6 +1,10 @@
 package releasewatch
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/tekmora/epitrop/internal/config"
+)
 
 func (s *State) setHeldLocked(id, target string, sources []string) {
 	if id == "" || target == "" || len(sources) == 0 {
@@ -37,19 +41,97 @@ func (s *State) hasHeldTargetLocked(id, target string) bool {
 	return len(s.held[id][target]) > 0
 }
 
-// isDueLocked reports whether id is due for target through srcKey: target does not have id in
-// delivered, and either id has no held entry for target or srcKey is in it.
-func (s *State) isDueLocked(id, target, srcKey string) bool {
+// isUnheldDueLocked reports whether target has neither received id nor held it for a start
+// point.
+func (s *State) isUnheldDueLocked(id, target string) bool {
+	canon := canonicalTarget(target)
+	return canon != "" && !s.hasDeliveredLocked(id, canon) && !s.hasHeldTargetLocked(id, canon)
+}
+
+// isHeldDueLocked reports whether target holds id for a start point that still owes srcKey.
+func (s *State) isHeldDueLocked(id, target, srcKey string) bool {
 	canon := canonicalTarget(target)
 	if canon == "" || s.hasDeliveredLocked(id, canon) {
 		return false
 	}
-	sources, held := s.held[id][canon]
-	if !held {
-		return true
-	}
-	_, ok := slices.BinarySearch(sources, srcKey)
+	_, ok := slices.BinarySearch(s.held[id][canon], srcKey)
 	return ok
+}
+
+// dueSinks returns the sinks of a route to try for id and srcKey: open pending sinks when item
+// may finish the open delivery, sinks outside that open delivery whose destination holds id for
+// srcKey, and unheld unserved sinks when the route has no open delivery.
+func (s *Service) dueSinks(sinks []config.ReleaseWatchSink, id, srcKey string, halfDelivered, pendingOpen bool, pendingKeys []string) []openSink {
+	all := openSinks(s.client.sinkServers(), sinks, nil)
+	s.state.mu.Lock()
+	defer s.state.mu.Unlock()
+	out := make([]openSink, 0, len(all))
+	for i := 0; i < len(all); i++ {
+		if o, ok := s.classifyDueSinkLocked(all[i], id, srcKey, halfDelivered, pendingOpen, pendingKeys); ok {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+func (s *Service) classifyDueSinkLocked(o openSink, id, srcKey string, halfDelivered, pendingOpen bool, pendingKeys []string) (openSink, bool) {
+	if halfDelivered && slices.ContainsFunc(pendingKeys, o.answers) {
+		return o, pendingOpen
+	}
+	if s.state.isHeldDueLocked(id, o.target, srcKey) {
+		o.held = true
+		return o, true
+	}
+	if !halfDelivered && s.state.isUnheldDueLocked(id, o.target) {
+		return o, true
+	}
+	return openSink{}, false
+}
+
+func pendingSinkKeys(sinks []openSink) []string {
+	keys := make([]string, 0, len(sinks))
+	for i := 0; i < len(sinks); i++ {
+		if !sinks[i].held {
+			keys = append(keys, sinks[i].key)
+		}
+	}
+	return keys
+}
+
+type pendingProgress struct {
+	missing       []string
+	saved         pendingDelivery
+	halfDelivered bool
+	anyDelivered  bool
+	dirty         bool
+}
+
+func (p pendingProgress) stage(state *State, routeName string, item ReleaseItem, sink openSink) ([]string, pendingDelivery) {
+	if sink.held {
+		return p.missing, p.saved
+	}
+	rest := slices.DeleteFunc(slices.Clone(p.missing), func(k string) bool { return k == sink.key })
+	next := pendingDelivery{Sinks: rest, Filtered: recordFiltered(item, p.halfDelivered, p.saved)}
+	state.SetPending(item.ID, routeName, next)
+	return rest, next
+}
+
+func (p *pendingProgress) revert(state *State, id, routeName string, sink openSink) {
+	if sink.held {
+		return
+	}
+	state.SetPending(id, routeName, p.saved)
+	if !p.halfDelivered && !p.anyDelivered && len(p.saved.Sinks) > 0 {
+		p.dirty = true
+	}
+}
+
+func (p *pendingProgress) commit(sink openSink, rest []string, next pendingDelivery) {
+	p.dirty = false
+	if !sink.held {
+		p.anyDelivered = true
+		p.missing, p.saved = rest, next
+	}
 }
 
 func (s *State) loadHeldLocked(raw map[string]map[string][]string) {

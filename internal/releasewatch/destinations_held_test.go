@@ -13,52 +13,59 @@ import (
 	"github.com/tekmora/epitrop/internal/config"
 )
 
-// twoHFStandIn serves two filtered Hugging Face sources independently (source A queries
-// author=a, source B queries pipeline_tag=text-ranking) and records ntfy deliveries by path.
-type twoHFStandIn struct {
-	modelsA, modelsB string
-	statusA, statusB int
-	downTopics       map[string]bool
-	tries            map[string]int
-	pushed           map[string][]string
-	srv              *httptest.Server
+// multiHFStandIn serves filtered and unfiltered Hugging Face sources (source A queries author=a,
+// source B queries pipeline_tag=text-ranking newest, source C queries sort=trendingScore) and
+// records ntfy deliveries and attempts by path.
+type multiHFStandIn struct {
+	models     map[string]string
+	status     map[string]int
+	downSinks  map[string]bool
+	tries      map[string]int
+	pushed     map[string][]string
+	priorities []string
+	srv        *httptest.Server
 }
 
-func newTwoHFStandIn(t *testing.T) *twoHFStandIn {
+func newMultiHFStandIn(t *testing.T) *multiHFStandIn {
 	t.Helper()
-	h := &twoHFStandIn{
-		modelsA:    "[]",
-		modelsB:    "[]",
-		downTopics: make(map[string]bool),
-		tries:      make(map[string]int),
-		pushed:     make(map[string][]string),
+	h := &multiHFStandIn{
+		models:    map[string]string{"a": "[]", "b": "[]", "c": "[]"},
+		status:    make(map[string]int),
+		downSinks: make(map[string]bool),
+		tries:     make(map[string]int),
+		pushed:    make(map[string][]string),
 	}
 	h.srv = httptest.NewServer(http.HandlerFunc(h.serve))
 	t.Cleanup(h.srv.Close)
 	return h
 }
 
-func (h *twoHFStandIn) serve(w http.ResponseWriter, r *http.Request) {
+func (h *multiHFStandIn) whichSource(r *http.Request) string {
+	q := r.URL.Query()
+	if q.Get("author") == "a" {
+		return "a"
+	}
+	if q.Get("sort") == "trendingScore" {
+		return "c"
+	}
+	return "b"
+}
+
+func (h *multiHFStandIn) serve(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/models" {
+		key := h.whichSource(r)
+		if code := h.status[key]; code != 0 {
+			w.WriteHeader(code)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Query().Get("author") == "a" {
-			if h.statusA != 0 {
-				w.WriteHeader(h.statusA)
-				return
-			}
-			testWrite(w, h.modelsA)
-			return
-		}
-		if h.statusB != 0 {
-			w.WriteHeader(h.statusB)
-			return
-		}
-		testWrite(w, h.modelsB)
+		testWrite(w, h.models[key])
 		return
 	}
 	if r.Method == http.MethodPost {
+		prio := r.Header.Get("Priority")
 		h.tries[r.URL.Path]++
-		if h.downTopics[r.URL.Path] {
+		if h.downSinks[r.URL.Path] || h.downSinks[r.URL.Path+"@"+prio] {
 			http.Error(w, "down", http.StatusBadGateway)
 			return
 		}
@@ -68,12 +75,13 @@ func (h *twoHFStandIn) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.pushed[r.URL.Path] = append(h.pushed[r.URL.Path], buf.String())
+		h.priorities = append(h.priorities, prio)
 		return
 	}
 	http.NotFound(w, r)
 }
 
-func (h *twoHFStandIn) service(t *testing.T, cfg config.Config) (*Service, *bytes.Buffer) {
+func (h *multiHFStandIn) service(t *testing.T, cfg config.Config) (*Service, *bytes.Buffer) {
 	t.Helper()
 	var stdout bytes.Buffer
 	svc, err := NewService(cfg, ClientOptions{
@@ -95,32 +103,11 @@ func pairSources() (config.ReleaseWatchSource, config.ReleaseWatchSource) {
 	return config.ReleaseWatchSource{HuggingFace: &srcA}, config.ReleaseWatchSource{HuggingFace: &srcB}
 }
 
-func initWaitingDestinationWithSourceA(t *testing.T, h *twoHFStandIn) config.Config {
+func initWaitingDestinationWithSourceA(t *testing.T, h *multiHFStandIn) config.Config {
 	t.Helper()
 	srcA, srcB := pairSources()
-	cfg := config.Default()
-	cfg.ReleaseWatch = config.ReleaseWatchConfig{
-		StateDir: t.TempDir(), RateLimitFloor: 100, MaxActionsPerRun: 12, PerSourceCap: 3,
-		Routes: []config.ReleaseWatchRoute{{
-			Name:    "rt",
-			Sources: []config.ReleaseWatchSource{srcA},
-			Sinks:   []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "seed-topic"}}},
-		}},
-	}
-	h.modelsA = "[" + model("a/0", "text-ranking", 1, apache) + "]"
-	svc, _ := h.service(t, cfg)
-	mustPass(t, svc)
-
-	// Switch to unstarted topic-d watched by both srcA and srcB, and start only srcA first.
-	cfg.ReleaseWatch.Routes[0].Sources = []config.ReleaseWatchSource{srcA, srcB}
-	cfg.ReleaseWatch.Routes[0].Sinks = []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic-d"}}}
-	h.statusB = http.StatusServiceUnavailable
-	svc, _ = h.service(t, cfg)
-	if err := svc.RunPass(context.Background()); err == nil {
-		t.Fatal("RunPass with failing source B = nil, want error")
-	}
-	clear(h.tries)
-	h.pushed = make(map[string][]string)
+	cfg := initTargetWithFirstSource(t, h, []config.ReleaseWatchSource{srcA, srcB})
+	h.status["b"] = http.StatusServiceUnavailable
 	return cfg
 }
 
@@ -134,20 +121,20 @@ func TestUnstartedDestinationKeepsReleasesFromStartedSource(t *testing.T) {
 }
 
 func checkHeldAfterOnlySinkFails(t *testing.T) {
-	h := newTwoHFStandIn(t)
+	h := newMultiHFStandIn(t)
 	cfg := initWaitingDestinationWithSourceA(t, h)
 
 	// Source A lists new release a/r while the only sink fails and B is still down.
-	h.modelsA = "[" + model("a/r", "text-ranking", 1, apache) + "," + model("a/0", "text-ranking", 1, apache) + "]"
-	h.downTopics["/topic-d"] = true
+	h.models["a"] = "[" + model("a/r", "text-ranking", 1, apache) + "," + model("a/0", "text-ranking", 1, apache) + "]"
+	h.downSinks["/topic-d"] = true
 	svc, _ := h.service(t, cfg)
 	if err := svc.RunPass(context.Background()); err == nil {
 		t.Fatal("RunPass with down sink = nil, want failure")
 	}
 
 	// Reload, let B start and list a/r while the sink is still down, then reload again and recover.
-	h.statusB = 0
-	h.modelsB = "[" + model("a/r", "text-ranking", 1, apache) + "]"
+	h.status["b"] = 0
+	h.models["b"] = "[" + model("a/r", "text-ranking", 1, apache) + "]"
 	svc, stdout := h.service(t, cfg)
 	if err := svc.RunPass(context.Background()); err == nil {
 		t.Fatal("RunPass while sink still down on B start = nil, want failure")
@@ -156,7 +143,7 @@ func checkHeldAfterOnlySinkFails(t *testing.T) {
 		t.Fatalf("B start log = %s, want 1 release recorded", stdout)
 	}
 
-	h.downTopics["/topic-d"] = false
+	h.downSinks["/topic-d"] = false
 	clear(h.tries)
 	h.pushed = make(map[string][]string)
 	reloaded, _ := h.service(t, cfg)
@@ -168,13 +155,13 @@ func checkHeldAfterOnlySinkFails(t *testing.T) {
 }
 
 func checkHeldAfterPerSourceCapDeferral(t *testing.T) {
-	h := newTwoHFStandIn(t)
+	h := newMultiHFStandIn(t)
 	cfg := initWaitingDestinationWithSourceA(t, h)
 	cfg.ReleaseWatch.PerSourceCap = 1
 	cfg.ReleaseWatch.MaxActionsPerRun = 1
 
 	// A lists two new models (a/first delivered, a/r deferred by per_source_cap), B still down.
-	h.modelsA = "[" + strings.Join([]string{
+	h.models["a"] = "[" + strings.Join([]string{
 		model("a/r", "text-ranking", 1, apache),
 		model("a/first", "text-ranking", 1, apache),
 		model("a/0", "text-ranking", 1, apache),
@@ -189,8 +176,8 @@ func checkHeldAfterPerSourceCapDeferral(t *testing.T) {
 
 	// Reload with B ahead of A so B starts and lists a/r before A runs, then check single delivery.
 	slices.Reverse(cfg.ReleaseWatch.Routes[0].Sources)
-	h.statusB = 0
-	h.modelsB = "[" + model("a/r", "text-ranking", 1, apache) + "]"
+	h.status["b"] = 0
+	h.models["b"] = "[" + model("a/r", "text-ranking", 1, apache) + "]"
 	reloaded, stdout := h.service(t, cfg)
 	mustPass(t, reloaded)
 	mustPass(t, reloaded)
@@ -203,7 +190,7 @@ func checkHeldAfterPerSourceCapDeferral(t *testing.T) {
 }
 
 func checkHeldWhenInPendingBesideOtherSink(t *testing.T) {
-	h := newTwoHFStandIn(t)
+	h := newMultiHFStandIn(t)
 	srcA, srcB := pairSources()
 	cfg := config.Default()
 	cfg.ReleaseWatch = config.ReleaseWatchConfig{
@@ -212,7 +199,7 @@ func checkHeldWhenInPendingBesideOtherSink(t *testing.T) {
 			{Name: "route-a", Sources: []config.ReleaseWatchSource{srcA}, Sinks: []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic-other"}}}},
 		},
 	}
-	h.modelsA = "[" + model("a/0", "text-ranking", 1, apache) + "]"
+	h.models["a"] = "[" + model("a/0", "text-ranking", 1, apache) + "]"
 	svc, _ := h.service(t, cfg)
 	mustPass(t, svc)
 
@@ -221,15 +208,15 @@ func checkHeldWhenInPendingBesideOtherSink(t *testing.T) {
 	cfg.ReleaseWatch.Routes = append(cfg.ReleaseWatch.Routes, config.ReleaseWatchRoute{
 		Name: "route-b", Sources: []config.ReleaseWatchSource{srcB}, Sinks: []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic-d"}}},
 	})
-	h.statusB = http.StatusServiceUnavailable
+	h.status["b"] = http.StatusServiceUnavailable
 	svc, _ = h.service(t, cfg)
 	if err := svc.RunPass(context.Background()); err == nil {
 		t.Fatal("start A pass = nil, want B failure")
 	}
 
 	// A lists a/r: topic-other takes it, topic-d fails and stays in pending.
-	h.modelsA = "[" + model("a/r", "text-ranking", 1, apache) + "," + model("a/0", "text-ranking", 1, apache) + "]"
-	h.downTopics["/topic-d"] = true
+	h.models["a"] = "[" + model("a/r", "text-ranking", 1, apache) + "," + model("a/0", "text-ranking", 1, apache) + "]"
+	h.downSinks["/topic-d"] = true
 	svc, _ = h.service(t, cfg)
 	if err := svc.RunPass(context.Background()); err == nil {
 		t.Fatal("pending pass = nil, want topic-d failure")
@@ -237,9 +224,9 @@ func checkHeldWhenInPendingBesideOtherSink(t *testing.T) {
 
 	// Put route-b first so B starts before route-a retries pending; B lists a/r and b/only.
 	slices.Reverse(cfg.ReleaseWatch.Routes)
-	h.downTopics["/topic-d"] = false
-	h.statusB = 0
-	h.modelsB = "[" + model("a/r", "text-ranking", 1, apache) + "," + model("b/only", "text-ranking", 1, apache) + "]"
+	h.downSinks["/topic-d"] = false
+	h.status["b"] = 0
+	h.models["b"] = "[" + model("a/r", "text-ranking", 1, apache) + "," + model("b/only", "text-ranking", 1, apache) + "]"
 	h.pushed = make(map[string][]string)
 	reloaded, stdout := h.service(t, cfg)
 	mustPass(t, reloaded)
@@ -256,11 +243,11 @@ func checkHeldWhenInPendingBesideOtherSink(t *testing.T) {
 }
 
 func checkListedBySecondSourceOnlyNotFiled(t *testing.T) {
-	h := newTwoHFStandIn(t)
+	h := newMultiHFStandIn(t)
 	cfg := initWaitingDestinationWithSourceA(t, h)
 
-	h.statusB = 0
-	h.modelsB = "[" + model("b/only", "text-ranking", 1, apache) + "]"
+	h.status["b"] = 0
+	h.models["b"] = "[" + model("b/only", "text-ranking", 1, apache) + "]"
 	svc, stdout := h.service(t, cfg)
 	mustPass(t, svc)
 	mustPass(t, svc)
@@ -275,7 +262,7 @@ func checkListedBySecondSourceOnlyNotFiled(t *testing.T) {
 // When a new destination starts from source A and then from source B in one pass and both
 // list the same release, both start lines count 1 release and nothing is filed.
 func TestBothSourcesStartingInOnePassCountSharedRelease(t *testing.T) {
-	h := newTwoHFStandIn(t)
+	h := newMultiHFStandIn(t)
 	srcA, srcB := pairSources()
 	cfg := config.Default()
 	cfg.ReleaseWatch = config.ReleaseWatchConfig{
@@ -290,7 +277,7 @@ func TestBothSourcesStartingInOnePassCountSharedRelease(t *testing.T) {
 	mustPass(t, svc)
 
 	shared := "[" + model("a/r", "text-ranking", 1, apache) + "]"
-	h.modelsA, h.modelsB = shared, shared
+	h.models["a"], h.models["b"] = shared, shared
 	sources := []config.ReleaseWatchSource{srcA, srcB}
 	cfg.ReleaseWatch.Routes[0].Sources = sources
 	cfg.ReleaseWatch.Routes[0].Sinks = []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic-d"}}}
@@ -314,20 +301,20 @@ func TestBothSourcesStartingInOnePassCountSharedRelease(t *testing.T) {
 // Changing the settings of source A after source B's start point held R for A promotes R to
 // delivered so neither the changed source nor switching back files old releases.
 func TestChangedSourceSettingsAfterHeldStartPointFilesNothingOld(t *testing.T) {
-	h := newTwoHFStandIn(t)
+	h := newMultiHFStandIn(t)
 	cfg := initWaitingDestinationWithSourceA(t, h)
 	slices.Reverse(cfg.ReleaseWatch.Routes[0].Sources)
 
 	rel := model("a/r", "text-ranking", 1, apache)
-	h.statusA, h.statusB = http.StatusServiceUnavailable, 0
-	h.modelsB = "[" + rel + "]"
+	h.status["a"], h.status["b"] = http.StatusServiceUnavailable, 0
+	h.models["b"] = "[" + rel + "]"
 	svc, _ := h.service(t, cfg)
 	mustFailPass(t, svc)
 	checkSeenFile(t, cfg, []string{`"started": true`, `"held"`, "hf:a/r"}, nil)
 
 	// Change A's filter (index 1 after reverse), bring A up listing a/r: old held release is not filed.
-	h.statusA = 0
-	h.modelsA = "[" + rel + "," + model("a/0", "text-ranking", 1, apache) + "]"
+	h.status["a"] = 0
+	h.models["a"] = "[" + rel + "," + model("a/0", "text-ranking", 1, apache) + "]"
 	changedA := *cfg.ReleaseWatch.Routes[0].Sources[1].HuggingFace
 	changedA.MaxParameters = 2000
 	cfg.ReleaseWatch.Routes[0].Sources[1].HuggingFace = &changedA
@@ -390,12 +377,12 @@ func checkHeldSaveReloadAndPrune(t *testing.T) {
 }
 
 func checkRemovedDestinationClearsHeld(t *testing.T) {
-	h := newTwoHFStandIn(t)
+	h := newMultiHFStandIn(t)
 	cfg := initWaitingDestinationWithSourceA(t, h)
 	slices.Reverse(cfg.ReleaseWatch.Routes[0].Sources)
 	rel := model("a/r", "text-ranking", 1, apache)
-	h.statusA, h.statusB = http.StatusServiceUnavailable, 0
-	h.modelsB = "[" + rel + "]"
+	h.status["a"], h.status["b"] = http.StatusServiceUnavailable, 0
+	h.models["b"] = "[" + rel + "]"
 	svc, _ := h.service(t, cfg)
 	mustFailPass(t, svc)
 	checkSeenFile(t, cfg, []string{`"held"`}, nil)
@@ -454,17 +441,17 @@ func checkReconcileHeldSources(t *testing.T) {
 }
 
 func checkSeedClearsHeld(t *testing.T) {
-	h := newTwoHFStandIn(t)
+	h := newMultiHFStandIn(t)
 	cfg := initWaitingDestinationWithSourceA(t, h)
 	slices.Reverse(cfg.ReleaseWatch.Routes[0].Sources)
-	h.statusA, h.statusB = http.StatusServiceUnavailable, 0
-	h.modelsB = "[" + model("a/r", "text-ranking", 1, apache) + "]"
+	h.status["a"], h.status["b"] = http.StatusServiceUnavailable, 0
+	h.models["b"] = "[" + model("a/r", "text-ranking", 1, apache) + "]"
 	svc, _ := h.service(t, cfg)
 	mustFailPass(t, svc)
 	checkSeenFile(t, cfg, []string{`"held"`, "hf:a/r"}, nil)
 
-	h.statusA = 0
-	h.modelsA = "[" + model("a/r", "text-ranking", 1, apache) + "," + model("a/0", "text-ranking", 1, apache) + "]"
+	h.status["a"] = 0
+	h.models["a"] = "[" + model("a/r", "text-ranking", 1, apache) + "," + model("a/0", "text-ranking", 1, apache) + "]"
 	seeder, _ := h.service(t, cfg)
 	if err := seeder.Seed(context.Background()); err != nil {
 		t.Fatal(err)
