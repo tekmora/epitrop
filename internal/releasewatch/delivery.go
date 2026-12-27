@@ -98,14 +98,15 @@ func (f sinkFailures) spent(sink openSink) bool {
 	return f.count[sink.key] >= f.limit
 }
 
-// deliverItem delivers the item to every sink of the route that it is open or held-due for and
-// that has failures left. It reports whether it filed anything, also when a sink failed. Each
-// sink that takes the item saves its target in delivered together with any remaining open or
-// same-target sinks on the route; a held destination where no sink takes the item keeps its
-// held entry and leaves pending untouched.
+// deliverItem delivers the item to every due sink of the route that has failures left, and
+// reports whether it filed anything. Each sink that takes the item saves its target in delivered
+// together with any remaining open or same-target sinks on the route; a failed unheld sink enters
+// pending under item's source rule, while a held destination where no sink takes the item keeps
+// its held entry and leaves pending untouched.
 func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRoute, srcKey string, item ReleaseItem, failures sinkFailures) (bool, error) {
-	saved := s.state.Pending(item.ID, route.Name)
-	halfDelivered := len(saved.Sinks) > 0
+	orig := s.state.Pending(item.ID, route.Name)
+	halfDelivered := len(orig.Sinks) > 0
+	saved := orig
 	if halfDelivered && saved.open(item) {
 		var err error
 		saved, err = s.dropRemovedSinks(route, item)
@@ -113,7 +114,7 @@ func (s *Service) deliverItem(ctx context.Context, route config.ReleaseWatchRout
 			return false, err
 		}
 	}
-	open := s.dueSinks(route.Sinks, srcKey, item, halfDelivered, saved)
+	open := s.dueSinks(route.Sinks, srcKey, item, saved, orig)
 	if len(open) == 0 {
 		return false, nil
 	}
@@ -139,7 +140,7 @@ func (s *Service) deliverOpenSinks(ctx context.Context, routeName string, item R
 		}
 		if err != nil {
 			failures.count[open[i].key]++
-			progress.revert(s.state, item.ID, routeName)
+			progress.revert(s.state, item.ID, routeName, item, open[i])
 			failed = joinFailure(failed, err)
 			continue
 		}
@@ -148,8 +149,7 @@ func (s *Service) deliverOpenSinks(ctx context.Context, routeName string, item R
 	return anyFiled, s.saveNewPending(progress.dirty, failed)
 }
 
-// saveNewPending saves a newly created pending record when every unheld sink failed after any
-// earlier save.
+// saveNewPending saves pending changes left dirty by failed unheld sinks after any earlier save.
 func (s *Service) saveNewPending(dirty bool, failed error) error {
 	if !dirty {
 		return failed
@@ -164,7 +164,7 @@ func (s *Service) saveNewPending(dirty bool, failed error) error {
 // the route and tries no sink.
 func (s *Service) onlyDrops(route config.ReleaseWatchRoute, srcKey string, item ReleaseItem) bool {
 	saved := s.state.Pending(item.ID, route.Name)
-	return saved.open(item) && len(s.dueSinks(route.Sinks, srcKey, item, true, saved)) == 0
+	return saved.open(item) && len(s.dueSinks(route.Sinks, srcKey, item, saved, saved)) == 0
 }
 
 // dropRemovedSinks ends the open delivery of the item to each open sink the route no longer has
@@ -214,7 +214,7 @@ func (s *Service) rewriteOpenPending(routeName string, item ReleaseItem, all []o
 func (s *Service) canRetry(route config.ReleaseWatchRoute, srcKey string, item ReleaseItem, failures sinkFailures) bool {
 	saved := s.state.Pending(item.ID, route.Name)
 	pendingOpen := saved.open(item)
-	open := s.dueSinks(route.Sinks, srcKey, item, len(saved.Sinks) > 0, saved)
+	open := s.dueSinks(route.Sinks, srcKey, item, saved, saved)
 	if pendingOpen && len(open) == 0 {
 		return true
 	}
@@ -259,9 +259,7 @@ func (o openSink) answers(key string) bool {
 	return o.alone && !strings.Contains(key, "#") && target == o.target
 }
 
-// openSinks returns the sinks named in missing, or every sink when missing is empty: the item
-// is new then. A sink the route got after a half delivery is not in missing, so it does not get
-// that item.
+// openSinks returns the sinks named in missing, or every sink when missing is empty.
 func openSinks(servers sinkServers, sinks []config.ReleaseWatchSink, missing []string) []openSink {
 	targets := make(map[string]int, len(sinks))
 	for i := 0; i < len(sinks); i++ {

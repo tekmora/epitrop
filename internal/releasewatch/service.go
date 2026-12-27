@@ -299,7 +299,7 @@ func (s *Service) classifyItem(route config.ReleaseWatchRoute, srcKey string, it
 	saved := s.state.Pending(item.ID, route.Name)
 	halfDelivered := len(saved.Sinks) > 0
 	pendingOpen := saved.open(item)
-	open := s.dueSinks(route.Sinks, srcKey, item, halfDelivered, saved)
+	open := s.dueSinks(route.Sinks, srcKey, item, saved, saved)
 	if halfDelivered {
 		if pendingOpen || len(open) > 0 {
 			return itemRetry
@@ -317,7 +317,8 @@ func (s *Service) classifyItem(route config.ReleaseWatchRoute, srcKey string, it
 
 // itemsToDeliver returns the items to deliver and how many of them are new. New items have no
 // pending record on the route and at least one unheld unserved sink; they come before retries
-// and held items so a sink that stays down does not use up the per-source cap of the others.
+// (including open records also due for another destination) and held items so a sink that stays
+// down does not use up the per-source cap of the others.
 func (s *Service) itemsToDeliver(route config.ReleaseWatchRoute, srcKey string, items []ReleaseItem) ([]ReleaseItem, int) {
 	unseen := make([]ReleaseItem, 0, len(items))
 	var half []ReleaseItem

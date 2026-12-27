@@ -131,6 +131,9 @@ func TestDropUsesNoRoomUnderTheCap(t *testing.T) {
 			left := keys[1:]
 			if id == dropped {
 				left = keys[:1]
+				if err := markDelivered(svc.state, id, cfg.ReleaseWatch.Routes[0].Name, sinkKeyTarget(keys[1])); err != nil {
+					t.Fatal(err)
+				}
 			}
 			svc.state.SetPending(id, cfg.ReleaseWatch.Routes[0].Name, pendingDelivery{Sinks: left, Filtered: true})
 		}

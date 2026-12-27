@@ -360,17 +360,19 @@ func checkStrayUnfilteredKey(t *testing.T, withValidUnfiltered bool) {
 
 	sinksJSON := fmt.Sprintf("[%q]", topicFKey)
 	unfilteredJSON := fmt.Sprintf("[%q]", extraKey)
+	deliveredJSON := fmt.Sprintf("[%q,%q]", sinkKeyTarget(topicUKey), sinkKeyTarget(extraKey))
 	if withValidUnfiltered {
 		sinksJSON = fmt.Sprintf("[%q,%q]", topicFKey, topicUKey)
 		unfilteredJSON = fmt.Sprintf("[%q,%q]", topicUKey, extraKey)
+		deliveredJSON = fmt.Sprintf("[%q]", sinkKeyTarget(extraKey))
 	}
 	destParts := make([]string, 0, len(targets))
 	for i := 0; i < len(targets); i++ {
 		destParts = append(destParts, fmt.Sprintf("%q:{\"started\":true}", targets[i]))
 	}
 	raw := fmt.Sprintf(
-		"{\"version\":3,\"seen\":{\"hf:a/r\":\"2026-12-26T00:00:00Z\"},\"destinations\":{%s},\"pending\":{\"hf:a/r\":{\"rt\":{\"sinks\":%s,\"filtered\":true,\"unfiltered\":%s}}}}\n",
-		strings.Join(destParts, ","), sinksJSON, unfilteredJSON,
+		"{\"version\":3,\"seen\":{\"hf:a/r\":\"2026-12-26T00:00:00Z\"},\"delivered\":{\"hf:a/r\":%s},\"destinations\":{%s},\"pending\":{\"hf:a/r\":{\"rt\":{\"sinks\":%s,\"filtered\":true,\"unfiltered\":%s}}}}\n",
+		deliveredJSON, strings.Join(destParts, ","), sinksJSON, unfilteredJSON,
 	)
 	if err := os.WriteFile(filepath.Join(cfg.ReleaseWatch.StateDir, SeenFileName), []byte(raw), 0o600); err != nil {
 		t.Fatal(err)

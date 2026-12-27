@@ -52,6 +52,13 @@ func (p pendingDelivery) keyOpen(key string, item ReleaseItem) bool {
 	return item.Filtered || !p.keyFiltered(key)
 }
 
+func (p pendingDelivery) hasTarget(target string) bool {
+	canon := canonicalTarget(target)
+	return canon != "" && slices.ContainsFunc(p.Sinks, func(key string) bool {
+		return canonicalTarget(sinkKeyTarget(key)) == canon
+	})
+}
+
 func (p pendingDelivery) sinkOpen(o openSink, item ReleaseItem) (matched, open bool) {
 	for i := 0; i < len(p.Sinks); i++ {
 		if !o.answers(p.Sinks[i]) {
@@ -109,32 +116,33 @@ func pendingEqual(a, b pendingDelivery) bool {
 }
 
 // dueSinks returns the sinks of a route to try for item and srcKey: open pending sinks that
-// item may finish, sinks outside that open delivery whose destination holds item.ID for srcKey,
-// and unheld unserved sinks when the route has no open delivery.
-func (s *Service) dueSinks(sinks []config.ReleaseWatchSink, srcKey string, item ReleaseItem, halfDelivered bool, saved pendingDelivery) []openSink {
+// item may finish, and sinks outside that open delivery whose destination is not in the open
+// delivery and either holds item.ID for srcKey or has neither delivered nor held it.
+func (s *Service) dueSinks(sinks []config.ReleaseWatchSink, srcKey string, item ReleaseItem, saved, orig pendingDelivery) []openSink {
 	all := openSinks(s.client.sinkServers(), sinks, nil)
 	s.state.mu.Lock()
 	defer s.state.mu.Unlock()
 	out := make([]openSink, 0, len(all))
 	for i := 0; i < len(all); i++ {
-		if o, ok := s.classifyDueSinkLocked(all[i], srcKey, item, halfDelivered, saved); ok {
+		if o, ok := s.classifyDueSinkLocked(all[i], srcKey, item, saved, orig); ok {
 			out = append(out, o)
 		}
 	}
 	return out
 }
 
-func (s *Service) classifyDueSinkLocked(o openSink, srcKey string, item ReleaseItem, halfDelivered bool, saved pendingDelivery) (openSink, bool) {
-	if halfDelivered {
-		if matched, open := saved.sinkOpen(o, item); matched {
-			return o, open
-		}
+func (s *Service) classifyDueSinkLocked(o openSink, srcKey string, item ReleaseItem, saved, orig pendingDelivery) (openSink, bool) {
+	if matched, open := saved.sinkOpen(o, item); matched {
+		return o, open
+	}
+	if saved.hasTarget(o.target) || orig.hasTarget(o.target) {
+		return openSink{}, false
 	}
 	if s.state.isHeldDueLocked(item.ID, o.target, srcKey) {
 		o.held = true
 		return o, true
 	}
-	if !halfDelivered && s.state.isUnheldDueLocked(item.ID, o.target) {
+	if s.state.isUnheldDueLocked(item.ID, o.target) {
 		return o, true
 	}
 	return openSink{}, false
@@ -156,6 +164,7 @@ type pendingProgress struct {
 	committed      pendingDelivery
 	unheldFallback pendingDelivery
 	heldByTarget   map[string][]string
+	unheldByTarget map[string][]string
 	anyDelivered   bool
 	dirty          bool
 }
@@ -166,6 +175,7 @@ func newPendingProgress(state *State, item ReleaseItem, open []openSink, halfDel
 		p.missing = slices.Clone(saved.Sinks)
 		p.orig = saved
 		p.committed = saved
+		p.unheldByTarget = outsideSinksByTarget(open, saved.Sinks)
 		return p
 	}
 	p.missing = pendingSinkKeys(open)
@@ -185,20 +195,39 @@ func heldSinksByTarget(open []openSink) map[string][]string {
 	return byTarget
 }
 
-func (p pendingProgress) stage(state *State, routeName string, item ReleaseItem, sink openSink) ([]string, pendingDelivery) {
-	rest := withoutKey(p.missing, sink.key)
-	siblings := p.heldByTarget[sink.target]
-	for i := 0; i < len(siblings); i++ {
-		if siblings[i] != sink.key {
-			rest = append(rest, siblings[i])
+func outsideSinksByTarget(open []openSink, savedSinks []string) map[string][]string {
+	byTarget := make(map[string][]string)
+	for i := 0; i < len(open); i++ {
+		if !open[i].held && !slices.ContainsFunc(savedSinks, open[i].answers) {
+			byTarget[open[i].target] = append(byTarget[open[i].target], open[i].key)
 		}
 	}
-	next := buildPendingDelivery(rest, func(key string) bool {
+	return byTarget
+}
+
+func appendOtherKeys(keys, siblings []string, skip string) []string {
+	for i := 0; i < len(siblings); i++ {
+		if siblings[i] != skip {
+			keys = append(keys, siblings[i])
+		}
+	}
+	return keys
+}
+
+func (p pendingProgress) buildPending(keys []string, item ReleaseItem) pendingDelivery {
+	return buildPendingDelivery(keys, func(key string) bool {
 		if slices.Contains(p.orig.Sinks, key) {
 			return p.orig.keyFiltered(key)
 		}
 		return item.Filtered
 	})
+}
+
+func (p pendingProgress) stage(state *State, routeName string, item ReleaseItem, sink openSink) ([]string, pendingDelivery) {
+	rest := withoutKey(p.missing, sink.key)
+	rest = appendOtherKeys(rest, p.heldByTarget[sink.target], sink.key)
+	rest = appendOtherKeys(rest, p.unheldByTarget[sink.target], sink.key)
+	next := p.buildPending(rest, item)
 	state.SetPending(item.ID, routeName, next)
 	return rest, next
 }
@@ -213,9 +242,15 @@ func withoutKey(keys []string, drop string) []string {
 	return out
 }
 
-func (p *pendingProgress) revert(state *State, id, routeName string) {
+func (p *pendingProgress) revert(state *State, id, routeName string, item ReleaseItem, sink openSink) {
 	if !p.anyDelivered && len(p.unheldFallback.Sinks) > 0 {
 		p.committed = p.unheldFallback
+		p.dirty = true
+	}
+	if siblings := p.unheldByTarget[sink.target]; len(siblings) > 0 {
+		p.missing = append(p.missing, siblings...)
+		p.committed = p.buildPending(p.missing, item)
+		delete(p.unheldByTarget, sink.target)
 		p.dirty = true
 	}
 	state.SetPending(id, routeName, p.committed)
@@ -226,6 +261,7 @@ func (p *pendingProgress) commit(target string, rest []string, next pendingDeliv
 	p.anyDelivered = true
 	p.missing, p.committed = rest, next
 	delete(p.heldByTarget, target)
+	delete(p.unheldByTarget, target)
 }
 
 func (s *State) loadHeldLocked(raw map[string]map[string][]string) {

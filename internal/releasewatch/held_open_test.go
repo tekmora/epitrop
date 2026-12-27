@@ -227,9 +227,10 @@ func checkHeldDownPerSourceCap(t *testing.T, topic1Down bool) {
 	}
 }
 
-// A sink added to a route after an open delivery, without a held entry for the source, still
-// does not receive that release while a sink on the route with a held entry does.
-func TestSinkAddedAfterOpenDeliveryWithoutHeldEntryGetsNothing(t *testing.T) {
+// A sink added to a route after an open delivery receives the release once when its destination
+// was already started without a delivered or held entry for it, whereas a new destination whose
+// first complete poll still lists the release records it at that start point without filing.
+func TestSinkAddedAfterOpenDeliveryGetsReleaseOnlyWithoutStartPoint(t *testing.T) {
 	h := newMultiHFStandIn(t)
 	srcA, srcB, srcC := threeSharedSources()
 	cfg := initStartedAndHeldRoute(t, h, srcA, srcB, false)
@@ -261,12 +262,13 @@ func TestSinkAddedAfterOpenDeliveryWithoutHeldEntryGetsNothing(t *testing.T) {
 	reloaded, _ := h.service(t, cfg)
 	mustFailPass(t, reloaded)
 	assertPushCounts(t, h, "while topic-1 down", 0, 1)
-	if h.tries["/topic-extra"] != 0 || h.tries["/topic-new"] != 0 {
-		t.Fatalf("tries to added sinks without held entry = extra:%d new:%d, want 0 and 0", h.tries["/topic-extra"], h.tries["/topic-new"])
+	if len(h.pushed["/topic-extra"]) != 1 || h.tries["/topic-new"] != 0 {
+		t.Fatalf("added sinks while topic-1 down = extra:%d new:%d, want 1 and 0", len(h.pushed["/topic-extra"]), h.tries["/topic-new"])
 	}
 
 	h.downSinks["/topic-1"] = false
 	h.models["b"] = "[]"
+	clear(h.tries)
 	done, _ := h.service(t, cfg)
 	mustPass(t, done)
 	assertPushCounts(t, h, "after topic-1 recovery", 1, 1)
