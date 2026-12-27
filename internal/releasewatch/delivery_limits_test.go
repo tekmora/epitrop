@@ -2,10 +2,13 @@ package releasewatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -137,6 +140,23 @@ func TestSpentSinkIsSkippedInARetry(t *testing.T) {
 	}
 	if state := seenFile(t, cfg); strings.Contains(state, `"pending"`) {
 		t.Errorf("state = %s, want nothing pending", state)
+	}
+}
+
+// An item whose only sink has no failures left is not tried, so its record is not saved.
+func TestSpentSinksSaveNothing(t *testing.T) {
+	cfg := hubConfig(t, rerankSource())
+	pushSinks(cfg, "a")
+	svc, _ := hubService(t, &fakeHub{}, cfg)
+	item := ReleaseItem{ID: "hf:a/m"}
+	svc.state.MarkSeen(item.ID)
+	route := cfg.ReleaseWatch.Routes[0]
+	filed, err := svc.deliverItem(context.Background(), route, sourceKey(route.Sources[0]), item, sinkFailures{count: map[string]int{}, limit: 0})
+	if filed || err != nil {
+		t.Fatalf("deliverItem = %t, %v, want false, nil", filed, err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.ReleaseWatch.StateDir, SeenFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Stat(seen-set file) = %v, want no file", err)
 	}
 }
 

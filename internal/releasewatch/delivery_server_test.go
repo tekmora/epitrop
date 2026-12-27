@@ -48,7 +48,7 @@ func TestOpenDeliveryStaysWithItsServer(t *testing.T) {
 			if line := "dropped the open delivery of hf:a/m to " + kind + ":"; strings.Count(stdout.String(), line) != 1 {
 				t.Errorf("log = %s, want one line with %q", stdout, line)
 			}
-			checkSeenFile(t, cfg, []string{"hf:a/m", `"version": 1`}, []string{`"pending"`})
+			checkSeenFile(t, cfg, []string{"hf:a/m", `"version": 3`}, []string{`"pending"`})
 		})
 	}
 }

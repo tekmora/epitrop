@@ -35,8 +35,8 @@ func TestLoadStateRefusesOtherVersions(t *testing.T) {
 		body string
 		want string
 	}{
-		{"newer", `{"version":3,"seen":{}}`, "has version 3, want 1 or 2"},
-		{"missing", `{"seen":{}}`, "has version 0, want 1 or 2"},
+		{"newer", `{"version":4,"seen":{}}`, "has version 4, want 1, 2 or 3"},
+		{"missing", `{"seen":{}}`, "has version 0, want 1, 2 or 3"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

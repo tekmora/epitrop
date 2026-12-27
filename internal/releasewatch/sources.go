@@ -13,6 +13,19 @@ import (
 
 const maxSourceResponseBytes = 1024 * 1024
 
+// unmarshalJSONList decodes a JSON array and refuses a JSON null, which json.Unmarshal leaves
+// nil without an error while an empty array decodes to a non-nil slice.
+func unmarshalJSONList[T any](body []byte, what, name string) ([]T, error) {
+	var list []T
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("parse %s JSON for %s: %w", what, name, err)
+	}
+	if list == nil {
+		return nil, fmt.Errorf("%s for %s: the answer is not a list", what, name)
+	}
+	return list, nil
+}
+
 func FetchSource(ctx context.Context, client *Client, src config.ReleaseWatchSource) ([]ReleaseItem, error) {
 	if src.GitHub != "" {
 		return fetchGitHubSource(ctx, client, src.GitHub)
@@ -42,9 +55,9 @@ func fetchGitHubSource(ctx context.Context, client *Client, repo string) ([]Rele
 		return nil, fmt.Errorf("github releases for %s returned HTTP %d", repo, status)
 	}
 
-	var rawReleases []GitHubReleasePayload
-	if err = json.Unmarshal(body, &rawReleases); err != nil {
-		return nil, fmt.Errorf("parse github releases JSON for %s: %w", repo, err)
+	rawReleases, err := unmarshalJSONList[GitHubReleasePayload](body, "github releases", repo)
+	if err != nil {
+		return nil, err
 	}
 	if len(rawReleases) == 0 {
 		return fetchGitHubTags(ctx, client, repo)
@@ -89,9 +102,9 @@ func fetchGitHubTags(ctx context.Context, client *Client, repo string) ([]Releas
 		return nil, fmt.Errorf("github tags for %s returned HTTP %d", repo, status)
 	}
 
-	var rawTags []GitHubTagPayload
-	if err = json.Unmarshal(body, &rawTags); err != nil {
-		return nil, fmt.Errorf("parse github tags JSON for %s: %w", repo, err)
+	rawTags, err := unmarshalJSONList[GitHubTagPayload](body, "github tags", repo)
+	if err != nil {
+		return nil, err
 	}
 
 	items := make([]ReleaseItem, 0, len(rawTags))
@@ -125,9 +138,9 @@ func fetchHuggingFaceSource(ctx context.Context, client *Client, org string) ([]
 		return nil, fmt.Errorf("huggingface models for %s returned HTTP %d", org, status)
 	}
 
-	var rawModels []HuggingFaceModelPayload
-	if err = json.Unmarshal(body, &rawModels); err != nil {
-		return nil, fmt.Errorf("parse huggingface models JSON for %s: %w", org, err)
+	rawModels, err := unmarshalJSONList[HuggingFaceModelPayload](body, "huggingface models", org)
+	if err != nil {
+		return nil, err
 	}
 
 	items := make([]ReleaseItem, 0, len(rawModels))

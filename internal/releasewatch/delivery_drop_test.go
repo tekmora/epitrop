@@ -36,7 +36,7 @@ func TestCorrectedSinkLogsWhatItDrops(t *testing.T) {
 	if len(hub.issues) != 0 {
 		t.Errorf("%d issues, want none for the dropped deliveries", len(hub.issues))
 	}
-	checkSeenFile(t, cfg, []string{"hf:a/1", `"version": 1`}, []string{`"pending"`})
+	checkSeenFile(t, cfg, []string{"hf:a/1", `"version": 3`}, []string{`"pending"`})
 	stdout.Reset()
 	mustPass(t, svc)
 	if strings.Contains(stdout.String(), "dropped") {
@@ -131,6 +131,9 @@ func TestDropUsesNoRoomUnderTheCap(t *testing.T) {
 			left := keys[1:]
 			if id == dropped {
 				left = keys[:1]
+				if err := markDelivered(svc.state, id, cfg.ReleaseWatch.Routes[0].Name, sinkKeyTarget(keys[1])); err != nil {
+					t.Fatal(err)
+				}
 			}
 			svc.state.SetPending(id, cfg.ReleaseWatch.Routes[0].Name, pendingDelivery{Sinks: left, Filtered: true})
 		}
@@ -188,18 +191,36 @@ func TestRemovedSinkLeavesTheOtherOpen(t *testing.T) {
 	}
 }
 
-// A drop that cannot be saved fails the delivery instead of passing without a trace.
+// A drop that cannot be saved fails the pass: in saveAgain when the destination left every
+// route, and in the route's delivery when another route still keeps the destination.
 func TestUnsavedDropFailsThePass(t *testing.T) {
-	cfg := hubConfig(t, rerankSource())
-	twoSinks(cfg, false)
-	hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]", failPushes: true}
-	svc, _ := hubService(t, hub, cfg)
-	mustFailPass(t, svc)
-	cfg.ReleaseWatch.Routes[0].Sinks = cfg.ReleaseWatch.Routes[0].Sinks[:1]
-	svc, _ = hubService(t, hub, cfg)
-	svc.state.stateDir = unwritableDir(t)
-	if err := svc.RunPass(context.Background()); !strings.Contains(fmt.Sprint(err), "delivery:hf:a/m") {
-		t.Errorf("RunPass = %v, want the failed save", err)
+	for _, tc := range []struct {
+		name     string
+		keepDest bool
+		wantErr  string
+	}{
+		{"destination_removed", false, "seen-set"},
+		{"route_sink_removed", true, "delivery:hf:a/m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := hubConfig(t, rerankSource())
+			twoSinks(cfg, false)
+			hub := &fakeHub{models: "[" + model("a/m", "text-ranking", 1, apache) + "]", failPushes: true}
+			svc, _ := hubService(t, hub, cfg)
+			mustFailPass(t, svc)
+			cfg.ReleaseWatch.Routes[0].Sinks = cfg.ReleaseWatch.Routes[0].Sinks[:1]
+			if tc.keepDest {
+				cfg.ReleaseWatch.Routes = append(cfg.ReleaseWatch.Routes, config.ReleaseWatchRoute{
+					Name: "keep", Sources: cfg.ReleaseWatch.Routes[0].Sources,
+					Sinks: []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic"}}},
+				})
+			}
+			svc, _ = hubService(t, hub, cfg)
+			svc.state.stateDir = unwritableDir(t)
+			if err := svc.RunPass(context.Background()); !strings.Contains(fmt.Sprint(err), tc.wantErr) {
+				t.Errorf("RunPass = %v, want %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -225,9 +246,9 @@ func TestExistingIssueReportsAFailedSave(t *testing.T) {
 	hub := &fakeHub{listed: `[{"number":1,"body":"<!-- release-watch: hf:a/m -->"}]`}
 	svc, _ := hubService(t, hub, cfg)
 	svc.state.stateDir = unwritableDir(t)
-	filed, err := DeliverGitHubIssue(context.Background(), svc.client, svc.state, &config.GitHubIssueSink{Repo: "owner/consumer"}, ReleaseItem{ID: "hf:a/m"})
+	filed, err := deliverGitHubIssue(context.Background(), svc.client, svc.state, "rt", &config.GitHubIssueSink{Repo: "owner/consumer"}, ReleaseItem{ID: "hf:a/m"})
 	if filed || !errors.Is(err, errUnsaved) {
-		t.Errorf("DeliverGitHubIssue = %t, %v, want false and the failed save", filed, err)
+		t.Errorf("deliverGitHubIssue = %t, %v, want false and the failed save", filed, err)
 	}
 }
 
@@ -267,4 +288,42 @@ func TestUnreadablePollTimeIsDue(t *testing.T) {
 	if !state.PollDue("bad", time.Hour, now.Add(time.Minute)) || state.PollDue("good", time.Hour, now.Add(time.Minute)) {
 		t.Error("want the unreadable poll time due and the readable one not")
 	}
+}
+
+// Removing a failed sink from a route while its destination stays configured on the route still
+// ends and logs the open delivery on the next poll without deferring or keeping the source due.
+func TestRemovedSecondSinkOfSameDestinationDropsOpenDelivery(t *testing.T) {
+	h := newMultiHFStandIn(t)
+	srcA, _, _ := threeSharedSources()
+	srcA.HuggingFace.IntervalHours = 24
+	cfg := config.Default()
+	cfg.ReleaseWatch = config.ReleaseWatchConfig{
+		StateDir: t.TempDir(), RateLimitFloor: 100, MaxActionsPerRun: 12, PerSourceCap: 1,
+		Routes: []config.ReleaseWatchRoute{{
+			Name:    "rt",
+			Sources: []config.ReleaseWatchSource{srcA},
+			Sinks: []config.ReleaseWatchSink{
+				{Ntfy: &config.NtfySink{Topic: "topic-same", Priority: 3}},
+				{Ntfy: &config.NtfySink{Topic: "topic-same", Priority: 5}},
+			},
+		}},
+	}
+	h.models["a"] = "[" + model("a/1", "text-ranking", 1, apache) + "]"
+	h.downSinks["/topic-same@5"] = true
+
+	svc, _ := h.service(t, cfg)
+	droppedKey := openSinks(svc.client.sinkServers(), cfg.ReleaseWatch.Routes[0].Sinks, nil)[1].key
+	mustFailPass(t, svc)
+	checkSeenFile(t, cfg, []string{`"pending"`}, []string{`"polled"`})
+
+	cfg.ReleaseWatch.Routes[0].Sinks = cfg.ReleaseWatch.Routes[0].Sinks[:1]
+	h.downSinks["/topic-same@5"] = false
+	reloaded, stdout := h.service(t, cfg)
+	mustPass(t, reloaded)
+
+	wantDrop := fmt.Sprintf("release-watch: dropped the open delivery of hf:a/1 to %s: route rt no longer has that sink\n", droppedKey)
+	if strings.Count(stdout.String(), wantDrop) != 1 || strings.Contains(stdout.String(), "release-watch: deferred ") {
+		t.Fatalf("log = %s, want one %q and no deferral", stdout, wantDrop)
+	}
+	checkSeenFile(t, cfg, []string{`"polled"`}, []string{`"pending"`})
 }

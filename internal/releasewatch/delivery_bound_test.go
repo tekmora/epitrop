@@ -101,6 +101,8 @@ func TestSeedEndsOpenDeliveriesOfEveryRoute(t *testing.T) {
 	other.Name = "other"
 	seeding.ReleaseWatch.Routes = []config.ReleaseWatchRoute{other}
 	svc, log := hubService(t, hub, seeding)
+	// Use the same ntfy server so the destinations stay configured.
+	topicServer(t, hub, svc, nil)
 	missed := svc.state.Pending("hf:a/m", cfg.ReleaseWatch.Routes[0].Name).Sinks
 	if len(missed) != 1 {
 		t.Fatalf("open sinks = %v, want the one that failed", missed)
@@ -118,7 +120,7 @@ func TestSeedEndsOpenDeliveriesOfEveryRoute(t *testing.T) {
 	if len(tries) != 0 {
 		t.Errorf("deliveries = %v, want none after the seed", tries)
 	}
-	checkSeenFile(t, cfg, []string{`"version": 1`}, []string{`"pending"`})
+	checkSeenFile(t, cfg, []string{`"version": 3`}, []string{`"pending"`})
 }
 
 // Two sinks of one repository that differ in their label can change places while one of them

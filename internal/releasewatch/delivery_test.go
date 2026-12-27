@@ -59,15 +59,15 @@ func checkFailedSinkRetry(t *testing.T, ntfyFirst, restart bool) {
 	if err := svc.RunPass(context.Background()); err == nil || !strings.Contains(err.Error(), "delivery:hf:a/m") {
 		t.Fatalf("RunPass = %v, want the failed delivery", err)
 	}
-	// A binary that would drop the open delivery refuses version 2.
-	checkSeenFile(t, cfg, []string{`"pending"`, `"version": 2`}, []string{`"polled"`, "ntfy:topic"})
+	// Older binaries refuse version 3 rather than dropping pending or destination records.
+	checkSeenFile(t, cfg, []string{`"pending"`, `"version": 3`}, []string{`"polled"`, "ntfy:topic"})
 
 	hub.failPushes, hub.failIssues = false, false
 	if restart {
 		svc, _ = hubService(t, hub, cfg)
 	}
 	mustPass(t, svc)
-	checkSeenFile(t, cfg, []string{`"polled"`, `"version": 1`}, []string{`"pending"`})
+	checkSeenFile(t, cfg, []string{`"polled"`, `"version": 3`}, []string{`"pending"`})
 	mustPass(t, svc)
 	if len(hub.issues) != 1 || len(hub.pushes) != 1 || len(hub.queries) != 2 {
 		t.Errorf("%d issues, %d pushes, %d polls, want 1, 1 and 2", len(hub.issues), len(hub.pushes), len(hub.queries))
@@ -122,7 +122,7 @@ func TestReusedRouteNameDoesNotAdoptAnOpenDelivery(t *testing.T) {
 	if len(hub.pushes) != 0 {
 		t.Errorf("pushes = %q, want none for the new sink", hub.pushes)
 	}
-	checkSeenFile(t, cfg, []string{"hf:a/m", `"version": 1`}, []string{`"pending"`})
+	checkSeenFile(t, cfg, []string{"hf:a/m", `"version": 3`}, []string{`"pending"`})
 }
 
 // An organization source that lists the same model does not finish the delivery of a filtered

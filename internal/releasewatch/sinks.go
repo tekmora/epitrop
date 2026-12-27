@@ -35,7 +35,8 @@ func wrapMissingTokenError(err error, repo string, token string) error {
 	return err
 }
 
-func DeliverGitHubIssue(ctx context.Context, client *Client, state *State, sink *config.GitHubIssueSink, item ReleaseItem) (bool, error) {
+func deliverGitHubIssue(ctx context.Context, client *Client, state *State, routeName string, sink *config.GitHubIssueSink, item ReleaseItem) (bool, error) {
+	target := client.sinkServers().target(config.ReleaseWatchSink{GitHubIssue: sink})
 	marker := issueMarker(item.ID)
 	firstLabel := ""
 	if len(sink.Labels) > 0 {
@@ -46,7 +47,7 @@ func DeliverGitHubIssue(ctx context.Context, client *Client, state *State, sink 
 		return false, wrapMissingTokenError(err, sink.Repo, client.GitHubToken())
 	}
 	if found {
-		if err = markDelivered(state, item.ID); err != nil {
+		if err = markDelivered(state, item.ID, routeName, target); err != nil {
 			return false, err
 		}
 		client.Logf("release-watch: already filed %s in %s\n", item.ID, sink.Repo)
@@ -71,7 +72,7 @@ func DeliverGitHubIssue(ctx context.Context, client *Client, state *State, sink 
 		return false, err
 	}
 
-	if err = markDelivered(state, item.ID); err != nil {
+	if err = markDelivered(state, item.ID, routeName, target); err != nil {
 		return true, err
 	}
 	client.Logf("release-watch: filed %s#%d for %s\n", sink.Repo, num, item.ID)
@@ -153,7 +154,8 @@ func createGitHubIssue(ctx context.Context, client *Client, repo string, payload
 	return resp.Number, nil
 }
 
-func DeliverNtfy(ctx context.Context, client *Client, state *State, sink *config.NtfySink, item ReleaseItem) (bool, error) {
+func deliverNtfy(ctx context.Context, client *Client, state *State, routeName string, sink *config.NtfySink, item ReleaseItem) (bool, error) {
+	target := client.sinkServers().target(config.ReleaseWatchSink{Ntfy: sink})
 	url := fmt.Sprintf("%s/%s", client.NtfyBaseURL(), sink.Topic)
 	title := fmt.Sprintf("Upstream release: %s %s", item.SourceName, item.TagOrModel)
 	content := title + "\n\n" + item.URL
@@ -178,7 +180,7 @@ func DeliverNtfy(ctx context.Context, client *Client, state *State, sink *config
 		return false, fmt.Errorf("ntfy post to %s returned HTTP %d", sink.Topic, status)
 	}
 
-	if err = markDelivered(state, item.ID); err != nil {
+	if err = markDelivered(state, item.ID, routeName, target); err != nil {
 		return true, err
 	}
 	return true, nil

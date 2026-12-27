@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -104,6 +105,7 @@ type passTally struct {
 // throttle belongs to one pass: a later pass asks GitHub again.
 func (s *Service) RunPass(ctx context.Context) error {
 	s.client.ResetThrottle()
+	s.syncDestinations()
 	tally := passTally{start: time.Now()}
 	maxActions := s.cfg.ReleaseWatch.MaxActionsPerRun
 	if maxActions <= 0 {
@@ -137,7 +139,9 @@ func (s *Service) saveAgain(tally *passTally) {
 	}
 	if err := s.state.Save(); err != nil {
 		s.client.Logf("release-watch: save seen-set failed: %v\n", err)
-		tally.failed = append(tally.failed, "seen-set")
+		if !slices.Contains(tally.failed, "seen-set") {
+			tally.failed = append(tally.failed, "seen-set")
+		}
 	}
 }
 
@@ -155,7 +159,7 @@ func (s *Service) logPassSummary(tally passTally, throttled bool) {
 
 func (s *Service) processRoute(ctx context.Context, route config.ReleaseWatchRoute, tally *passTally, maxActions int) error {
 	for i := 0; i < len(route.Sources); i++ {
-		if !s.pollDue(route.Name, route.Sources[i], tally.start) {
+		if !s.pollDue(route, route.Sources[i], tally.start) {
 			tally.notDue++
 			continue
 		}
@@ -181,8 +185,13 @@ func (s *Service) processSource(ctx context.Context, route config.ReleaseWatchRo
 		tally.failed = append(tally.failed, sourceID)
 		return nil
 	}
+	if err = s.startDestinations(route, src, items); err != nil {
+		s.client.Logf("release-watch: save seen-set failed: %v\n", err)
+		tally.failed = append(tally.failed, "seen-set")
+		return nil
+	}
 	open := tally.deferred + len(tally.failed)
-	if err = s.processSourceItems(ctx, route, items, tally, maxActions); err != nil {
+	if err = s.processSourceItems(ctx, route, sourceKey(src), items, tally, maxActions); err != nil {
 		return err
 	}
 	// A deferred or failed item is tried on the next pass, so its source stays due.
@@ -197,13 +206,17 @@ func (s *Service) processSource(ctx context.Context, route config.ReleaseWatchRo
 }
 
 // pollDue reports whether the source is to be polled on this pass. A source without an
-// interval always is, and so is one whose key cannot be built.
-func (s *Service) pollDue(routeName string, src config.ReleaseWatchSource, now time.Time) bool {
+// interval, one whose route has a destination waiting for a start point from it, or one whose
+// key cannot be built always is.
+func (s *Service) pollDue(route config.ReleaseWatchRoute, src config.ReleaseWatchSource, now time.Time) bool {
+	if s.needsStartPoint(route, src) {
+		return true
+	}
 	interval := pollInterval(src)
 	if interval <= 0 {
 		return true
 	}
-	key, err := pollKey(routeName, src)
+	key, err := pollKey(route.Name, src)
 	return err != nil || s.state.PollDue(key, interval, now)
 }
 
@@ -219,8 +232,8 @@ func (s *Service) recordPoll(routeName string, src config.ReleaseWatchSource, no
 	return s.state.RecordPoll(key, now)
 }
 
-func (s *Service) processSourceItems(ctx context.Context, route config.ReleaseWatchRoute, items []ReleaseItem, tally *passTally, maxActions int) error {
-	todo, unseen := s.itemsToDeliver(route.Name, items)
+func (s *Service) processSourceItems(ctx context.Context, route config.ReleaseWatchRoute, srcKey string, items []ReleaseItem, tally *passTally, maxActions int) error {
+	todo, unseen := s.itemsToDeliver(route, srcKey, items)
 	tally.newItems += unseen
 	perCap := s.perSourceCap()
 	used := 0
@@ -228,13 +241,13 @@ func (s *Service) processSourceItems(ctx context.Context, route config.ReleaseWa
 	for i := 0; i < len(todo); i++ {
 		item := todo[i]
 		isNew := i < unseen
-		if used >= perCap || tally.filed >= maxActions || (!isNew && !s.canRetry(route, item, failures)) {
+		if used >= perCap || tally.filed >= maxActions || (!isNew && !s.canRetry(route, srcKey, item, failures)) {
 			s.client.Logf("release-watch: deferred %s (cap)\n", item.ID)
 			tally.deferred++
 			continue
 		}
-		drops := s.onlyDrops(route, item.ID)
-		filed, err := s.deliverItem(ctx, route, item, failures)
+		drops := s.onlyDrops(route, srcKey, item)
+		filed, err := s.deliverItem(ctx, route, srcKey, item, failures)
 		if isNew || filed || usesRoom(drops, err) {
 			used++
 		}
@@ -274,18 +287,46 @@ func (s *Service) perSourceCap() int {
 	return config.DefaultPerSourceCap
 }
 
-// itemsToDeliver returns the items to deliver and how many of them are new. New items come
-// first, so a sink that stays down does not use up the per-source cap of the others; then
-// the items only some sinks of the route have. Each group runs from the end of the list to its
-// start: oldest first, or most trending first for a source in that order.
-func (s *Service) itemsToDeliver(routeName string, items []ReleaseItem) ([]ReleaseItem, int) {
+type itemKind uint8
+
+const (
+	itemSkip itemKind = iota
+	itemNew
+	itemRetry
+)
+
+func (s *Service) classifyItem(route config.ReleaseWatchRoute, srcKey string, item ReleaseItem) itemKind {
+	saved := s.state.Pending(item.ID, route.Name)
+	halfDelivered := len(saved.Sinks) > 0
+	pendingOpen := saved.open(item)
+	open := s.dueSinks(route.Sinks, srcKey, item, saved, saved)
+	if halfDelivered {
+		if pendingOpen || len(open) > 0 {
+			return itemRetry
+		}
+		return itemSkip
+	}
+	if slices.ContainsFunc(open, func(o openSink) bool { return !o.held }) {
+		return itemNew
+	}
+	if len(open) > 0 {
+		return itemRetry
+	}
+	return itemSkip
+}
+
+// itemsToDeliver returns the items to deliver and how many of them are new. New items have no
+// pending record on the route and at least one unheld unserved sink; they come before retries
+// (including open records also due for another destination) and held items so a sink that stays
+// down does not use up the per-source cap of the others.
+func (s *Service) itemsToDeliver(route config.ReleaseWatchRoute, srcKey string, items []ReleaseItem) ([]ReleaseItem, int) {
 	unseen := make([]ReleaseItem, 0, len(items))
 	var half []ReleaseItem
 	for i := len(items) - 1; i >= 0; i-- {
-		switch {
-		case !s.state.Has(items[i].ID):
+		switch s.classifyItem(route, srcKey, items[i]) {
+		case itemNew:
 			unseen = append(unseen, items[i])
-		case s.state.Pending(items[i].ID, routeName).open(items[i]):
+		case itemRetry:
 			half = append(half, items[i])
 		}
 	}
@@ -293,6 +334,7 @@ func (s *Service) itemsToDeliver(routeName string, items []ReleaseItem) ([]Relea
 }
 
 func (s *Service) Seed(ctx context.Context) error {
+	s.syncDestinations()
 	var failedSources []string
 	start := time.Now()
 	for r := 0; r < len(s.cfg.ReleaseWatch.Routes); r++ {
@@ -318,8 +360,8 @@ func (s *Service) Seed(ctx context.Context) error {
 	return nil
 }
 
-// seedSource marks everything the source lists now as seen and ends its open deliveries, also
-// those another route has. The sinks that miss a release for it get a line in the log.
+// seedSource marks everything the source lists now as delivered to every configured
+// destination, counts as the start point of the source for each, and ends its open deliveries.
 func (s *Service) seedSource(ctx context.Context, src config.ReleaseWatchSource) error {
 	items, err := FetchSource(ctx, s.client, src)
 	if err != nil {
@@ -334,6 +376,7 @@ func (s *Service) seedSource(ctx context.Context, src config.ReleaseWatchSource)
 			s.client.Logf("release-watch: seeded %s\n", items[j].ID)
 		}
 	}
+	s.seedSourceStartPoint(src, items)
 	return nil
 }
 

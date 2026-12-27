@@ -165,13 +165,9 @@ func fetchFilteredModels(ctx context.Context, client *Client, src *config.Huggin
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("huggingface models for %s returned HTTP %d", name, status)
 	}
-	var models []filteredModelPayload
-	if err = json.Unmarshal(body, &models); err != nil {
-		return nil, fmt.Errorf("parse huggingface models JSON for %s: %w", name, err)
-	}
-	if models == nil {
-		// A JSON null; an empty list is a list without models.
-		return nil, fmt.Errorf("huggingface models for %s: the answer is not a list", name)
+	models, err := unmarshalJSONList[filteredModelPayload](body, "huggingface models", name)
+	if err != nil {
+		return nil, err
 	}
 
 	var tally filterTally
