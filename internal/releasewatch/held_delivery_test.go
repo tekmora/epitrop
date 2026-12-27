@@ -3,6 +3,7 @@ package releasewatch
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -408,5 +409,56 @@ func TestFirstStartedSourceDecidesAboutOneSidedReleases(t *testing.T) {
 	}
 	if len(h.pushed["/topic-d"]) != 1 || !strings.Contains(h.pushed["/topic-d"][0], "a/r") {
 		t.Fatalf("deliveries once both list both = %v, want [a/r] once", h.pushed["/topic-d"])
+	}
+}
+
+// A release held for an earlier source is not sent while only a later source lists it. Taking
+// the target out of delivered or held by hand makes the release new for that destination.
+func TestTargetRemovedFromTheFileGetsTheReleaseAgain(t *testing.T) {
+	for _, tc := range []struct{ block, release string }{
+		{"", ""}, {"delivered", "a/0"}, {"held", "b/0"},
+	} {
+		t.Run("edited block "+tc.block, func(t *testing.T) {
+			h := newMultiHFStandIn(t)
+			srcA, srcB, _ := threeSharedSources()
+			cfg := initTargetWithFirstSource(t, h, []config.ReleaseWatchSource{srcA, srcB})
+			h.models["b"] = "[" + model("b/0", "text-ranking", 1, apache) + "]"
+			starting, _ := h.service(t, cfg)
+			mustPass(t, starting)
+			want := 0
+			if tc.block != "" {
+				want = 1
+				removeTargetInFile(t, cfg, tc.block, "hf:"+tc.release)
+			}
+			for range 2 {
+				svc, _ := h.service(t, cfg)
+				mustPass(t, svc)
+			}
+			got := h.pushed["/topic-d"]
+			if len(got) != want || (want == 1 && !strings.Contains(got[0], tc.release)) {
+				t.Fatalf("deliveries = %v, want %d of %q", got, want, tc.release)
+			}
+		})
+	}
+}
+
+// removeTargetInFile takes the only target of a release out of a block of the seen-set file.
+func removeTargetInFile(t *testing.T, cfg config.Config, block, id string) {
+	t.Helper()
+	var file map[string]any
+	if err := json.Unmarshal([]byte(seenFile(t, cfg)), &file); err != nil {
+		t.Fatal(err)
+	}
+	entries, ok := file[block].(map[string]any)
+	if !ok || entries[id] == nil {
+		t.Fatalf("seen-set block %s = %v, want an entry for %s", block, file[block], id)
+	}
+	delete(entries, id)
+	data, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(cfg.ReleaseWatch.StateDir, SeenFileName), data, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
