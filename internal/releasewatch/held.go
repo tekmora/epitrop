@@ -44,31 +44,97 @@ func (s *State) isHeldDueLocked(id, target, srcKey string) bool {
 	return ok
 }
 
-// dueSinks returns the sinks of a route to try for id and srcKey: open pending sinks when item
-// may finish the open delivery, sinks outside that open delivery whose destination holds id for
-// srcKey, and unheld unserved sinks when the route has no open delivery.
-func (s *Service) dueSinks(sinks []config.ReleaseWatchSink, id, srcKey string, halfDelivered, pendingOpen bool, pendingKeys []string) []openSink {
+func (p pendingDelivery) keyFiltered(key string) bool {
+	return p.Filtered && !slices.Contains(p.Unfiltered, key)
+}
+
+func (p pendingDelivery) keyOpen(key string, item ReleaseItem) bool {
+	return item.Filtered || !p.keyFiltered(key)
+}
+
+func (p pendingDelivery) sinkOpen(o openSink, item ReleaseItem) (matched, open bool) {
+	for i := 0; i < len(p.Sinks); i++ {
+		if !o.answers(p.Sinks[i]) {
+			continue
+		}
+		if !matched {
+			matched, open = true, true
+		}
+		if !p.keyOpen(p.Sinks[i], item) {
+			open = false
+		}
+	}
+	return matched, open
+}
+
+func (p pendingDelivery) withSinks(sinks []string) pendingDelivery {
+	return buildPendingDelivery(sinks, p.keyFiltered)
+}
+
+func buildPendingDelivery(sinks []string, isFiltered func(string) bool) pendingDelivery {
+	if len(sinks) == 0 {
+		return pendingDelivery{}
+	}
+	var clean, unfiltered []string
+	hasFiltered := false
+	for i := 0; i < len(sinks); i++ {
+		key := sinks[i]
+		if key == "" || slices.Contains(clean, key) {
+			continue
+		}
+		clean = append(clean, key)
+		if isFiltered(key) {
+			hasFiltered = true
+		} else {
+			unfiltered = append(unfiltered, key)
+		}
+	}
+	if len(clean) == 0 {
+		return pendingDelivery{}
+	}
+	if !hasFiltered {
+		return pendingDelivery{Sinks: clean}
+	}
+	return pendingDelivery{Sinks: clean, Filtered: true, Unfiltered: unfiltered}
+}
+
+func normalizePending(left pendingDelivery) pendingDelivery {
+	return buildPendingDelivery(left.Sinks, left.keyFiltered)
+}
+
+func pendingEqual(a, b pendingDelivery) bool {
+	return a.Filtered == b.Filtered &&
+		slices.Equal(a.Sinks, b.Sinks) &&
+		slices.Equal(a.Unfiltered, b.Unfiltered)
+}
+
+// dueSinks returns the sinks of a route to try for item and srcKey: open pending sinks that
+// item may finish, sinks outside that open delivery whose destination holds item.ID for srcKey,
+// and unheld unserved sinks when the route has no open delivery.
+func (s *Service) dueSinks(sinks []config.ReleaseWatchSink, srcKey string, item ReleaseItem, halfDelivered bool, saved pendingDelivery) []openSink {
 	all := openSinks(s.client.sinkServers(), sinks, nil)
 	s.state.mu.Lock()
 	defer s.state.mu.Unlock()
 	out := make([]openSink, 0, len(all))
 	for i := 0; i < len(all); i++ {
-		if o, ok := s.classifyDueSinkLocked(all[i], id, srcKey, halfDelivered, pendingOpen, pendingKeys); ok {
+		if o, ok := s.classifyDueSinkLocked(all[i], srcKey, item, halfDelivered, saved); ok {
 			out = append(out, o)
 		}
 	}
 	return out
 }
 
-func (s *Service) classifyDueSinkLocked(o openSink, id, srcKey string, halfDelivered, pendingOpen bool, pendingKeys []string) (openSink, bool) {
-	if halfDelivered && slices.ContainsFunc(pendingKeys, o.answers) {
-		return o, pendingOpen
+func (s *Service) classifyDueSinkLocked(o openSink, srcKey string, item ReleaseItem, halfDelivered bool, saved pendingDelivery) (openSink, bool) {
+	if halfDelivered {
+		if matched, open := saved.sinkOpen(o, item); matched {
+			return o, open
+		}
 	}
-	if s.state.isHeldDueLocked(id, o.target, srcKey) {
+	if s.state.isHeldDueLocked(item.ID, o.target, srcKey) {
 		o.held = true
 		return o, true
 	}
-	if !halfDelivered && s.state.isUnheldDueLocked(id, o.target) {
+	if !halfDelivered && s.state.isUnheldDueLocked(item.ID, o.target) {
 		return o, true
 	}
 	return openSink{}, false
@@ -86,8 +152,7 @@ func pendingSinkKeys(sinks []openSink) []string {
 
 type pendingProgress struct {
 	missing        []string
-	origSinks      []string
-	origFiltered   bool
+	orig           pendingDelivery
 	committed      pendingDelivery
 	unheldFallback pendingDelivery
 	heldByTarget   map[string][]string
@@ -99,14 +164,13 @@ func newPendingProgress(state *State, item ReleaseItem, open []openSink, halfDel
 	p := pendingProgress{heldByTarget: heldSinksByTarget(open)}
 	if halfDelivered {
 		p.missing = slices.Clone(saved.Sinks)
-		p.origSinks = slices.Clone(saved.Sinks)
-		p.origFiltered = saved.Filtered
+		p.orig = saved
 		p.committed = saved
 		return p
 	}
 	p.missing = pendingSinkKeys(open)
 	if state.Has(item.ID) {
-		p.unheldFallback = pendingDelivery{Sinks: slices.Clone(p.missing), Filtered: item.Filtered}
+		p.unheldFallback = buildPendingDelivery(p.missing, func(string) bool { return item.Filtered })
 	}
 	return p
 }
@@ -129,10 +193,12 @@ func (p pendingProgress) stage(state *State, routeName string, item ReleaseItem,
 			rest = append(rest, siblings[i])
 		}
 	}
-	next := pendingDelivery{
-		Sinks:    rest,
-		Filtered: pendingFiltered(rest, p.origSinks, p.origFiltered, item.Filtered),
-	}
+	next := buildPendingDelivery(rest, func(key string) bool {
+		if slices.Contains(p.orig.Sinks, key) {
+			return p.orig.keyFiltered(key)
+		}
+		return item.Filtered
+	})
 	state.SetPending(item.ID, routeName, next)
 	return rest, next
 }
@@ -145,23 +211,6 @@ func withoutKey(keys []string, drop string) []string {
 		}
 	}
 	return out
-}
-
-// pendingFiltered reports whether rest stays restricted to filtered sources only. Every
-// remaining pre-existing sink keeps origFiltered and every newly added sink takes
-// itemFiltered; when one record holds both a filtered and an unfiltered sink, Filtered
-// becomes false so the unfiltered source can still finish its sink.
-func pendingFiltered(rest, origSinks []string, origFiltered, itemFiltered bool) bool {
-	for i := 0; i < len(rest); i++ {
-		allowed := itemFiltered
-		if slices.Contains(origSinks, rest[i]) {
-			allowed = origFiltered
-		}
-		if !allowed {
-			return false
-		}
-	}
-	return true
 }
 
 func (p *pendingProgress) revert(state *State, id, routeName string) {

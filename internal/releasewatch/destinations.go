@@ -227,7 +227,7 @@ func (s *State) dropUnconfiguredPendingLocked(byTarget map[string][]string) []dr
 			for i := 0; i < len(dropped); i++ {
 				out = append(out, droppedDelivery{id: id, route: route, sink: dropped[i]})
 			}
-			s.setPendingLocked(id, route, pendingDelivery{Sinks: kept, Filtered: left.Filtered})
+			s.setPendingLocked(id, route, left.withSinks(kept))
 		}
 	}
 	return out

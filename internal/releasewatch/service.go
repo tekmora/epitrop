@@ -299,7 +299,7 @@ func (s *Service) classifyItem(route config.ReleaseWatchRoute, srcKey string, it
 	saved := s.state.Pending(item.ID, route.Name)
 	halfDelivered := len(saved.Sinks) > 0
 	pendingOpen := saved.open(item)
-	open := s.dueSinks(route.Sinks, item.ID, srcKey, halfDelivered, pendingOpen, saved.Sinks)
+	open := s.dueSinks(route.Sinks, srcKey, item, halfDelivered, saved)
 	if halfDelivered {
 		if pendingOpen || len(open) > 0 {
 			return itemRetry

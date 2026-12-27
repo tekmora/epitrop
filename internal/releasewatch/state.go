@@ -170,11 +170,17 @@ func canonicalSinkKeys(sinks []string) []string {
 }
 
 func (s *State) loadPendingLocked(raw map[string]map[string]pendingDelivery) {
+	allowUnfiltered := s.loadedVersion >= destinationsFileVersion
 	for id, routes := range raw {
 		for route, left := range routes {
+			var unfiltered []string
+			if allowUnfiltered {
+				unfiltered = canonicalSinkKeys(left.Unfiltered)
+			}
 			s.setPendingLocked(id, route, pendingDelivery{
-				Sinks:    canonicalSinkKeys(left.Sinks),
-				Filtered: left.Filtered,
+				Sinks:      canonicalSinkKeys(left.Sinks),
+				Filtered:   left.Filtered,
+				Unfiltered: unfiltered,
 			})
 		}
 	}

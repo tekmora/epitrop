@@ -134,17 +134,17 @@ func TestHeldTwoSinksBesideExistingOpenDelivery(t *testing.T) {
 	}
 }
 
-// When the existing open delivery to topic-1 is Filtered and A is an unfiltered source, one
-// pendingDelivery record cannot keep Filtered=true for topic-1 while keeping added priority 5
-// reachable from A: wanted Filtered is false (the option that loses nothing), so A finishes
-// priority 5 (and topic-1) even after filtered B stops listing R. When both held priorities
+// When the existing open delivery to topic-1 is Filtered and A is an unfiltered source, a
+// partial held failure on topic-d records priority 5 as open to any source while keeping
+// topic-1 restricted to filtered sources: when only unfiltered A lists R after recovery,
+// priority 5 gets R and topic-1 waits until filtered B lists R again. When both held priorities
 // succeed on A's pass, no added sink enters pending and Filtered stays true.
 func TestHeldTwoSinksUnfilteredSourceBesideFilteredOpenDelivery(t *testing.T) {
-	t.Run("partial_held_failure_clears_filtered_so_nothing_is_lost", checkUnfilteredPartialHeldBesideFilteredPending)
+	t.Run("partial_held_failure_keeps_each_sink_rule", checkUnfilteredPartialHeldKeepsEachSinkRule)
 	t.Run("complete_held_delivery_keeps_filtered_true", checkUnfilteredCompleteHeldKeepsFilteredPending)
 }
 
-func checkUnfilteredPartialHeldBesideFilteredPending(t *testing.T) {
+func checkUnfilteredPartialHeldKeepsEachSinkRule(t *testing.T) {
 	h := newMultiHFStandIn(t)
 	_, srcB, _ := threeSharedSources()
 	unfilteredA := config.ReleaseWatchSource{HuggingFaceOrg: "a"}
@@ -160,10 +160,9 @@ func checkUnfilteredPartialHeldBesideFilteredPending(t *testing.T) {
 	topic1Key, prio5Key := sinks[0].key, sinks[2].key
 	mustFailPass(t, svc1)
 	assertPushCounts(t, h, "pass 1", 0, 1)
-	// Wanted Filtered=false: Filtered=true would make prio5Key unreachable from unfiltered A.
-	assertPendingRecord(t, cfg.ReleaseWatch.StateDir, "hf:a/r", "rt", []string{topic1Key, prio5Key}, false)
+	assertPendingMixedRecord(t, cfg.ReleaseWatch.StateDir, "hf:a/r", "rt", []string{topic1Key, prio5Key}, []string{prio5Key})
 
-	// Filtered B no longer lists R; unfiltered A must still finish prio 5 and topic-1.
+	// Filtered B no longer lists R; unfiltered A finishes prio 5 only and leaves topic-1 filtered.
 	h.models["b"] = "[]"
 	h.downSinks["/topic-1"] = false
 	h.downSinks["/topic-d@5"] = false
@@ -171,10 +170,24 @@ func checkUnfilteredPartialHeldBesideFilteredPending(t *testing.T) {
 	mustPass(t, svc2)
 	svc3, _ := h.service(t, cfg)
 	mustPass(t, svc3)
-	assertPushCounts(t, h, "after recovery with only unfiltered A listing R", 1, 2)
+	assertPushCounts(t, h, "after recovery with only unfiltered A listing R", 0, 2)
+	if want := map[string]int{"3": 1, "5": 1}; !maps.Equal(countStrings(h.priorities), want) {
+		t.Fatalf("priorities with only A listing R = %v, want 3 and 5 once each", h.priorities)
+	}
+	assertPendingRecord(t, cfg.ReleaseWatch.StateDir, "hf:a/r", "rt", []string{topic1Key}, true)
+	checkSeenFile(t, cfg, []string{`"filtered": true`}, []string{`"unfiltered"`})
+
+	// Filtered B lists R again: topic-1 receives R once and pending clears.
+	h.models["b"] = "[" + rel + "]"
+	svc4, _ := h.service(t, cfg)
+	mustPass(t, svc4)
+	svc5, _ := h.service(t, cfg)
+	mustPass(t, svc5)
+	assertPushCounts(t, h, "after filtered B lists R again", 1, 2)
 	if want := map[string]int{"3": 1, "4": 1, "5": 1}; !maps.Equal(countStrings(h.priorities), want) {
 		t.Fatalf("priorities = %v, want 3, 4 and 5 once each", h.priorities)
 	}
+	checkSeenFile(t, cfg, nil, []string{`"pending"`, `"held"`})
 }
 
 func checkUnfilteredCompleteHeldKeepsFilteredPending(t *testing.T) {
@@ -201,8 +214,20 @@ func assertPendingRecord(t *testing.T, stateDir, id, route string, wantSinks []s
 		t.Fatal(err)
 	}
 	got := loaded.Pending(id, route)
-	if got.Filtered != wantFiltered || !slices.Equal(got.Sinks, wantSinks) {
-		t.Fatalf("pending(%s, %s) = %+v, want sinks=%v filtered=%t", id, route, got, wantSinks, wantFiltered)
+	if got.Filtered != wantFiltered || !slices.Equal(got.Sinks, wantSinks) || len(got.Unfiltered) != 0 {
+		t.Fatalf("pending(%s, %s) = %+v, want sinks=%v filtered=%t unfiltered=[]", id, route, got, wantSinks, wantFiltered)
+	}
+}
+
+func assertPendingMixedRecord(t *testing.T, stateDir, id, route string, wantSinks, wantUnfiltered []string) {
+	t.Helper()
+	loaded, err := LoadState(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := loaded.Pending(id, route)
+	if !got.Filtered || !slices.Equal(got.Sinks, wantSinks) || !slices.Equal(got.Unfiltered, wantUnfiltered) {
+		t.Fatalf("pending(%s, %s) = %+v, want sinks=%v filtered=true unfiltered=%v", id, route, got, wantSinks, wantUnfiltered)
 	}
 }
 

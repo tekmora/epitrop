@@ -385,3 +385,28 @@ func countStrings(items []string) map[string]int {
 	}
 	return counts
 }
+
+// Source A completes its start before B. What only A lists then counts as delivered when B
+// lists it later, and what only B lists at its own start is filed once A lists it.
+func TestFirstStartedSourceDecidesAboutOneSidedReleases(t *testing.T) {
+	h := newMultiHFStandIn(t)
+	srcA, srcB, _ := threeSharedSources()
+	cfg := initTargetWithFirstSource(t, h, []config.ReleaseWatchSource{srcA, srcB})
+	onlyA := model("a/0", "text-ranking", 1, apache)
+	onlyB := model("a/r", "text-ranking", 1, apache)
+	h.models["b"] = "[" + onlyB + "]"
+	starting, _ := h.service(t, cfg)
+	mustPass(t, starting)
+	if len(h.pushed["/topic-d"]) != 0 {
+		t.Fatalf("deliveries when B starts = %v, want none", h.pushed["/topic-d"])
+	}
+	h.models["a"] = "[" + onlyA + "," + onlyB + "]"
+	h.models["b"] = h.models["a"]
+	for range 2 {
+		svc, _ := h.service(t, cfg)
+		mustPass(t, svc)
+	}
+	if len(h.pushed["/topic-d"]) != 1 || !strings.Contains(h.pushed["/topic-d"][0], "a/r") {
+		t.Fatalf("deliveries once both list both = %v, want [a/r] once", h.pushed["/topic-d"])
+	}
+}
