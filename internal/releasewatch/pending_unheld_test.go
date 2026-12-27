@@ -10,16 +10,19 @@ import (
 	"github.com/tekmora/epitrop/internal/config"
 )
 
-func initOpenSinkAndStartedDest(
-	t *testing.T,
-	h *multiHFStandIn,
-	openKey string,
-	openSrc config.ReleaseWatchSource,
-	sources []config.ReleaseWatchSource,
-	openModels, startModels string,
-	dFirst bool,
-	dSinks ...config.ReleaseWatchSink,
-) (config.Config, string) {
+// openSinkSetup describes a route whose topic-s sink has an open delivery from one source
+// before further destinations are added.
+type openSinkSetup struct {
+	openKey     string // model list that openSrc reads
+	openSrc     config.ReleaseWatchSource
+	sources     []config.ReleaseWatchSource // sources of the route once the destinations are added
+	openModels  string                      // models listed when the delivery to topic-s fails
+	startModels string                      // models listed at the start point of the new destinations
+	dFirst      bool                        // new sinks stand before topic-s
+	dSinks      []config.ReleaseWatchSink
+}
+
+func initOpenSinkAndStartedDest(t *testing.T, h *multiHFStandIn, in openSinkSetup) (config.Config, string) {
 	t.Helper()
 	sSink := config.ReleaseWatchSink{Ntfy: &config.NtfySink{Topic: "topic-s", Priority: 4}}
 	cfg := config.Default()
@@ -27,25 +30,25 @@ func initOpenSinkAndStartedDest(
 		StateDir: t.TempDir(), RateLimitFloor: 100, MaxActionsPerRun: 12, PerSourceCap: 3,
 		Routes: []config.ReleaseWatchRoute{{
 			Name:    "rt",
-			Sources: []config.ReleaseWatchSource{openSrc},
+			Sources: []config.ReleaseWatchSource{in.openSrc},
 			Sinks:   []config.ReleaseWatchSink{{Ntfy: &config.NtfySink{Topic: "topic-ok"}}, sSink},
 		}},
 	}
-	h.models[openKey] = openModels
+	h.models[in.openKey] = in.openModels
 	h.downSinks["/topic-s"] = true
 	svc, _ := h.service(t, cfg)
 	sKey := openSinks(svc.client.sinkServers(), cfg.ReleaseWatch.Routes[0].Sinks, nil)[1].key
 	mustFailPass(t, svc)
 
-	sinks := append([]config.ReleaseWatchSink{sSink}, dSinks...)
-	if dFirst {
-		sinks = append(slices.Clone(dSinks), sSink)
+	sinks := append([]config.ReleaseWatchSink{sSink}, in.dSinks...)
+	if in.dFirst {
+		sinks = append(slices.Clone(in.dSinks), sSink)
 	}
-	cfg.ReleaseWatch.Routes[0].Sources = slices.Clone(sources)
+	cfg.ReleaseWatch.Routes[0].Sources = slices.Clone(in.sources)
 	cfg.ReleaseWatch.Routes[0].Sinks = sinks
-	h.models["a"], h.models["b"], h.models["c"] = startModels, startModels, startModels
+	h.models["a"], h.models["b"], h.models["c"] = in.startModels, in.startModels, in.startModels
 	startSvc, _ := h.service(t, cfg)
-	if startModels != "[]" {
+	if in.startModels != "[]" {
 		mustFailPass(t, startSvc)
 	} else {
 		mustPass(t, startSvc)
@@ -74,10 +77,11 @@ func checkRelistedBesideOpenDelivery(t *testing.T, dFirst bool) {
 	relX := model("a/x", "text-ranking", 1, apache)
 	relOld := model("a/old", "text-ranking", 1, apache)
 	dSink := config.ReleaseWatchSink{Ntfy: &config.NtfySink{Topic: "topic-d"}}
-	cfg, sKey := initOpenSinkAndStartedDest(
-		t, h, "a", srcA, []config.ReleaseWatchSource{srcA},
-		"["+relX+","+relOld+"]", "["+relOld+"]", dFirst, dSink,
-	)
+	cfg, sKey := initOpenSinkAndStartedDest(t, h, openSinkSetup{
+		openKey: "a", openSrc: srcA, sources: []config.ReleaseWatchSource{srcA},
+		openModels: "[" + relX + "," + relOld + "]", startModels: "[" + relOld + "]",
+		dFirst: dFirst, dSinks: []config.ReleaseWatchSink{dSink},
+	})
 
 	cfg.ReleaseWatch.PerSourceCap = 1
 	h.models["a"] = "[" + relX + "," + relOld + "]"
@@ -119,10 +123,11 @@ func checkBothDownThenRecover(t *testing.T, order string) {
 	srcA, _, _ := threeSharedSources()
 	relX := model("a/x", "text-ranking", 1, apache)
 	dSink := config.ReleaseWatchSink{Ntfy: &config.NtfySink{Topic: "topic-d"}}
-	cfg, sKey := initOpenSinkAndStartedDest(
-		t, h, "a", srcA, []config.ReleaseWatchSource{srcA},
-		"["+relX+"]", "[]", order == "d_first", dSink,
-	)
+	cfg, sKey := initOpenSinkAndStartedDest(t, h, openSinkSetup{
+		openKey: "a", openSrc: srcA, sources: []config.ReleaseWatchSource{srcA},
+		openModels: "[" + relX + "]", startModels: "[]",
+		dFirst: order == "d_first", dSinks: []config.ReleaseWatchSink{dSink},
+	})
 	probe, _ := h.service(t, cfg)
 	allKeys := sinkKeys(openSinks(probe.client.sinkServers(), cfg.ReleaseWatch.Routes[0].Sinks, nil))
 	dKey := allKeys[1]
@@ -173,10 +178,11 @@ func checkTwoSinksOfDPartialBesideOpen(t *testing.T) {
 		{Ntfy: &config.NtfySink{Topic: "topic-d", Priority: 3}},
 		{Ntfy: &config.NtfySink{Topic: "topic-d", Priority: 5}},
 	}
-	cfg, sKey := initOpenSinkAndStartedDest(
-		t, h, "a", srcA, []config.ReleaseWatchSource{srcA},
-		"["+relX+"]", "[]", false, dSinks...,
-	)
+	cfg, sKey := initOpenSinkAndStartedDest(t, h, openSinkSetup{
+		openKey: "a", openSrc: srcA, sources: []config.ReleaseWatchSource{srcA},
+		openModels: "[" + relX + "]", startModels: "[]",
+		dSinks: dSinks,
+	})
 	probe, _ := h.service(t, cfg)
 	d5Key := openSinks(probe.client.sinkServers(), cfg.ReleaseWatch.Routes[0].Sinks, nil)[2].key
 
@@ -205,10 +211,11 @@ func TestUnfilteredSourceDeliversToNewDestinationKeepingFilteredPending(t *testi
 	unfilteredA := config.ReleaseWatchSource{HuggingFaceOrg: "a"}
 	const unknownRel = `{"id":"a/x","pipeline_tag":"text-ranking"}`
 	dSink := config.ReleaseWatchSink{Ntfy: &config.NtfySink{Topic: "topic-d"}}
-	cfg, sKey := initOpenSinkAndStartedDest(
-		t, h, "b", filteredB, []config.ReleaseWatchSource{filteredB, unfilteredA},
-		"["+unknownRel+"]", "[]", false, dSink,
-	)
+	cfg, sKey := initOpenSinkAndStartedDest(t, h, openSinkSetup{
+		openKey: "b", openSrc: filteredB, sources: []config.ReleaseWatchSource{filteredB, unfilteredA},
+		openModels: "[" + unknownRel + "]", startModels: "[]",
+		dSinks: []config.ReleaseWatchSink{dSink},
+	})
 
 	h.downSinks["/topic-s"] = false
 	h.models["b"] = "[]"
@@ -253,10 +260,11 @@ func checkMixedFailedNewDest(t *testing.T, sFiltered bool) {
 		openKey, openSrc = "b", filteredB
 	}
 	dSink := config.ReleaseWatchSink{Ntfy: &config.NtfySink{Topic: "topic-d"}}
-	cfg, sKey := initOpenSinkAndStartedDest(
-		t, h, openKey, openSrc, []config.ReleaseWatchSource{filteredB, unfilteredA},
-		"["+unknownRel+"]", "[]", false, dSink,
-	)
+	cfg, sKey := initOpenSinkAndStartedDest(t, h, openSinkSetup{
+		openKey: openKey, openSrc: openSrc, sources: []config.ReleaseWatchSource{filteredB, unfilteredA},
+		openModels: "[" + unknownRel + "]", startModels: "[]",
+		dSinks: []config.ReleaseWatchSink{dSink},
+	})
 	probe, _ := h.service(t, cfg)
 	dKey := openSinks(probe.client.sinkServers(), cfg.ReleaseWatch.Routes[0].Sinks, nil)[1].key
 
@@ -374,10 +382,11 @@ func TestNewDestinationStartPointListingOpenReleaseDoesNotDeliver(t *testing.T) 
 	srcA, _, _ := threeSharedSources()
 	relX := model("a/x", "text-ranking", 1, apache)
 	dSink := config.ReleaseWatchSink{Ntfy: &config.NtfySink{Topic: "topic-d"}}
-	cfg, _ := initOpenSinkAndStartedDest(
-		t, h, "a", srcA, []config.ReleaseWatchSource{srcA},
-		"["+relX+"]", "["+relX+"]", false, dSink,
-	)
+	cfg, _ := initOpenSinkAndStartedDest(t, h, openSinkSetup{
+		openKey: "a", openSrc: srcA, sources: []config.ReleaseWatchSource{srcA},
+		openModels: "[" + relX + "]", startModels: "[" + relX + "]",
+		dSinks: []config.ReleaseWatchSink{dSink},
+	})
 
 	stillDown, _ := h.service(t, cfg)
 	mustFailPass(t, stillDown)
