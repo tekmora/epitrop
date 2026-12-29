@@ -5,7 +5,7 @@ description: Agent runtime and task-graph engine for the Tekmora ecosystem — G
 
 # Epitrop
 
-Epitrop runs AI agents in isolated jobs. A task graph tells the runner which jobs can run together and which must wait for earlier results.
+Epitrop runs AI agents in isolated jobs. Use `units frontier` to list tasks whose prerequisites are complete and `units assign` to assign a ready task. Both commands check the task graph. Running `slot run <unit id>` directly starts the named unit without checking its dependencies.
 
 Start with the [command-line guide](data-sync.md) to verify the download and build a model catalog. To connect an agent, see the [MCP server](mcp-server.md).
 
