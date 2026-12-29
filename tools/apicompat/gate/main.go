@@ -54,7 +54,8 @@
 // (until the end of its expires day, UTC), the module is reported as not compared, with the
 // entry's reason and expiry, and the gate goes on; once it expired, or with no entry, the
 // build failure fails the gate as before. A module that builds is compared whatever the list
-// says. The program never sets CGO_ENABLED.
+// says. A module exception never excuses expiry of the gate's run deadline. The program never
+// sets CGO_ENABLED.
 //
 // Exit status: 0 compatible, incompatible under the warn policy, or pre-v1 auto with a breaking
 // marker and Migration footer; 1 incompatible under the reject policy or pre-v1 auto without
@@ -135,10 +136,11 @@ const (
 	maxExceptions  = 1024
 	exceptionsDate = "2006-01-02"
 
-	runTimeout      = 55 * time.Minute
+	// Leave time in the hosted job for setup, error annotations and cleanup.
+	runTimeout      = 25 * time.Minute
 	gitTimeout      = 2 * time.Minute
 	installTimeout  = 10 * time.Minute
-	moduleTimeout   = 30 * time.Minute
+	moduleTimeout   = runTimeout
 	downloadTimeout = 5 * time.Minute
 
 	downloadAttempts = 3
@@ -916,6 +918,10 @@ func compareEach(
 		stdout.printf("Comparing %s (%s) from %s to %s\n", target.dir, target.path, short(repo.base), short(repo.head))
 		buildErr := buildModule(ctx, repo.root, target.dir, stderr.w, repo.runner, repo.wait)
 		if buildErr != nil {
+			// A single attempt can time out while the gate still has time to run.
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, fmt.Errorf("API compatibility gate deadline exceeded while building module %s (%s): %w", target.dir, target.path, buildErr)
+			}
 			var dlErr *downloadError
 			if errors.As(buildErr, &dlErr) {
 				return nil, fmt.Errorf("module %s (%s): %w", target.dir, target.path, buildErr)

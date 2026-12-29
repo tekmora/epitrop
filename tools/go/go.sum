@@ -206,8 +206,8 @@ github.com/clipperhouse/uax29/v2 v2.7.0/go.mod h1:EFJ2TJMRUaplDxHKj1qAEhCtQPW2tJ
 github.com/cncf/udpa/go v0.0.0-20191209042840-269d4d468f6f/go.mod h1:M8M6+tZqaGXZJjfX53e64911xZQV5JYwmTeXPW+k8Sc=
 github.com/coder/websocket v1.8.17 h1:nA5x7JVYEZI8GU0EG97skw9fhLA7pmsODOSM8En1JdU=
 github.com/coder/websocket v1.8.17/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
-github.com/cordanaLLM/praetor v0.0.0-20261226131728-987227dc23e1 h1:U7ESwalOaOu8NNDHmuZNv+IwTlvVaMviUnyndJ5GloM=
-github.com/cordanaLLM/praetor v0.0.0-20261226131728-987227dc23e1/go.mod h1:KKY3zLpBbRO+N1ZrbCYyo/OGGKckILLkdmU/wVTATlY=
+github.com/cordanaLLM/praetor v0.0.0-20261229130625-97cf81dde141 h1:A3YlOTf7Sl5Ur+DnFgVwFB8w/ojGi5aEqBmMWI2i7zE=
+github.com/cordanaLLM/praetor v0.0.0-20261229130625-97cf81dde141/go.mod h1:pTNMoj78LAk3Qy8fM9SBmbwaOpBbgORAEcCL9+5kBwc=
 github.com/cpuguy83/go-md2man/v2 v2.0.6/go.mod h1:oOW0eioCTA6cOiMLiUPZOpcVxMig6NIQQ7OS05n1F4g=
 github.com/curioswitch/go-reassign v0.3.0 h1:dh3kpQHuADL3cobV/sSGETA8DOv457dwl+fbBAhrQPs=
 github.com/curioswitch/go-reassign v0.3.0/go.mod h1:nApPCCTtqLJN/s8HfItCcKV0jIPwluBOvZP+dsJGA88=

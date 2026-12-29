@@ -105,6 +105,25 @@ func CategoryDays(category string) (int, bool) {
 	}
 }
 
+// ResolveCategory returns an exception's expiry category: category when set, otherwise the category a reason opens
+// with as "category X" (case-insensitive word, trailing ",:;." trimmed) when X is A, B, C or D, otherwise "". It is
+// the one prefix parser praetorctl audit, the adoption renderer and the emitted CI gate share (order
+// engine-secrets-category-prefix-shared-20261130).
+func ResolveCategory(category, reason string) string {
+	if category != "" {
+		return category
+	}
+	words := strings.Fields(reason)
+	if len(words) < 2 || !strings.EqualFold(words[0], "category") {
+		return ""
+	}
+	prefixed := strings.ToUpper(strings.TrimRight(words[1], ",:;."))
+	if _, valid := CategoryDays(prefixed); valid {
+		return prefixed
+	}
+	return ""
+}
+
 // Day returns midnight UTC for the calendar day of t.
 func Day(t time.Time) time.Time {
 	year, month, day := t.Date()

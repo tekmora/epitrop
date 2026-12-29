@@ -1,0 +1,2 @@
+type: changed
+title: 'The Praetor engine pin moves to `97cf81dde141` on the engine main branch, and the files the engine manages (agent hooks, Markdown and API gates, dev container, client settings) are refreshed to match'

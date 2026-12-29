@@ -30,7 +30,9 @@ jobs:
           status=0
           for pkg in ./internal/releasewatch/ ./internal/supervisor/; do
             log="$RUNNER_TEMP/soak-$(basename "$pkg").log"
-            go test -count=1 -run '^TestSoak' -v "$pkg" 2>&1 | tee "$log" || status=1
+            # ##-* changes no package path; it proves to the test-timeout audit that
+            # $pkg cannot be a flag.
+            go test -count=1 -run '^TestSoak' -v "${pkg##-*}" 2>&1 | tee "$log" || status=1
             if ! grep -q -- '--- PASS: TestSoak' "$log"; then
               echo "::error::$pkg: no soak test passed"
               status=1
