@@ -5,17 +5,11 @@ description: Agent runtime and task-graph engine for the Tekmora ecosystem — G
 
 # Epitrop
 
-Epitrop is the agent runtime and task-graph engine for the Tekmora ecosystem.
-It reads its organisation, routines and budgets from files in Git and rebuilds
-state from an append-only, Ed25519-signed event log, without a database setup
-wizard.
+Epitrop runs AI agents in isolated jobs. Use `units frontier` to list tasks whose prerequisites are complete and `units assign` to assign a ready task. Both commands check the task graph. Running `slot run <unit id>` directly starts the named unit without checking its dependencies.
 
-Status: early. Today the repository ships the Go control plane (`cmd/epitropctl`,
-`cmd/epitrop-server`), the model catalog (`catalog/`, `internal/sources/`, moved
-from `cordanaLLM/praetor` with its history), the signed event log, the acyclic
-task graph, the sandboxed job supervisor, the agent slot runner and the MCP
-server. The runtime is planned across milestones 0.1 to 0.6; see the
-[roadmap](roadmap.md).
+Start with the [command-line guide](data-sync.md) to verify the download and build a model catalog. To connect an agent, see the [MCP server](mcp-server.md).
+
+The Go control plane reads routines and budgets from Git and rebuilds state from an Ed25519-signed event log. The runtime is in early development. The [roadmap](roadmap.md) tracks planned features.
 
 ## Why Epitrop
 
