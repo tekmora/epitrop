@@ -1,44 +1,23 @@
 <!-- markdownlint-disable MD013 MD033 MD036 MD041 -->
-<!-- A centred header needs inline HTML, a banner image, a bold tagline and
-     badge lines past 80 columns, so those four rules are off for this file. -->
 <div align="center">
 
   <img src="docs/assets/epitrop-readme-banner.svg" alt="Epitrop — agent runtime and task-graph engine for the Tekmora ecosystem" height="120" />
 
-  <!-- README-STANDARD badge block: one group, fixed order (VMAFx docs/README-STANDARD.md) -->
-  <!-- 1 release/version -->
-  [![Release](https://img.shields.io/static/v1?label=release&message=v0.3.0-rc.1&style=for-the-badge&color=3b82f6&labelColor=111a35)](https://github.com/tekmora/epitrop/releases)
-  <!-- 3 security/scorecard -->
-  [![CodeRabbit](https://img.shields.io/badge/Reviews-CodeRabbit-8b5cf6?style=for-the-badge&logo=coderabbit&logoColor=white&labelColor=111a35)](https://coderabbit.ai)
-  <!-- 4 standards -->
-  [![HISS-21](https://img.shields.io/badge/Standards-HISS--21-06b6d4?style=for-the-badge&logo=nasa&labelColor=111a35)](AGENTS.md)
-  [![Conventional Commits](https://img.shields.io/badge/Commits-Conventional-8b5cf6?style=for-the-badge&logo=conventionalcommits&logoColor=white&labelColor=111a35)](CONTRIBUTING.md)
-  <!-- 5 licence -->
-  [![License](https://img.shields.io/badge/License-EUPL--1.2-3b82f6?style=for-the-badge&labelColor=111a35)](LICENSE)
-  <!-- 6 support -->
-  [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-8b5cf6?style=for-the-badge&logo=githubsponsors&logoColor=white&labelColor=111a35)](https://github.com/sponsors/lusoris)
-  [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-8b5cf6?style=for-the-badge&logo=kofi&logoColor=white&labelColor=111a35)](https://ko-fi.com/lusoris)
-  [![Discord](https://img.shields.io/badge/Discord-join-8b5cf6?style=for-the-badge&labelColor=111a35&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
-
-  **Agent runtime and task-graph engine for the Tekmora ecosystem**
-
-  *File-based, Git-native control plane, sandboxed job runner and model catalog, governed by Praetor*
-
 </div>
 
-Epitrop reads its organisation, routines and budgets from files in Git and
-rebuilds state from an append-only, Ed25519-signed event log, without a
-database setup wizard. Status: early. Today the repository holds the model
-catalog (`catalog/`, `cmd/epitropctl`, `internal/sources/`), moved from
-`cordanaLLM/praetor` with its history, together with the Go control plane
-(`cmd/epitropctl`, `cmd/epitrop-server`), the signed event log, the acyclic task
-graph, the sandboxed job supervisor, the agent slot runner and the MCP server.
-The runtime is planned in milestones 0.1 to 0.6; see the
-[roadmap](docs/roadmap.md).
+# Epitrop
 
-**[Full documentation](https://tekmora.github.io/epitrop/)** · [Documentation source](docs/index.md)
+Epitrop runs AI agents in isolated jobs and tracks which tasks must finish before the next one can start.
 
----
+[![Release](https://img.shields.io/static/v1?label=release&message=v0.3.0-rc.1&style=for-the-badge&color=3b82f6&labelColor=111a35)](https://github.com/tekmora/epitrop/releases)
+[![HISS-21](https://img.shields.io/badge/Standards-HISS--21-06b6d4?style=for-the-badge&logo=nasa&labelColor=111a35)](AGENTS.md)
+[![License](https://img.shields.io/badge/License-EUPL--1.2-3b82f6?style=for-the-badge&labelColor=111a35)](LICENSE)
+
+**[Read the guide](https://tekmora.github.io/epitrop/)** · [Build from source](#get-started) · [Download epitropctl](https://github.com/tekmora/epitrop/releases)
+
+Define routines and budgets in Git. Epitrop rebuilds task state from a signed event log, so you can trace a run without setting up a database.
+
+The Go runtime is in early development. See the [roadmap](docs/roadmap.md) for planned features and the [documentation source](docs/index.md) for the current interface.
 
 ## Why Epitrop
 
@@ -208,6 +187,10 @@ requirements, Conventional Commits and local verification. Read
 
 ## Support
 
+[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-8b5cf6?style=for-the-badge&logo=githubsponsors&logoColor=white&labelColor=111a35)](https://github.com/sponsors/lusoris)
+[![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-8b5cf6?style=for-the-badge&logo=kofi&logoColor=white&labelColor=111a35)](https://ko-fi.com/lusoris)
+[![Discord](https://img.shields.io/badge/Discord-join-8b5cf6?style=for-the-badge&labelColor=111a35&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
+
 Sponsor the work on [GitHub Sponsors](https://github.com/sponsors/lusoris) or
 [Ko-fi](https://ko-fi.com/lusoris), any amount; no support or priority is sold.
 
@@ -230,6 +213,9 @@ moved from [`cordanaLLM/praetor`](https://github.com/cordanaLLM/praetor) with
 its history.
 
 ## Standards and governance
+
+[![CodeRabbit](https://img.shields.io/badge/Reviews-CodeRabbit-8b5cf6?style=for-the-badge&logo=coderabbit&logoColor=white&labelColor=111a35)](https://coderabbit.ai)
+[![Conventional Commits](https://img.shields.io/badge/Commits-Conventional-8b5cf6?style=for-the-badge&logo=conventionalcommits&logoColor=white&labelColor=111a35)](CONTRIBUTING.md)
 
 This repository conforms to High-Integrity Systems Standards (HISS-21).
 
