@@ -31,13 +31,13 @@ var guardStartTimeout = scopeConfirmPolls * scopeConfirmInterval
 func startScopedJob(cmd *exec.Cmd, publish func() error) (err error) {
 	ack, child, err := os.Pipe()
 	if err != nil {
-		return err
+		return noChild{err}
 	}
 	defer func() { err = errors.Join(err, ack.Close()) }()
 	cmd.Stdout = child
 	release, err := cmd.StdinPipe()
 	if err != nil {
-		return errors.Join(err, child.Close())
+		return noChild{errors.Join(err, child.Close())}
 	}
 	// Start closes both ends of StdinPipe on failure. Its writer is
 	// close-on-exec and belongs only to the shim after a successful start.
@@ -51,7 +51,7 @@ func startScopedJob(cmd *exec.Cmd, publish func() error) (err error) {
 		}
 	}()
 	if err = child.Close(); err != nil {
-		return err
+		return noChild{err}
 	}
 	if err = publish(); err != nil {
 		if errors.Is(err, errGuardStartUnknown) {

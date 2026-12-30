@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os/exec"
 	"path"
@@ -156,7 +157,7 @@ func scopePresent(ctx context.Context, ctl, scope string) (bool, error) {
 		return false, nil
 	}
 	if strings.Fields(out)[0] != scope {
-		return false, fmt.Errorf("unexpected systemctl response for scope %s: %q", scope, out)
+		return false, fmt.Errorf("unexpected systemctl response for scope %s", scope)
 	}
 	return true, nil
 }
@@ -169,6 +170,9 @@ func runScopeControl(ctx context.Context, ctl string, args ...string) (string, e
 	// The command is resolved on PATH. Only validated unit names follow fixed switches.
 	cmd := exec.CommandContext(call, ctl, append([]string{"--user"}, args...)...)
 	cmd.WaitDelay = scopeCommandWaitDelay
+	// Unit descriptions can include the job arguments. Keep stderr out
+	// of exec.ExitError as well as stdout out of diagnostics.
+	cmd.Stderr = io.Discard
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("systemctl --user %s for scope %s: %w", args[0], args[len(args)-1], errors.Join(err, call.Err()))

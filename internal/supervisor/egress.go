@@ -37,7 +37,7 @@ func startJobProxy(ctx context.Context, cfg shimConfig, log io.Writer) (jobProxy
 	}
 	relay, err := sandboxProgram()
 	if err != nil {
-		return jobProxy{}, err
+		return jobProxy{}, fmt.Errorf("egress proxy: %w", err)
 	}
 	server, err := egressproxy.Listen(egressproxy.Options{Destinations: sandbox.Destinations, Log: log})
 	if err != nil {
@@ -53,11 +53,11 @@ func startJobProxy(ctx context.Context, cfg shimConfig, log io.Writer) (jobProxy
 func sandboxProgram() (string, error) {
 	path, err := os.Executable()
 	if err != nil {
-		return "", fmt.Errorf("sandbox: own executable: %w", err)
+		return "", fmt.Errorf("own executable: %w", err)
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", fmt.Errorf("sandbox: own executable %s: %w", path, err)
+		return "", fmt.Errorf("own executable %s: %w", path, err)
 	}
 	return resolved, nil
 }

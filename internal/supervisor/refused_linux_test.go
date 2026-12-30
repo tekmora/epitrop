@@ -67,6 +67,9 @@ func TestShimRefusesBeforeBareStartWithoutStat(t *testing.T) {
 	if err = runShim(cfg); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("runShim = %v, want stat failure", err)
 	}
+	if !fileHas(t, cfg.LogPath, "epitrop: job-shim: no-stat refused: see the job.refused event\n") {
+		t.Error("shim start time failure should point to the refusal event")
+	}
 	state, err := eventlog.Replay(testContext(t), cfg.EventLogDir, shimPublicKey(t, cfg), eventlog.Limits{Clock: clockwork.NewRealClock()}, JobReducer)
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +207,7 @@ func TestRefuseJobReportsWhatItCouldNotRecord(t *testing.T) {
 	cfg := validShimConfig(t, "probe")
 	cause := errors.New("job-shim: sandbox probe: " + strings.Repeat("x", 3*maxRefusalReasonBytes))
 	var log bytes.Buffer
-	err := refuseJob(cfg, &log, cause)
+	err := refuseJob(cfg, &log, cause, "")
 	if err == nil || !errors.Is(err, cause) || strings.Contains(err.Error(), "record refusal") {
 		t.Fatalf("refuseJob() = %.120v, want the cause and no recording error", err)
 	}
@@ -230,7 +233,7 @@ func checkRefuseJobEventLogUnwritable(t *testing.T, cause error) {
 		t.Fatalf("WriteFile(events file) = %v, want nil", err)
 	}
 	var log bytes.Buffer
-	err := refuseJob(broken, &log, cause)
+	err := refuseJob(broken, &log, cause, "")
 	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "job-shim: record refusal: ") {
 		t.Fatalf("refuseJob(event log unwritable) = %.200v, want the cause joined with the recording error", err)
 	}
@@ -242,7 +245,7 @@ func checkRefuseJobEventLogUnwritable(t *testing.T, cause error) {
 func checkRefuseJobJobLogUnwritable(t *testing.T, cause error) {
 	t.Helper()
 	deaf := validShimConfig(t, "deaf")
-	err := refuseJob(deaf, failingWriter{}, cause)
+	err := refuseJob(deaf, failingWriter{}, cause, "")
 	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "job-shim: write refusal to the job log: ") {
 		t.Fatalf("refuseJob(job log unwritable) = %.200v, want the cause joined with the write error", err)
 	}

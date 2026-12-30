@@ -206,7 +206,7 @@ func runShim(cfg shimConfig) error {
 	epitropLog := rotLog.lineWriter()
 	cleared, err := clearPreviousScope(cfg.RecordPath)
 	if err != nil {
-		return refuseJob(cfg, epitropLog, err)
+		return refuseJob(cfg, epitropLog, noChild{err}, "")
 	}
 	// Linux Pdeathsig is tied to the creating thread, so keep the start thread
 	// alive until the child exits or is killed on a shim error path.
@@ -216,17 +216,17 @@ func runShim(cfg shimConfig) error {
 	defer cancel()
 	proxy, err := startJobProxy(runCtx, cfg, epitropLog)
 	if err != nil {
-		return refuseJob(cfg, epitropLog, err)
+		return refuseJob(cfg, epitropLog, err, cleared)
 	}
 	defer stopProxyForShim(proxy, epitropLog)
 	hosts, err := startJobHosts(cfg.Sandbox)
 	if err != nil {
-		return refuseJob(cfg, epitropLog, err)
+		return refuseJob(cfg, epitropLog, err, cleared)
 	}
 	defer stopHostsForShim(hosts, epitropLog)
 	command, err := buildJobCommand(cfg.Command, cfg.Sandbox, shimBuildOptions(cfg, proxy.binds(), hosts.path, time.Now()))
 	if err != nil {
-		return refuseJob(cfg, epitropLog, fmt.Errorf("job-shim: sandbox %s: %w", cfg.Name, err))
+		return refuseJob(cfg, epitropLog, fmt.Errorf("job-shim: sandbox %s: %w", cfg.Name, err), cleared)
 	}
 	return runBuiltJob(runCtx, cfg, command, rotLog, cleared)
 }
@@ -235,7 +235,7 @@ func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rot
 	out, cmd, started, startErr := startConfirmedJob(runCtx, cfg, command, rotLog)
 	if started == "" {
 		_, cleanupErr := cmd.finishScope()
-		return refuseLaunch(cfg, rotLog.lineWriter(), out, startErr, cleanupErr)
+		return refuseLaunch(cfg, rotLog.lineWriter(), out, startErr, cleanupErr, cleared)
 	}
 	writer, err := shimWriter(cfg)
 	if err == nil {
@@ -478,19 +478,26 @@ func eventLine(err error) string {
 	return strings.ToValidUTF8(line[:min(len(line), maxRefusalReasonBytes)], "")
 }
 
-func refuseJob(cfg shimConfig, logFile io.Writer, cause error) error {
-	return refuseLaunch(cfg, logFile, nil, cause, nil)
+func refuseJob(cfg shimConfig, logFile io.Writer, cause error, cleared string) error {
+	return refuseLaunch(cfg, logFile, nil, cause, nil, cleared)
 }
 
 var drainRefused = (*jobOutput).drain
 
 // Record the refusal before attempting the log line. The caller needs
 // the reason even when the job log is blocked and shim stderr is discarded.
-func refuseLaunch(cfg shimConfig, logFile io.Writer, out *jobOutput, cause, cleanupErr error) error {
-	err := fmt.Errorf("job-shim: %s refused: %w", cfg.Name, cause)
-	appendErr := appendRefused(cfg, errors.Join(cause, cleanupErr))
+func refuseLaunch(cfg shimConfig, logFile io.Writer, out *jobOutput, cause, cleanupErr error, cleared string) error {
+	prefix := "job-shim: " + cfg.Name + " refused: "
+	err := fmt.Errorf("%s%w", prefix, cause)
+	appendErr := appendRefused(cfg, errors.Join(cause, cleanupErr), cleared)
 	drainErr := drainRefused(out, shimDrainTimeout(cfg.StopGraceSeconds))
-	if _, writeErr := fmt.Fprintf(logFile, "epitrop: %v\n", err); writeErr != nil {
+	// The watcher also reads this line on the next failed run. Keep new
+	// pre-launch diagnostics in the event unless this log is the only copy.
+	line := err.Error()
+	if _, beforeChild := errors.AsType[noChild](cause); beforeChild && appendErr == nil {
+		line = prefix + "see the job.refused event"
+	}
+	if _, writeErr := fmt.Fprintf(logFile, "epitrop: %s\n", line); writeErr != nil {
 		err = errors.Join(err, fmt.Errorf("job-shim: write refusal to the job log: %w", writeErr))
 	}
 	if appendErr != nil {
@@ -499,12 +506,13 @@ func refuseLaunch(cfg shimConfig, logFile io.Writer, out *jobOutput, cause, clea
 	return errors.Join(err, cleanupErr, drainErr)
 }
 
-func appendRefused(cfg shimConfig, cause error) error {
+func appendRefused(cfg shimConfig, cause error, cleared string) error {
 	writer, err := shimWriter(cfg)
 	if err != nil {
 		return err
 	}
 	payload := map[string]any{"state": string(StateDead), "shim_pid": os.Getpid(), "at": time.Now().UTC().Format(time.RFC3339Nano), "reason": eventLine(cause), "sandbox": sandboxStatus(cfg.Sandbox)}
+	addClearedScope(payload, cleared)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("job-shim: marshal refused: %w", err)

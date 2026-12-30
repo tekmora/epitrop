@@ -6,6 +6,7 @@
 package supervisor
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,7 +39,7 @@ func TestShimClearsPreviousScopeBeforeStart(t *testing.T) {
 			err := runShim(cfg)
 			log := string(mustReadLogFile(t, cfg.LogPath))
 			if tc.refusal != "" {
-				checkScopeRefusal(t, err, log, tc.refusal)
+				checkScopeRefusal(t, cfg, err, log, tc.refusal)
 				checkRecovery(t, err, cfg.RecordPath)
 				return
 			}
@@ -59,11 +60,16 @@ func checkScopeCleanup(t *testing.T, dir string, want int) {
 	}
 }
 
-func checkScopeRefusal(t *testing.T, err error, log, reason string) {
+func checkScopeRefusal(t *testing.T, cfg shimConfig, err error, log, reason string) {
 	t.Helper()
-	if err == nil || !strings.Contains(log, "refused") || !strings.Contains(log, oldScope) || !strings.Contains(log, reason) || strings.Contains(log, "started") {
-		t.Fatalf("err = %v, log = %q, want refusal naming old scope and %q", err, log, reason)
+	got := eventField(t, cfg, "job.refused", "reason")
+	if err == nil || !strings.Contains(err.Error(), got) || !strings.Contains(got, oldScope) || !strings.Contains(got, reason) {
+		t.Fatalf("err = %v, event = %q, want refusal naming old scope and %q", err, got, reason)
 	}
+	if log != "epitrop: job-shim: "+cfg.Name+" refused: see the job.refused event\n" {
+		t.Errorf("unexpected refusal line %q", log)
+	}
+	checkClearedScope(t, cfg, "job.refused", false)
 }
 
 func fakeScopeManager(t *testing.T, mode string) string {
@@ -191,6 +197,23 @@ func checkShimCleansScope(t *testing.T, mode string, refuse bool, kills int) {
 	if _, err = os.Stat(filepath.Join(dir, "live")); !os.IsNotExist(err) {
 		t.Fatalf("scope remains after job: %v", err)
 	}
+}
+
+func TestShimCleansScopeAfterStartAppendFailure(t *testing.T) {
+	cfg := validShimConfig(t, "append")
+	cfg.Command = []string{"/bin/true"}
+	if err := os.MkdirAll(filepath.Join(cfg.EventLogDir, "events", "HEAD.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := fakeScopeManager(t, "present")
+	fakeKillControl(t, "/app.slice/"+oldScope, false)
+	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
+	defer closeLogForShim(log)
+	command := scopedTestCommand(t, "inside", cfg.Command)
+	if err := runBuiltJob(testContext(t), cfg, command, log, ""); !errors.Is(err, unix.EISDIR) {
+		t.Fatalf("runBuiltJob = %v, want the start append failure", err)
+	}
+	checkScopeCleanup(t, dir, 1)
 }
 
 func TestJobRecordFIFO(t *testing.T) {

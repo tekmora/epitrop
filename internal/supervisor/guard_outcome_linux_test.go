@@ -317,6 +317,14 @@ func checkMissingControl(t *testing.T, cfg shimConfig, mode string, err error) {
 		checkUnknownStart(t, cfg)
 		return
 	}
+	checkControlRefusal(t, cfg, mode, err)
+}
+
+func checkControlRefusal(t *testing.T, cfg shimConfig, mode string, err error) {
+	t.Helper()
+	if !strings.HasSuffix(string(mustReadLogFile(t, cfg.LogPath)), "epitrop: job-shim: missing-control refused: see the job.refused event\n") {
+		t.Errorf("%s: missing refusal pointer", mode)
+	}
 	want := os.ErrNotExist
 	if mode == "refused" {
 		want = errGuardRefused

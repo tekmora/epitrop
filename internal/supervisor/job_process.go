@@ -206,7 +206,7 @@ func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, 
 func launchJob(cmd *jobProcess, cfg shimConfig, command jobCommand) (string, error) {
 	ticks, err := shimStartTicks(os.Getpid())
 	if err != nil {
-		return "", fmt.Errorf("job-shim: read shim start time: %w", err)
+		return "", noChild{fmt.Errorf("job-shim: read shim start time: %w", err)}
 	}
 	var started string
 	publish := func() error {

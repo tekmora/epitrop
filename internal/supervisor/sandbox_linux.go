@@ -104,7 +104,7 @@ func buildSandboxCommand(command []string, sandbox config.SandboxConfig, opts sa
 	}
 	self, err := sandboxProgram()
 	if err != nil {
-		return jobCommand{}, err
+		return jobCommand{}, fmt.Errorf("sandbox: %w", err)
 	}
 	args := systemdRunArgs(tools.SystemdRun, scope, sandbox)
 	args = append(args, self, GuardCommand, "--scope", scope, "--parent", strconv.Itoa(os.Getpid()), "--")

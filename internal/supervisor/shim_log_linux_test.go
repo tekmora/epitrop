@@ -9,21 +9,27 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/tekmora/epitrop/internal/broker"
+	"github.com/tekmora/epitrop/internal/config"
 	"github.com/tekmora/epitrop/internal/eventlog"
 	"github.com/tekmora/epitrop/internal/jobfailure"
 	"golang.org/x/sys/unix"
 )
 
 func eventField(t *testing.T, cfg shimConfig, typ, key string) string {
+	t.Helper()
+	return diagnosticField(t, shimEvent(t, cfg, typ), key)
+}
+
+func shimEvent(t *testing.T, cfg shimConfig, typ string) eventlog.Record {
 	t.Helper()
 	w, err := shimWriter(cfg)
 	if err != nil {
@@ -37,10 +43,10 @@ func eventField(t *testing.T, cfg shimConfig, typ, key string) string {
 		if rec.Type != typ {
 			continue
 		}
-		return diagnosticField(t, rec, key)
+		return rec
 	}
 	t.Fatalf("missing %s", typ)
-	return ""
+	return eventlog.Record{}
 }
 
 func diagnosticField(t *testing.T, rec eventlog.Record, key string) string {
@@ -121,11 +127,12 @@ func TestScopeCleanupPreservesConflict(t *testing.T) {
 
 func watchConflict(t *testing.T, cfg shimConfig) (*jobfailure.Watcher, *broker.DeadLetters) {
 	t.Helper()
-	dl, err := broker.NewDeadLetters([]broker.ClassSpec{
-		{Name: "time-limit", Signatures: []string{"context deadline exceeded"}, MaxRetries: 1},
-		{Name: "rebase-conflict", Signatures: []string{`^CONFLICT \(`}},
-		{Name: "other"},
-	}, "other", 1)
+	example, err := config.Load(testContext(t), filepath.Join("..", "..", "docs", "config.example.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := example.Broker.DeadLetter
+	dl, err := broker.NewDeadLetters(spec.Specs(), spec.Fallback, spec.Capacity)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +142,8 @@ func watchConflict(t *testing.T, cfg shimConfig) (*jobfailure.Watcher, *broker.D
 	}
 	head := func(context.Context) (uint64, error) { return 0, nil }
 	output := func(context.Context, string) (string, error) {
-		return string(mustReadLogFile(t, cfg.LogPath)), nil
+		body := mustReadLogFile(t, cfg.LogPath)
+		return string(body[max(0, len(body)-jobfailure.MaxOutputBytes):]), nil
 	}
 	watcher, err := jobfailure.New(dl, w.ReplayAfter, head, w.AppendChecked, output)
 	if err != nil {
@@ -147,30 +155,20 @@ func watchConflict(t *testing.T, cfg shimConfig) (*jobfailure.Watcher, *broker.D
 	return watcher, dl
 }
 
-func fullGuardLog(t *testing.T) (*rotatingLog, *os.File, int) {
+type blockedGuardLog struct{ blockedLineWriter }
+
+func (*blockedGuardLog) Close() error { return nil }
+
+func waitForGuardWriteBeforeCleanup(t *testing.T, entered <-chan struct{}) {
 	t.Helper()
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
+	// Hold the copier in Write before the first cleanup query.
+	control := scopeControl
+	t.Cleanup(func() { scopeControl = control })
+	wait := sync.OnceFunc(func() { awaitWriteEntry(t, entered) })
+	scopeControl = func(ctx context.Context, ctl string, args ...string) (string, error) {
+		wait()
+		return control(ctx, ctl, args...)
 	}
-	t.Cleanup(func() { closeJobPipe(r); closeJobPipe(w) })
-	raw, err := r.SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var size int
-	controlErr := raw.Control(func(fd uintptr) { size, err = unix.FcntlInt(fd, unix.F_GETPIPE_SZ, 0) })
-	if err = errors.Join(err, controlErr); err != nil || size <= 0 {
-		t.Fatalf("pipe size = %d, %v", size, err)
-	}
-	until := time.Now().Add(10 * time.Second)
-	if err = errors.Join(r.SetReadDeadline(until), w.SetWriteDeadline(until)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = w.Write(make([]byte, size)); err != nil {
-		t.Fatal(err)
-	}
-	return &rotatingLog{file: w, maxBytes: logReadBufferBytes}, r, size
 }
 
 func TestGuardBlockedRefusalOutput(t *testing.T) {
@@ -178,7 +176,14 @@ func TestGuardBlockedRefusalOutput(t *testing.T) {
 	dir := fakeScopeManager(t, "present")
 	fakeKillControl(t, "/app.slice/"+oldScope, false)
 	command := scopedTestCommand(t, "fork-error", cfg.Command)
-	log, r, size := fullGuardLog(t)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	guardTimer := time.AfterFunc(15*time.Second, unblock)
+	defer guardTimer.Stop()
+	writer := &blockedGuardLog{blockedLineWriter{entered: entered, release: release}}
+	log := &rotatingLog{file: writer, maxBytes: logReadBufferBytes}
+	waitForGuardWriteBeforeCleanup(t, entered)
 	drain := drainRefused
 	t.Cleanup(func() { drainRefused = drain })
 	failed := errors.New("drain failed")
@@ -187,9 +192,10 @@ func TestGuardBlockedRefusalOutput(t *testing.T) {
 		if got := countEvents(t, cfg.EventLogDir, "job.refused"); got != 1 {
 			t.Errorf("refusals before drain = %d, want 1", got)
 		}
-		if _, err := io.ReadFull(r, make([]byte, size)); err != nil {
-			t.Fatal(err)
+		if !guardTimer.Stop() || writer.buf.String() != "" {
+			t.Error("copier did not stay blocked through the refusal append")
 		}
+		unblock()
 		return errors.Join(drain(out, timeout), failed)
 	}
 	err := runBuiltJob(testContext(t), cfg, command, log, "")
@@ -199,10 +205,10 @@ func TestGuardBlockedRefusalOutput(t *testing.T) {
 	if err = log.Close(); err != nil {
 		t.Fatal(err)
 	}
-	body, err := io.ReadAll(r)
-	before, _, found := strings.Cut(string(body), "epitrop: job-shim: refusal refused:")
-	if err != nil || !found || !strings.Contains(before, "start /bin/sh") {
-		t.Fatalf("want guard output before refusal line, got %q, %v", body, err)
+	body := writer.buf.String()
+	before, after, found := strings.Cut(body, "epitrop: job-shim: refusal refused: ")
+	if !found || !strings.Contains(before, "start /bin/sh") || after != "see the job.refused event\n" {
+		t.Fatalf("want guard output before refusal pointer, got %q", body)
 	}
 }
 
@@ -307,6 +313,7 @@ func checkGuardDeadline(t *testing.T, phase string) {
 func TestScopeDiagnosticsReplay(t *testing.T) {
 	old, current := eventlog.State{}, eventlog.State{}
 	for _, tc := range []struct{ typ, fields, extra string }{
+		{"job.refused", `"state":"dead","shim_pid":43,"reason":"failed"`, `"cleared_scope":"epitrop-job-0123456789abcdef.scope"`},
 		{"job.started", `"state":"running","pid":42,"shim_pid":43`, `"cleared_scope":"epitrop-job-0123456789abcdef.scope"`},
 		{"job.exited", `"state":"dead","code":7`, `"cleanup":"context deadline exceeded","start":"unknown"`},
 	} {
@@ -321,5 +328,99 @@ func TestScopeDiagnosticsReplay(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(old, current) {
 			t.Fatalf("%s changed replay: %+v vs %+v, %v", tc.typ, old, current, err)
 		}
+	}
+}
+
+func previousScopeJob(t *testing.T, mode string) shimConfig {
+	t.Helper()
+	cfg := validShimConfig(t, "previous")
+	fakeScopeManager(t, mode)
+	if err := writeTestRecord(cfg, 42, "t1", oldScope); err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func refuseManagerQuery(t *testing.T, cfg shimConfig) error {
+	t.Helper()
+	control := scopeControl
+	defer func() { scopeControl = control }()
+	scopeControl = func(context.Context, string, ...string) (string, error) {
+		return "", context.DeadlineExceeded
+	}
+	return runShim(cfg)
+}
+
+func TestScopeRefusalPreservesConflict(t *testing.T) {
+	cfg := previousScopeJob(t, "gone")
+	watcher, dl := watchConflict(t, cfg)
+	if err := refuseManagerQuery(t, cfg); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("want manager timeout, got %v", err)
+	}
+	if reason := eventField(t, cfg, "job.refused", "reason"); !strings.Contains(reason, context.DeadlineExceeded.Error()) {
+		t.Fatalf("missing timeout in refusal reason %q", reason)
+	}
+	cfg.Command = []string{"/bin/sh", "-c", `echo 'CONFLICT (content): Merge conflict in go.sum'; exit 7`}
+	if err := runShim(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := watcher.Poll(testContext(t)); err != nil {
+		t.Fatal(err)
+	}
+	if got := eventField(t, cfg, jobfailure.RecordType, "class"); got != "rebase-conflict" || dl.Len(got) != 1 {
+		t.Fatalf("want parked rebase-conflict, got %q", got)
+	}
+}
+
+func TestScopeRefusalAppendFailure(t *testing.T) {
+	cfg := previousScopeJob(t, "gone")
+	if err := os.MkdirAll(filepath.Join(cfg.EventLogDir, "events", "HEAD.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := refuseManagerQuery(t, cfg)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, unix.EISDIR) {
+		t.Fatalf("want manager timeout and refusal append failure, got %v", err)
+	}
+	first, _, _ := strings.Cut(err.Error(), "\n")
+	if got := string(mustReadLogFile(t, cfg.LogPath)); got != "epitrop: "+first+"\n" || !strings.Contains(got, context.DeadlineExceeded.Error()) {
+		t.Fatalf("missing full refusal cause in %q", got)
+	}
+}
+
+func TestScopeUnexpectedOutputPrivate(t *testing.T) {
+	cfg := previousScopeJob(t, "unexpected")
+	err := runShim(cfg)
+	rec := shimEvent(t, cfg, "job.refused")
+	reason := diagnosticField(t, rec, "reason")
+	if err == nil || !strings.Contains(reason, "unexpected systemctl response for scope "+oldScope) {
+		t.Fatalf("want manager response error, got %v, reason %q", err, reason)
+	}
+	if strings.Contains(err.Error(), "unrelated.scope") || strings.Contains(string(rec.Payload), "unrelated.scope") {
+		t.Fatalf("manager output in error %v or event %q", err, reason)
+	}
+}
+
+func TestScopeClearedBeforeRefusal(t *testing.T) {
+	for _, phase := range []string{"hosts", "launch"} {
+		t.Run(phase, func(t *testing.T) {
+			cfg := previousScopeJob(t, "present")
+			missing := filepath.Join(t.TempDir(), "missing")
+			want := "job-shim: start "
+			if phase == "hosts" {
+				cfg.Sandbox = config.SandboxConfig{Mode: "enforce", Network: "none"}
+				t.Setenv("TMPDIR", missing)
+				want = "job-shim: hosts directory:"
+			} else {
+				cfg.Command = []string{missing}
+			}
+			err := runShim(cfg)
+			if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("want %s refusal, got %v", phase, err)
+			}
+			checkClearedScope(t, cfg, "job.refused", true)
+			if !fileHas(t, cfg.LogPath, "epitrop: "+err.Error()+"\n") {
+				t.Errorf("%s refusal line lost its cause", phase)
+			}
+		})
 	}
 }
