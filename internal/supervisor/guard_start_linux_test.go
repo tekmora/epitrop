@@ -7,6 +7,8 @@ package supervisor
 
 import (
 	"bytes"
+	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -15,10 +17,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestGuardDeadlineRefusalNamesJobLog(t *testing.T) {
+func TestGuardDeadlineUnknownNamesJobLog(t *testing.T) {
 	var release bytes.Buffer
 	err := releaseGuard(&release, preclosedFile(t))
-	if err == nil || !strings.Contains(err.Error(), "job log") || release.String() != guardRelease {
+	if !errors.Is(err, errGuardStartUnknown) || !strings.Contains(err.Error(), "job log") || release.String() != guardRelease {
 		t.Fatalf("release = %q, deadline error = %v, want job log hint", release.String(), err)
 	}
 }
@@ -51,9 +53,11 @@ func TestGuardRequiresRelease(t *testing.T) {
 			case "wrong-byte":
 				cmd.Stdin = strings.NewReader("0")
 			}
-			out, err := cmd.CombinedOutput()
-			if exitCode(err) != 125 || bytes.Contains(out, []byte("started")) || !bytes.Contains(out, []byte("wait for shim")) {
-				t.Fatalf("guard = %v, %q, want refusal without start", err, out)
+			var log bytes.Buffer
+			cmd.Stderr = &log
+			out, err := cmd.Output()
+			if exitCode(err) != 125 || string(out) != "-" || strings.Contains(log.String(), "started") || !strings.Contains(log.String(), "wait for shim") {
+				t.Fatalf("guard = %v, reply %q, log %q, want refusal without start", err, out, log.String())
 			}
 		})
 	}
@@ -103,7 +107,7 @@ func scopedTestCommand(t *testing.T, mode string, argv []string) jobCommand {
 }
 
 func TestGuardPublication(t *testing.T) {
-	for _, mode := range []string{"inside", "missing"} {
+	for _, mode := range []string{"inside", "missing", "no-release", "fork-error"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := validShimConfig(t, "publication")
 			fakeScopeManager(t, "gone")
@@ -134,8 +138,8 @@ func checkGuardPublication(t *testing.T, cfg shimConfig, mode string, err error)
 	t.Helper()
 	starts := countEvents(t, cfg.EventLogDir, "job.started")
 	ready := jobLogHasLines(cfg.LogPath, "ready")
-	if mode == "missing" {
-		if err == nil || !strings.Contains(err.Error(), "job log") || starts != 0 || ready || countEvents(t, cfg.EventLogDir, "job.refused") != 1 {
+	if mode != "inside" {
+		if !errors.Is(err, errGuardRefused) || !strings.Contains(err.Error(), "job log") || starts != 0 || ready || countEvents(t, cfg.EventLogDir, "job.refused") != 1 {
 			t.Fatalf("guard refusal = %v, starts=%d, ready=%t", err, starts, ready)
 		}
 	} else if err != nil || starts != 1 || !ready {
@@ -153,7 +157,7 @@ func TestGuardSandboxArgvOutput(t *testing.T) {
 	}
 }
 
-func TestGuardRefusalDrainsReason(t *testing.T) {
+func TestGuardMissingReplyDrainsReason(t *testing.T) {
 	cfg := validShimConfig(t, "reason")
 	fakeKillControl(t, "/app.slice/"+oldScope, false)
 	fakeScopeManager(t, "gone")
@@ -174,11 +178,50 @@ exit 125`
 	const runs = 50
 	for i := 0; i < runs; i++ {
 		err = runBuiltJob(testContext(t), cfg, command, log)
-		if err == nil || !strings.Contains(err.Error(), "guard did not confirm") {
-			t.Fatalf("run %d: refusal = %v", i, err)
+		if err != nil {
+			t.Fatalf("run %d: %v", i, err)
 		}
 	}
+	checkGuardRuns(t, cfg.EventLogDir, cfg.LogPath, runs)
 	if got := bytes.Count(mustReadLogFile(t, cfg.LogPath), []byte("guard refused\n")); got != runs {
 		t.Fatalf("guard diagnostics = %d, want %d", got, runs)
+	}
+}
+
+func TestGuardRefusalWriteError(t *testing.T) {
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeJobPipe(full)
+	cmd := testGuard(t, "missing", "exit 0")
+	var log bytes.Buffer
+	cmd.Stdout, cmd.Stderr = full, &log
+	err = cmd.Run()
+	if exitCode(err) != 125 || !strings.Contains(log.String(), "open scope kill control") || !strings.Contains(log.String(), unix.ENOSPC.Error()) {
+		t.Fatalf("guard = %v, log %q, want both open and reply errors", err, log.String())
+	}
+}
+
+func TestGuardAnswerAfterBrokenRelease(t *testing.T) {
+	for _, tc := range []struct {
+		reply string
+		want  error
+	}{{"-", errGuardRefused}, {"", errGuardStartUnknown}, {"?", errGuardStartUnknown}, {"+", nil}} {
+		t.Run("reply="+tc.reply, func(t *testing.T) {
+			ack, child, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeJobPipe(ack)
+			_, err = child.WriteString(tc.reply)
+			if err = errors.Join(err, child.Close()); err != nil {
+				t.Fatal(err)
+			}
+			err = releaseGuard(preclosedFile(t), ack)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("reply %q after failed release = %v, want %v", tc.reply, err, tc.want)
+			}
+		})
 	}
 }

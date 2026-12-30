@@ -12,6 +12,11 @@ import (
 	"time"
 )
 
+var (
+	errGuardRefused      = errors.New("guard did not confirm child start: no child started (see the job log for the guard's reason)")
+	errGuardStartUnknown = errors.New("guard did not confirm child start")
+)
+
 // Serialize cancellation and collection while the unreaped leader still
 // pins the process group. WaitDelay would kill the guard alone.
 type jobProcess struct {

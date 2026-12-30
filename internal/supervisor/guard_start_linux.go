@@ -18,10 +18,12 @@ import (
 )
 
 const (
-	guardRelease      = "1"
-	guardStarted      = "+"
-	guardStartTimeout = scopeConfirmPolls * scopeConfirmInterval
+	guardRelease    = "1"
+	guardStarted    = "+"
+	guardNotStarted = "-"
 )
+
+var guardStartTimeout = scopeConfirmPolls * scopeConfirmInterval
 
 // Only the guard uses stdin and stdout for the handshake. Both job streams
 // go to the shim's log pipe on stderr. A successful write alone could reach
@@ -53,27 +55,33 @@ func startScopedJob(cmd *exec.Cmd, publish func() error) (err error) {
 }
 
 func releaseGuard(release io.Writer, ack *os.File) error {
-	if _, err := io.WriteString(release, guardRelease); err != nil {
-		return fmt.Errorf("release guard: %w (see the job log for the guard's reason)", err)
+	// Even a guard that closed stdin can have left a refusal in the pipe.
+	_, writeErr := io.WriteString(release, guardRelease)
+	answer, err := guardAnswer(ack)
+	if err == nil {
+		switch answer {
+		case guardStarted:
+			return nil
+		case guardNotStarted:
+			return errors.Join(errGuardRefused, writeErr)
+		default:
+			err = errors.New("invalid guard handshake")
+		}
 	}
-	if err := ack.SetReadDeadline(time.Now().Add(guardStartTimeout)); err != nil {
-		return fmt.Errorf("set guard acknowledgment deadline: %w (see the job log for the guard's reason)", err)
-	}
-	if err := readGuardByte(ack, guardStarted); err != nil {
-		return fmt.Errorf("guard did not confirm child start: %w (see the job log for the guard's reason)", err)
-	}
-	return nil
+	return fmt.Errorf("%w: %w (see the job log for the guard's reason)", errGuardStartUnknown, errors.Join(err, writeErr))
 }
 
-func readGuardByte(f *os.File, want string) error {
+func guardAnswer(ack *os.File) (string, error) {
+	if err := ack.SetReadDeadline(time.Now().Add(guardStartTimeout)); err != nil {
+		return "", fmt.Errorf("set guard acknowledgment deadline: %w", err)
+	}
+	return readGuardByte(ack)
+}
+
+func readGuardByte(f *os.File) (string, error) {
 	var b [1]byte
-	if _, err := f.Read(b[:]); err != nil {
-		return err
-	}
-	if string(b[:]) != want {
-		return errors.New("invalid guard handshake")
-	}
-	return nil
+	_, err := io.ReadFull(f, b[:])
+	return string(b[:]), err
 }
 
 func pendingGuardStop(drop <-chan os.Signal) syscall.Signal {
@@ -103,7 +111,11 @@ func waitGuardRelease(drop <-chan os.Signal, polls int) (syscall.Signal, error) 
 			return 0, err
 		}
 		if n > 0 {
-			return 0, readGuardByte(os.Stdin, guardRelease)
+			release, err := readGuardByte(os.Stdin)
+			if err == nil && release != guardRelease {
+				err = errors.New("invalid guard handshake")
+			}
+			return 0, err
 		}
 	}
 	return 0, errors.New("guard timed out waiting for the shim")

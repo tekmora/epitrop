@@ -37,9 +37,7 @@ func TestHelperProcessGuard(t *testing.T) {
 			t.Fatal("guard stayed on the initial thread")
 		}
 	}
-	if args[0] == "timeout" {
-		guardReleasePolls = 2
-	}
+	installGuardLaunch(args[0])
 	if args[0] == "stop-at-ack" {
 		stopDuringAck(t, args[2:])
 		return

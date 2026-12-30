@@ -355,6 +355,10 @@ func TestHelperSlowScopeShim(t *testing.T) {
 	if len(args) == 0 {
 		return
 	}
+	mode := "inside"
+	if args[0] != "__job-shim" {
+		mode, args = args[0], args[1:]
+	}
 	cfg, err := parseShimArgs(args)
 	if err != nil {
 		t.Fatal(err)
@@ -372,7 +376,7 @@ func TestHelperSlowScopeShim(t *testing.T) {
 	withToolLookPath(t, "systemctl", filepath.Join(filepath.Dir(cfg.LogPath), "systemctl"))
 	scopeCollectGrace = 1500 * time.Millisecond
 	fakeKillControl(t, "/app.slice/"+oldScope, false)
-	if err = runBuiltJob(testContext(t), cfg, scopedTestCommand(t, "inside", cfg.Command), log); err != nil {
+	if err = runBuiltJob(testContext(t), cfg, scopedTestCommand(t, mode, cfg.Command), log); err != nil {
 		t.Fatal(err)
 	}
 }

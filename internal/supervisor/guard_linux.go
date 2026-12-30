@@ -81,10 +81,15 @@ var acknowledgeGuard = func() error {
 	return err
 }
 
+func refuseGuardStart(cause error) error {
+	_, err := os.Stdout.WriteString(guardNotStarted)
+	return errors.Join(cause, err)
+}
+
 func guardCommand(scope string, parent int, argv []string, drop, death <-chan os.Signal) (code int, err error) {
 	kill, err := openScopeKill(os.Getpid(), scope)
 	if err != nil {
-		return 0, err
+		return 0, refuseGuardStart(err)
 	}
 	defer func() { err = errors.Join(err, kill.Close()) }()
 	if os.Getppid() != parent {
@@ -105,7 +110,7 @@ func launchGuardChild(cmd *exec.Cmd, parent int, drop, death <-chan os.Signal, k
 		return guardSignalExit(sig)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("wait for shim: %w", err)
+		return 0, refuseGuardStart(fmt.Errorf("wait for shim: %w", err))
 	}
 	if os.Getppid() != parent {
 		return 0, endGuardScope(kill)
@@ -114,7 +119,7 @@ func launchGuardChild(cmd *exec.Cmd, parent int, drop, death <-chan os.Signal, k
 		return guardSignalExit(sig)
 	}
 	if err = startGuardChild(cmd); err != nil {
-		return 0, fmt.Errorf("start %s: %w", cmd.Args[0], err)
+		return 0, refuseGuardStart(fmt.Errorf("start %s: %w", cmd.Args[0], err))
 	}
 	if pendingGuardStop(drop) != 0 {
 		return 0, endGuardScope(kill)

@@ -232,21 +232,21 @@ func runShim(cfg shimConfig) error {
 
 func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rotLog *rotatingLog) error {
 	epitropLog := rotLog.lineWriter()
-	out, cmd, started, err := startConfirmedJob(runCtx, cfg, command, rotLog)
+	out, cmd, started, startErr := startConfirmedJob(runCtx, cfg, command, rotLog)
 	finishScope := func() error { return cmd.finishScope(epitropLog) }
-	if err != nil {
+	if out == nil {
 		cleanupErr := finishScope()
-		return errors.Join(refuseJob(cfg, epitropLog, err), cleanupErr)
+		return errors.Join(refuseJob(cfg, epitropLog, startErr), cleanupErr)
 	}
 	writer, err := shimWriter(cfg)
 	if err == nil {
 		err = appendStarted(writer, cfg, cmd.Process.Pid, started)
 	}
 	if err != nil {
-		return errors.Join(killAndCollect(cmd, err), finishScope(), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
+		return errors.Join(startErr, killAndCollect(cmd, err), finishScope(), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
 	}
 	waitErr := cmd.waitUncollected(runCtx)
-	return errors.Join(waitErr, waitAndRecordExit(runCtx, writer, cfg, cmd.Cmd, out, finishScope))
+	return errors.Join(startErr, waitErr, waitAndRecordExit(runCtx, writer, cfg, cmd.Cmd, out, finishScope))
 }
 
 // errLockBusy marks a lock another process holds. holdLock on Linux wraps it; the
@@ -314,7 +314,8 @@ func jobDeadline(cfg shimConfig) time.Duration {
 	return maxJobRuntime
 }
 
-// The caller owns scope cleanup even when launch fails.
+// A non-nil output means the caller must record and collect a run, even
+// when a diagnostic or pipe close failed. The caller always owns cleanup.
 func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog) (*jobOutput, *jobProcess, string, error) {
 	// #nosec G204 -- job command comes from validated operator config and is
 	// executed as argv without a shell.
@@ -328,8 +329,17 @@ func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, 
 	cmd.Stdout, cmd.Stderr = pipeW, pipeW
 	prepareProcess(cmd, command.Scope != "")
 	started, err := launchJob(job, cfg, command)
-	err = errors.Join(err, pipeW.Close())
-	if err != nil {
+	closeErr := pipeW.Close()
+	// The pinned control proves publication succeeded. From then on only
+	// the guard can establish that no child ran.
+	if job.kill != nil && !errors.Is(err, errGuardRefused) {
+		if errors.Is(err, errGuardStartUnknown) {
+			_, logErr := fmt.Fprintf(log.lineWriter(), "epitrop: %s. This run counts as started.\n", egressproxy.ErrorLine(err))
+			err = errors.Join(logErr, job.finish(true))
+		}
+		return out, job, started, errors.Join(err, closeErr)
+	}
+	if err = errors.Join(err, closeErr); err != nil {
 		if cmd.Process != nil {
 			err = errors.Join(killAndCollect(job, err), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
 		} else {

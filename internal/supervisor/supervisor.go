@@ -228,7 +228,9 @@ func (s *Supervisor) Start(ctx context.Context, name string) error {
 // what a daemon wants. A caller that needs a run of its own has to learn that it got none.
 //
 // If the shim finds the job lock busy after the idle check, both Start and StartOnce
-// report that the shim exited without recording a start.
+// report that the shim exited without recording a start. If a competing stop
+// changes the job to stopped between the replay before spawning the shim and
+// the final replay, both return an error wrapping ErrStoppedBeforeStart instead.
 func (s *Supervisor) StartOnce(ctx context.Context, name string) error {
 	if err := readyContext(ctx, "start"); err != nil {
 		return err
