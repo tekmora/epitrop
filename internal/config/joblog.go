@@ -42,6 +42,7 @@ type jobLogRecord struct {
 	openInfo     os.FileInfo
 	openFold     foldedLogPath
 	entryFold    foldedLogPath
+	dirs         []foldedLogPath
 	rotBases     []foldedLogPath
 	rotVia       []rotatedLogVia
 	rotatedFiles []existingLogFile
@@ -104,12 +105,19 @@ func buildJobLogRecord(path string) (jobLogRecord, error) {
 	if entry != open {
 		entryFold = foldLogPath(entry)
 	}
+	// The walk includes links and missing directories, then the open target.
+	// Only the preceding names can be used as directories.
+	var dirs []foldedLogPath
+	for i := 0; i+1 < len(via); i++ {
+		dirs = append(dirs, foldLogPath(via[i]))
+	}
 	return jobLogRecord{
 		open:      open,
 		entry:     entry,
 		openInfo:  statExisting(open),
 		openFold:  openFold,
 		entryFold: entryFold,
+		dirs:      dirs,
 		rotBases:  foldRotatedCandidates(open, entry),
 		rotVia:    foldRotatedVia(via),
 	}, nil

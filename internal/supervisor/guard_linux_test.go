@@ -203,15 +203,13 @@ func checkGuardDropsStop(t *testing.T, name string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ready := filepath.Join(t.TempDir(), "ready")
-	cmd := testGuard(t, "inside", `trap 'exit 7' "$1"; echo ready > "$2"; `+boundedLoop("", 10*time.Millisecond, 500), name, ready)
-	if err = cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	root := t.TempDir()
+	ready := guardSyncFIFO(t, filepath.Join(root, "ready"))
+	wait := guardSyncFIFO(t, filepath.Join(root, "wait"))
+	const script = `trap 'exit 7' "$1"; printf r > "$2" && read -r -t 8 -n 1 < "$3"`
+	cmd := testGuard(t, "inside", `exec "$@"`, "/bin/bash", "-c", script, "child", name, ready.Name(), wait.Name())
+	startReadyGuard(t, cmd, ready)
 	pid := cmd.Process.Pid
-	if !waitUntil(func() bool { return fileSize(ready) > 0 }) {
-		t.Fatal("child did not install its trap")
-	}
 	logGuardThreads(t, pid)
 	if err = guardedKill(pid, unix.SIGUSR1, unix.Kill); err != nil {
 		t.Fatal(err)
@@ -222,6 +220,18 @@ func checkGuardDropsStop(t *testing.T, name string) {
 	if err = cmd.Wait(); exitCode(err) != 7 {
 		t.Fatalf("guard exit = %v, want child trap's 7", err)
 	}
+}
+
+// The child can be ready before the guard checks for a stop during fork.
+func startReadyGuard(t *testing.T, cmd *exec.Cmd, ready *os.File) {
+	t.Helper()
+	ack := guardSyncFIFO(t, ready.Name()+".ack")
+	cmd.Stdout = ack
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	requireGuardByte(t, ack, guardStarted)
+	requireGuardByte(t, ready, "r")
 }
 
 func logGuardThreads(t *testing.T, pid int) {
@@ -248,7 +258,7 @@ func TestConfirmJobScopeRefusesGuardImageImmediately(t *testing.T) {
 }
 
 // Exit with a running child so Linux, not a test double, delivers SIGUSR1.
-// The guard and its child inherit the output pipe. Both must die for EOF.
+// The guard and its child inherit the stderr pipe. Both must die for EOF.
 func TestHelperGuardParent(t *testing.T) {
 	args := argsAfterDash(os.Args)
 	if len(args) == 0 {
@@ -258,7 +268,7 @@ func TestHelperGuardParent(t *testing.T) {
 	script := `for fd in /proc/self/fd/*; do
   if test "$fd" -ef "$2"; then echo leaked; exit 1; fi
 done
-echo "$$" > "$1"; `
+echo "$$" > "$1" && printf r > "$3"; `
 	if args[1] != "orphan" {
 		// A regular file cannot kill a cgroup. End the child on either
 		// write so the test can check which file received it.
@@ -268,14 +278,10 @@ echo "$$" > "$1"; `
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	cmd := testGuardIn(t, root, args[1], script, args[0], guardControl(root))
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if !waitUntil(func() bool { return fileSize(args[0]) > 0 }) {
-		t.Fatal("guard child never started")
-	}
+	ready := guardSyncFIFO(t, filepath.Join(root, "ready"))
+	cmd := testGuardIn(t, root, args[1], script, args[0], guardControl(root), ready.Name())
+	cmd.Stderr = os.Stderr
+	startReadyGuard(t, cmd, ready)
 	if args[1] != "orphan" {
 		control := guardControl(root)
 		if err := os.Rename(control, control+".opened"); err != nil {
@@ -321,7 +327,7 @@ func checkOpenedKillFile(t *testing.T, mode string) {
 	control := guardControl(root)
 	opened := mustReadLogFile(t, control+".opened")
 	replaced := mustReadLogFile(t, control)
-	if err != nil || string(out) != guardStarted {
+	if err != nil || len(out) != 0 {
 		t.Fatalf("guard after parent exit = %q, %v", out, err)
 	}
 	if string(opened) != "1" || len(replaced) != 0 {

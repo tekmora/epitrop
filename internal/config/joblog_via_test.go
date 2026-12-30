@@ -7,6 +7,47 @@ import (
 	"testing"
 )
 
+func TestLoadJobLogPathThroughJobState(t *testing.T) {
+	for _, tc := range []struct{ name, path, owner, kind string }{
+		{"missing_record", "jobs/job-b.json/output.log", "job-b", "record"},
+		{"lock", "jobs/job-b.lock/output.log", "job-b", "lock"},
+		{"nested", "jobs/job-b.json/sub/output.log", "job-b", "record"},
+		{"own", "jobs/job-a.json/output.log", "job-a", "record"},
+		{"symlink", "alias/job-b.json/output.log", "job-b", "record"},
+		{"case", "JOBS/JOB-B.JSON/output.log", "job-b", "record"},
+		{"beside", "jobs/output.log", "", ""},
+		{"prefix", "jobs/job-b.json.d/output.log", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newAliasTempDir(t)
+			path := filepath.Join(dir, tc.path)
+			if tc.name == "symlink" {
+				mustMkdirAlias(t, filepath.Join(dir, "jobs"))
+				links := newResolvedTempDir(t)
+				mustSymlink(t, filepath.Join(dir, "jobs"), filepath.Join(links, "alias"))
+				path = filepath.Join(links, tc.path)
+			}
+			log := EventLogConfig{Dir: dir}
+			if tc.owner == "" {
+				mustMkdirAlias(t, filepath.Join(dir, "jobs"))
+				mustWriteAliasLogFile(t, log.JobRecordPath("job-b"))
+				if err := loadJobStateLog(t, dir, path); err != nil {
+					t.Fatalf("log beside existing record: %v", err)
+				}
+				return
+			}
+			state := log.JobRecordPath(tc.owner)
+			if tc.kind == "lock" {
+				state = log.JobLockPath(tc.owner)
+			}
+			want := fmt.Sprintf("config: jobs/0/log_path: job %q log %q or its rotations conflict with job %q %s %q", "job-a", path, tc.owner, tc.kind, state)
+			if err := loadJobStateLog(t, dir, path); err == nil || err.Error() != want {
+				t.Fatalf("Load(%q) = %v, want %q", path, err, want)
+			}
+		})
+	}
+}
+
 func TestLoadJobLogPathThroughRotatedName(t *testing.T) {
 	t.Run("chained_link_through_own_rotated_name", assertChainedLinkThroughOwnRotatedName)
 	t.Run("chained_link_existing_target_through_own_rotated_name", assertChainedLinkExistingTargetThroughOwnRotatedName)

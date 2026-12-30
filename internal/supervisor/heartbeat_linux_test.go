@@ -355,10 +355,17 @@ func TestHeartbeatStartSurvivesCompaction(t *testing.T) {
 	if got := eventlogJob(t, sup, "daemon"); got.StartRecordedAt != clk.Now().UTC().Format(time.RFC3339Nano) {
 		t.Errorf("later start did not replace the beat: %+v", got)
 	}
-	run["shim_pid"] = 44
-	appendHistory(t, sup, "job.adopted", "daemon", run)
+	other := map[string]any{"state": "running", "shim_pid": 44, "since": run["since"]}
+	appendHistory(t, sup, "job.adopted", "daemon", other)
 	if got := eventlogJob(t, sup, "daemon"); got.StartRecordedAt != "" {
 		t.Errorf("adoption inherited another shim's beat: %+v", got)
+	}
+	// A reused pid with another start time is another shim too.
+	appendHistory(t, sup, "job.started", "daemon", run)
+	run["since"] = clk.Now().UTC().Format(time.RFC3339Nano)
+	appendHistory(t, sup, "job.adopted", "daemon", run)
+	if got := eventlogJob(t, sup, "daemon"); got.StartRecordedAt != "" {
+		t.Errorf("adoption inherited the beat of a reused pid: %+v", got)
 	}
 }
 

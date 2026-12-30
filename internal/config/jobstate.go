@@ -40,6 +40,13 @@ func conflictingJobLog(state jobLogRecord, logs []jobLogRecord) (int, bool) {
 	if j, ok := duplicateJobLogOpen(state, logs); ok {
 		return j, true
 	}
+	for j := 0; j < len(logs); j++ {
+		for _, dir := range logs[j].dirs {
+			if sameFoldedLogPath(dir, state.entryFold) || sameFoldedLogPath(dir, state.openFold) {
+				return j, true
+			}
+		}
+	}
 	// The walk lists every name the state path steps through, its target included.
 	// Rotation renames or removes backup entries without opening their targets.
 	_, j, ok := rotatedLogViaOwner(state.rotVia, logs)
