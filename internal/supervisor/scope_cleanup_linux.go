@@ -23,6 +23,8 @@ import (
 
 var jobScopeName = regexp.MustCompile("^" + scopeNamePrefix + `[0-9a-fA-F]{16}\.scope$`)
 
+var scopeCollectGrace = time.Second
+
 func validateScopeName(scope string) error {
 	if !jobScopeName.MatchString(scope) {
 		return fmt.Errorf("invalid job scope %q", scope)
@@ -38,7 +40,7 @@ func clearPreviousScope(record string, log io.Writer) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("read previous job record: %w", err)
+		return fmt.Errorf("read previous job record %s: %w. Check that no copy of the job is running before removing the file", record, err)
 	}
 	if rec.Scope != "" {
 		return clearJobScope(rec.Scope, log)
@@ -93,6 +95,13 @@ func clearJobScope(scope string, log io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
+	// The manager can still list an empty scope while collecting it. If the
+	// grace period interrupts a query, confirm presence again before killing.
+	grace, stop := context.WithTimeout(ctx, scopeCollectGrace)
+	defer stop()
+	if err = waitScopeGone(grace, ctl, scope); !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
 	present, err := scopePresent(ctx, ctl, scope)
 	if err != nil || !present {
 		return err
@@ -114,10 +123,10 @@ func waitScopeGone(ctx context.Context, ctl, scope string) error {
 			return err
 		}
 		if !sleepContext(ctx, scopeConfirmInterval) {
-			break
+			return fmt.Errorf("scope %s still present: %w", scope, ctx.Err())
 		}
 	}
-	return fmt.Errorf("scope %s still present after systemctl kill", scope)
+	return fmt.Errorf("scope %s still present after polling", scope)
 }
 
 // list-units returns an empty list for a collected scope. A failed request

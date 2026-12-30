@@ -26,17 +26,6 @@ const (
 	eventInterrupted = "job.interrupted"
 )
 
-type jobRecord struct {
-	Name      string `json:"name"`
-	PID       int    `json:"pid"`
-	ShimPID   int    `json:"shim_pid"`
-	StartedAt string `json:"started_at"`
-	LogPath   string `json:"log_path"`
-	Scope     string `json:"scope,omitempty"`
-}
-
-var jobRecordReadFile = os.ReadFile
-
 func (s *Supervisor) replayState(ctx context.Context) (eventlog.State, error) {
 	return s.replayStateWithReducer(ctx, JobReducer)
 }
@@ -324,24 +313,6 @@ func runningSandbox(rec jobRecord, replayed eventlog.Job) string {
 		return "unknown"
 	}
 	return replayed.Sandbox
-}
-
-func readJobRecord(path string) (jobRecord, bool) {
-	rec, err := loadJobRecord(path)
-	return rec, err == nil
-}
-
-// A start must distinguish a missing record from one it cannot check.
-func loadJobRecord(path string) (jobRecord, error) {
-	body, err := jobRecordReadFile(path) // #nosec G304 -- path is derived from configured state dir plus checked job name.
-	if err != nil {
-		return jobRecord{}, err
-	}
-	var rec jobRecord
-	if err = json.Unmarshal(body, &rec); err != nil {
-		return jobRecord{}, err
-	}
-	return rec, nil
 }
 
 // errSkipJobEvent stops an AppendChecked call without writing a record when the replayed

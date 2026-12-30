@@ -103,6 +103,20 @@ func TestRecordedRefusals(t *testing.T) {
 	}
 }
 
+func TestPreflightRefusesMissingSystemctl(t *testing.T) {
+	job := sandboxedSupervisorJob(t, "boxed", "true")
+	sup := testSupervisor(t, job)
+	t.Setenv("PATH", t.TempDir())
+	plantFakeScopeCommand(t)
+	err := sup.Preflight(job.Name)
+	if !errors.Is(err, exec.ErrNotFound) || !strings.Contains(err.Error(), "sandbox: systemctl:") {
+		t.Fatalf("Preflight = %v, want missing systemctl", err)
+	}
+	if starts := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); starts != 0 {
+		t.Fatalf("job.started events = %d, want none", starts)
+	}
+}
+
 // Preflight looks for the sandbox's tools the way the shim will, and starts nothing.
 func TestPreflightFindsWhatASandboxedStartNeeds(t *testing.T) {
 	sandboxed := testJob("boxed", longJobCommand(t))

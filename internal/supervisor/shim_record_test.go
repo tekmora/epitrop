@@ -111,6 +111,17 @@ func assertRecordMode(t *testing.T, path string) {
 	}
 }
 
+func TestWriteRecordRejectsFileAsStateDir(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := shimConfig{RecordPath: filepath.Join(blocker, "job.json")}
+	if err := writeRecord(cfg, 42, "2026-10-18T22:00:00Z", ""); err == nil || !strings.Contains(err.Error(), "mkdir state dir") {
+		t.Fatalf("writeRecord = %v, want mkdir state dir error", err)
+	}
+}
+
 func TestWriteRecordCreatesMissingDir(t *testing.T) {
 	dir := t.TempDir()
 	recordPath := filepath.Join(dir, "missing", "nested", "job.json")

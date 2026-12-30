@@ -124,6 +124,9 @@ func sandboxToolchain(sandbox config.SandboxConfig, tools sandboxTools) (sandbox
 	if tools.SystemdRun, err = resolveScopeRunner(); err != nil {
 		return sandboxTools{}, err
 	}
+	if _, err = resolveExecutable("systemctl"); err != nil {
+		return sandboxTools{}, fmt.Errorf("sandbox: systemctl: %w", err)
+	}
 	tools.Bwrap, err = resolveExecutable("bwrap")
 	if err != nil {
 		return sandboxTools{}, fmt.Errorf("sandbox: bwrap: %w", err)
