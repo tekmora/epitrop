@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // MaxLogBackupIndex is the highest rotated index the job shim creates or prunes.
@@ -374,9 +375,19 @@ type logPathStep struct {
 }
 
 func resolveLogPathStep(candidate string) logPathStep {
-	if target, ok := readLogPathSymlink(candidate); ok {
-		return logPathStep{target: target}
+	info, err := os.Lstat(candidate)
+	if err != nil {
+		return logPathStep{err: err}
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if target, err := os.Readlink(candidate); err == nil && target != "" {
+			return logPathStep{target: target}
+		}
+	} else if runtime.GOOS != "windows" {
+		// The walk resolves each parent, including components spliced from links.
+		return logPathStep{next: candidate}
+	}
+	// Preserve Windows case and long names, and retry unreadable or empty links.
 	next, err := filepath.EvalSymlinks(candidate)
 	return logPathStep{next: next, err: err}
 }
@@ -386,9 +397,13 @@ type logWalk struct {
 	walked             []string
 	steps, hops        int
 	lexical, overLimit bool
+	tooLong            bool
 }
 
 func (w logWalk) limitError() error {
+	if w.tooLong {
+		return errors.New("path is too long to resolve")
+	}
 	if w.overLimit {
 		return fmt.Errorf("path takes more than %d steps to resolve", maxLogPathResolveSteps)
 	}
@@ -436,6 +451,8 @@ func (w *logWalk) advance(candidate string, step logPathStep, pending []string) 
 	case errors.Is(step.err, fs.ErrNotExist):
 		w.key = candidate
 	case step.err != nil:
+		// A shorter relative open can still follow links in the lexical tail.
+		w.tooLong = errors.Is(step.err, syscall.ENAMETOOLONG)
 		w.lexical = true
 		return pending
 	default:
@@ -448,19 +465,6 @@ func (w *logWalk) advance(candidate string, step logPathStep, pending []string) 
 // splitLogPathComponents splits path on forward slashes and the host path separator.
 func splitLogPathComponents(path string) []string {
 	return strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == filepath.Separator })
-}
-
-// readLogPathSymlink returns path's link target when path is a symbolic link.
-func readLogPathSymlink(path string) (string, bool) {
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return "", false
-	}
-	target, err := os.Readlink(path)
-	if err != nil || target == "" {
-		return "", false
-	}
-	return target, true
 }
 
 // spliceLogPathTarget prepends target's components before rest, restarting at

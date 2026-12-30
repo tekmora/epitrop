@@ -328,6 +328,64 @@ func assertWalkLogPathTail(t *testing.T, in, wantKey string, wantTail []string) 
 	}
 }
 
+func TestLogPathSplitWalk(t *testing.T) {
+	root := newResolvedTempDir(t)
+	var prefix []string
+	for dir, n := root, len(root); n > 0 && dir != "/"; n-- {
+		prefix = append(prefix, dir)
+		dir = filepath.Dir(dir)
+	}
+	slices.Reverse(prefix)
+	file, link := root+"/file", root+"/link"
+	mustWriteAliasLogFile(t, file)
+	mustSymlink(t, "file", link)
+	mustSymlink(t, ".", root+"/p")
+	mustSymlink(t, "missing", root+"/dangling")
+	for _, hops := range []int{40, 39} {
+		t.Run(fmt.Sprintf("%d_directory_links", hops), func(t *testing.T) {
+			path := root + "/" + strings.Repeat("p/", hops) + "link"
+			walk := slices.Concat(prefix, slices.Repeat([]string{root + "/p", root}, hops), []string{link})
+			if hops == 40 {
+				assertJobLogKeys(t, path, link, link, walk, "")
+			} else {
+				assertJobLogKeys(t, path, file, link, append(walk, file), "")
+			}
+		})
+	}
+	for _, left := range []int{0, 1} {
+		t.Run(fmt.Sprintf("%d_steps_left", left), func(t *testing.T) {
+			dots := 4096 - len(prefix) - left
+			path := root + "/" + strings.Repeat("./", dots) + "file"
+			walk := slices.Concat(prefix, slices.Repeat([]string{root}, dots), []string{file})
+			wantErr := ""
+			if left == 0 {
+				wantErr = "path takes more than 4096 steps to resolve"
+			}
+			assertJobLogKeys(t, path, file, file, walk, wantErr)
+		})
+	}
+	t.Run("dangling_leaf", func(t *testing.T) {
+		leaf, target := root+"/dangling", root+"/missing"
+		assertJobLogKeys(t, leaf, target, leaf, append(prefix, leaf, target), "")
+	})
+	t.Run("non_directory", func(t *testing.T) {
+		path := file + "/child/../../link"
+		assertJobLogKeys(t, path, link, link, append(prefix, file, file+"/child", file, root, link), "")
+	})
+}
+
+func assertJobLogKeys(t *testing.T, path, wantOpen, wantEntry string, wantWalk []string, wantErr string) {
+	t.Helper()
+	open, entry, walked, err := newLogFoldTable(statExisting).jobLogKeys(path)
+	checkLoadWant(t, "jobLogKeys", err, wantErr)
+	if open != wantOpen || entry != wantEntry {
+		t.Fatalf("open, entry = %q, %q, want %q, %q", open, entry, wantOpen, wantEntry)
+	}
+	if !slices.Equal(walked, wantWalk) {
+		t.Fatalf("walk differs from expected sequence (got %d entries, want %d)", len(walked), len(wantWalk))
+	}
+}
+
 func TestLogPathCachedWalkMatchesPlainWalk(t *testing.T) {
 	folds := newLogFoldTable(statExisting)
 	for _, tc := range []struct {

@@ -6,8 +6,55 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"syscall"
 	"testing"
 )
+
+func TestLoadJobLogPathTooLongToResolve(t *testing.T) {
+	dir := filepath.Join(newResolvedTempDir(t), strings.Repeat("w", 80))
+	mustMkdirAlias(t, dir)
+	t.Chdir(dir)
+	deep := strings.Repeat(strings.Repeat("x", 250)+"/", 16)
+	path := deep + "out"
+	if err := os.MkdirAll(deep, 0o700); err != nil {
+		if errors.Is(err, syscall.ENAMETOOLONG) {
+			t.Skip("filesystem cannot create the relative directory tree")
+		}
+		t.Fatal(err)
+	}
+	mustMkdirAlias(t, "jobs")
+	record := (EventLogConfig{Dir: dir}).JobRecordPath("job-a")
+	mustSymlink(t, record, path)
+	abs := filepath.Join(dir, path)
+	if _, err := os.Lstat(abs); err == nil {
+		t.Skip("filesystem accepts the full absolute path")
+	} else if !errors.Is(err, syscall.ENAMETOOLONG) {
+		t.Fatal(err)
+	}
+	if got := resolveExistingAncestor(abs); got != abs {
+		t.Errorf("protected path = %q, want lexical tail %q", got, abs)
+	}
+	const reason = "path is too long to resolve"
+	t.Run("log", func(t *testing.T) {
+		checkLoadWant(t, "log", loadJobStateLog(t, dir, path), "jobs/0/log_path: "+reason)
+	})
+	t.Run("mkdir", func(t *testing.T) {
+		// Only the cleaned directory stays under the long working directory.
+		mustSymlink(t, "/", "up")
+		checkLoadWant(t, "mkdir", loadJobStateLog(t, dir, "up/../"+path), "jobs/0/log_path: "+reason)
+	})
+	t.Run("state", func(t *testing.T) {
+		body := fmt.Sprintf(`{"event_log":{"dir":%q},`, deep) + twoJobsLogPathConfig("a.log", "b.log")[1:]
+		_, err := Load(testContext(t), writeConfig(t, body))
+		checkLoadWant(t, "state", err, `job "job-a" record: `+reason)
+	})
+	// The relative open can still create the missing record through the link.
+	mustWriteAliasLogFile(t, path)
+	if !sameExistingFile(statExisting(path), statExisting(record)) {
+		t.Fatal("relative open did not reach the record")
+	}
+}
 
 func TestSameFoldedLogPath(t *testing.T) {
 	prefix := statAliasTempDir(t)
