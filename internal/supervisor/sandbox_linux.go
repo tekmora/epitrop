@@ -4,6 +4,7 @@ package supervisor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 )
 
 const (
+	sandboxPath       = "/usr/bin:/bin"
 	legacyTIOCSTIPath = "/proc/sys/dev/tty/legacy_tiocsti"
 	resolvedConfPath  = "/run/systemd/resolve/resolv.conf"
 
@@ -86,7 +88,7 @@ func buildSandboxCommand(command []string, sandbox config.SandboxConfig, opts sa
 	if sandbox.Network == "egress" {
 		inner = append(pastaArgs(tools.Pasta), inner...)
 	}
-	// Stop sends SIGTERM to the whole process group, which includes bwrap and pasta. Both
+	// Stop sends SIGTERM to the whole process group, which can include bwrap and pasta. Both
 	// would die on it, and bwrap's --die-with-parent would then SIGKILL the job before its
 	// own TERM handling ran. They start with TERM ignored (inherited across exec), and the
 	// job gets TERM back at its default just before it starts. SIGKILL, used for escalation
@@ -151,12 +153,25 @@ func sandboxToolchain(sandbox config.SandboxConfig, tools sandboxTools) (sandbox
 
 // The shim uses systemctl for cleanup and the guard uses kill for signal exits.
 func requireScopeTools() error {
-	for _, name := range [...]string{"systemctl", "kill"} {
-		if _, err := resolveExecutable(name); err != nil {
-			return fmt.Errorf("sandbox: %s: %w", name, err)
-		}
+	if _, err := resolveExecutable("systemctl"); err != nil {
+		return fmt.Errorf("sandbox: systemctl: %w", err)
+	}
+	if _, err := resolveGuardKill(); err != nil {
+		return fmt.Errorf("sandbox: kill: %w", err)
 	}
 	return nil
+}
+
+func resolveGuardKill() (string, error) {
+	var failures error
+	for _, dir := range filepath.SplitList(sandboxPath) {
+		path, err := resolveExecutable(filepath.Join(dir, "kill"))
+		if err == nil {
+			return path, nil
+		}
+		failures = errors.Join(failures, err)
+	}
+	return "", fmt.Errorf("no executable kill in %s: %w", sandboxPath, failures)
 }
 
 // resolveSignalEnv finds an env that supports --ignore-signal and --default-signal (GNU
@@ -389,7 +404,7 @@ func bwrapArgs(commandPath string, command []string, sandbox config.SandboxConfi
 	args = appendInputBinds(args, sandbox.Inputs)
 	args = appendHomeArgs(args, sandbox)
 	args = append(args, "--ro-bind", commandPath, commandPath, "--chdir", sandbox.Workspace)
-	args = append(args, "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", jobHome(sandbox), "--setenv", "TMPDIR", "/tmp")
+	args = append(args, "--setenv", "PATH", sandboxPath, "--setenv", "HOME", jobHome(sandbox), "--setenv", "TMPDIR", "/tmp")
 	for i := 0; i < len(busEnvNames); i++ {
 		args = append(args, "--unsetenv", busEnvNames[i])
 	}
@@ -499,7 +514,7 @@ func sandboxEnv(sandbox config.SandboxConfig, lookup func(string) (string, bool)
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
-	env := []string{"PATH=/usr/bin:/bin", "HOME=" + sandbox.Workspace, "TMPDIR=/tmp"}
+	env := []string{"PATH=" + sandboxPath, "HOME=" + sandbox.Workspace, "TMPDIR=/tmp"}
 	for i := 0; i < len(sandbox.EnvAllow); i++ {
 		if value, ok := lookup(sandbox.EnvAllow[i]); ok {
 			env = append(env, sandbox.EnvAllow[i]+"="+value)

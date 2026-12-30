@@ -74,6 +74,8 @@ func guardJob(scope string, parent int, argv []string) (int, error) {
 }
 
 var guardCgroupRoot = "/sys/fs/cgroup"
+var guardReleasePolls = scopeConfirmPolls
+var startGuardChild = (*exec.Cmd).Start
 
 func guardCommand(scope string, parent int, argv []string, drop, death <-chan os.Signal) (code int, err error) {
 	group, err := guardCgroup(scope)
@@ -93,18 +95,34 @@ func guardCommand(scope string, parent int, argv []string, drop, death <-chan os
 	ctx, cancel := context.WithTimeout(context.Background(), egressproxy.MaxRelayLife)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.Env = guardChildEnv(os.Environ())
 	cmd.SysProcAttr = &unix.SysProcAttr{Pdeathsig: unix.SIGKILL}
-	select {
-	case pending := <-drop:
-		if sig, ok := pending.(syscall.Signal); ok && sig != unix.SIGPIPE {
-			return guardSignalExit(sig)
-		}
-	default:
+	return launchGuardChild(cmd, scope, parent, drop, death, kill)
+}
+
+func launchGuardChild(cmd *exec.Cmd, scope string, parent int, drop, death <-chan os.Signal, kill *os.File) (int, error) {
+	sig, err := waitGuardRelease(drop, guardReleasePolls)
+	if sig != 0 {
+		return guardSignalExit(sig)
 	}
-	if err := cmd.Start(); err != nil {
-		return 0, fmt.Errorf("start %s: %w", argv[0], err)
+	if err != nil {
+		return 0, fmt.Errorf("wait for shim: %w", err)
+	}
+	if os.Getppid() != parent {
+		return 0, endGuardScope(scope, kill)
+	}
+	if sig = pendingGuardStop(drop); sig != 0 {
+		return guardSignalExit(sig)
+	}
+	if err = startGuardChild(cmd); err != nil {
+		return 0, fmt.Errorf("start %s: %w", cmd.Args[0], err)
+	}
+	if pendingGuardStop(drop) != 0 {
+		return 0, endGuardScope(scope, kill)
+	}
+	if _, err = os.Stdout.WriteString(guardStarted); err != nil {
+		return 0, errors.Join(err, endGuardScope(scope, kill))
 	}
 	return waitGuardChild(cmd, scope, parent, death, kill)
 }
@@ -150,7 +168,7 @@ func guardSignalExit(sig syscall.Signal) (int, error) {
 	if pid <= 1 {
 		return 0, fmt.Errorf("unsafe guard pid %d", pid)
 	}
-	kill, err := resolveExecutable("kill")
+	kill, err := resolveGuardKill()
 	if err != nil {
 		return 0, fmt.Errorf("resolve kill: %w", err)
 	}

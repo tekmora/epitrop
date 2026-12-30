@@ -43,6 +43,9 @@ func loadJobRecord(path string) (jobRecord, error) {
 		return jobRecord{}, err
 	}
 	rec := wire.jobRecord
+	if wire.Scope == nil && rec.PID <= 1 {
+		return jobRecord{}, errors.New("legacy job record requires a pid above 1")
+	}
 	if wire.Scope != nil {
 		rec.scopeRecorded = true
 		if string(wire.Scope) == "null" {

@@ -52,6 +52,7 @@ type shimConfig struct {
 const shimExitStopped = 3
 
 const shimReplayTimeout = 30 * time.Second
+const shimExitAppendTimeout = 30 * time.Second
 
 var errShimStopped = errors.New("job-shim: job is stopped")
 
@@ -334,36 +335,37 @@ func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, 
 	cmd.Stdout, cmd.Stderr = pipeW, pipeW
 	cmd.Cancel = func() error { return stopAtDeadline(cfg, cmd.Process.Pid) }
 	cmd.WaitDelay = time.Duration(cfg.StopGraceSeconds) * time.Second
-	prepareProcess(cmd)
-	startErr := cmd.Start()
-	closeErr := pipeW.Close()
-	if startErr != nil {
-		out.abort()
-		return nil, nil, "", fmt.Errorf("job-shim: start %s: %w", cfg.Command[0], startErr)
-	}
-	if closeErr != nil {
-		err = killAndCollect(cmd, fmt.Errorf("job-shim: close job pipe writer: %w", closeErr))
-		out.abort()
-		return nil, nil, "", err
-	}
-	return confirmStartedJob(cfg, cmd, command.Scope, command.Argv[0], out)
-}
-
-func confirmStartedJob(cfg shimConfig, cmd *exec.Cmd, scope, argv0 string, out *jobOutput) (*jobOutput, *exec.Cmd, string, error) {
-	started := time.Now().UTC().Format(time.RFC3339Nano)
-	if err := writeRecord(cfg, cmd.Process.Pid, started, scope); err != nil {
-		err = killAndCollect(cmd, err)
-		out.abort()
-		return nil, nil, "", err
-	}
-	// The record comes first so that a stop during the wait can reach the job; job.started
-	// is appended only for a job confirmed inside its scope.
-	if err := confirmJobScope(cmd.Process.Pid, scope, argv0); err != nil {
-		err = killAndCollect(cmd, err)
+	prepareProcess(cmd, command.Scope != "")
+	started, err := launchJob(cmd, cfg, command)
+	err = errors.Join(err, pipeW.Close())
+	if err != nil {
+		if cmd.Process != nil {
+			err = killAndCollect(cmd, err)
+		} else {
+			err = fmt.Errorf("job-shim: start %s: %w", cfg.Command[0], err)
+		}
 		out.abort()
 		return nil, nil, "", err
 	}
 	return out, cmd, started, nil
+}
+
+func launchJob(cmd *exec.Cmd, cfg shimConfig, command jobCommand) (string, error) {
+	var started string
+	publish := func() error {
+		started = time.Now().UTC().Format(time.RFC3339Nano)
+		if err := writeRecord(cfg, cmd.Process.Pid, started, command.Scope); err != nil {
+			return err
+		}
+		return confirmJobScope(cmd.Process.Pid, command.Scope, command.Argv[0])
+	}
+	var err error
+	if command.Scope != "" {
+		err = startScopedJob(cmd, publish)
+	} else if err = cmd.Start(); err == nil {
+		err = publish()
+	}
+	return started, err
 }
 
 // shimBuildOptions are the options the shim builds a job's command with, for a start at now.
@@ -480,7 +482,7 @@ func waitAndRecordExit(ctx context.Context, writer *eventlog.Writer, cfg shimCon
 	if marshalErr != nil {
 		return errors.Join(fmt.Errorf("job-shim: marshal exited: %w", marshalErr), waitErr, killErr, drainErr)
 	}
-	appendCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	appendCtx, cancel := context.WithTimeout(context.Background(), shimExitAppendTimeout)
 	defer cancel()
 	if _, appendErr := writer.Append(appendCtx, eventlog.Event{Type: "job.exited", TaskID: cfg.Name, Payload: body}); appendErr != nil {
 		return errors.Join(appendErr, waitErr, killErr, drainErr)

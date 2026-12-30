@@ -122,24 +122,19 @@ func TestR22StopCanceledAtCommitSendsNothing(t *testing.T) {
 }
 
 func TestR22StopCommitTimeout(t *testing.T) {
-	var zero time.Duration
 	for _, grace := range []int{0, -1, config.MaxStopGraceSeconds} {
 		job := config.JobConfig{Stop: config.JobStopConfig{GraceSeconds: grace}}
 		boundedGrace := grace
 		if boundedGrace < 0 {
 			boundedGrace = 0
 		}
-		want := maxStopAttempts*(time.Duration(boundedGrace)*time.Second+time.Duration(maxStatusPolls+maxStopTargetPolls+1)*startPollInterval) + supervisorStopMarkTimeout
-		want += maxStopAttempts * (scopeCleanupTimeout + scopeCommandWaitDelay)
+		cleanup := scopeCleanupTimeout + scopeCommandWaitDelay
+		lockWait := maxStatusPolls*startPollInterval + cleanup + shimDrainTimeout(grace) + shimExitAppendTimeout + proxyStopTimeout
+		lookup := max(time.Duration(maxStopTargetPolls)*startPollInterval, lockWait)
+		want := maxStopAttempts*(time.Duration(boundedGrace)*time.Second+lockWait+lookup+startPollInterval) + cleanup + supervisorStopMarkTimeout
 		got := stopCommitTimeout(job)
 		if got != want {
 			t.Errorf("grace %d: timeout = %v, want %v", grace, got, want)
-		}
-		if grace == 0 {
-			zero = got
-		}
-		if grace == config.MaxStopGraceSeconds && got-zero != maxStopAttempts*300*time.Second {
-			t.Errorf("maximum grace adds %v, want %v", got-zero, maxStopAttempts*300*time.Second)
 		}
 	}
 }

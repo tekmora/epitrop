@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,9 +35,26 @@ func TestHelperProcessGuard(t *testing.T) {
 	}
 	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::" + group + "\n"), nil }
 	guardCgroupRoot = args[1]
+	if args[0] == "moved" {
+		runtime.LockOSThread()
+		if unix.Gettid() == os.Getpid() {
+			t.Fatal("guard stayed on the initial thread")
+		}
+	}
+	if args[0] == "timeout" {
+		guardReleasePolls = 2
+	}
 	if name, ok := strings.CutPrefix(args[0], "pending-"); ok {
 		drop := make(chan os.Signal, 1)
-		drop <- unix.SignalNum("SIG" + name)
+		if name == "fork" {
+			startGuardChild = func(cmd *exec.Cmd) error {
+				err := cmd.Start()
+				drop <- unix.SIGTERM
+				return err
+			}
+		} else {
+			drop <- unix.SignalNum("SIG" + name)
+		}
 		code, err := guardCommand(oldScope, os.Getppid(), argsAfterDash(args[2:]), drop, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -77,7 +95,12 @@ func testGuardIn(t *testing.T, root, mode, script string, extra ...string) *exec
 	args := []string{"-test.run=TestHelperProcessGuard", "--", mode, root, "--scope", oldScope, "--parent", strconv.Itoa(parent), "--", "/bin/sh", "-c", script, "child"}
 	cmd := exec.CommandContext(testContext(t), os.Args[0], append(args, extra...)...)
 	cmd.Env = guardEnv([]string{"PATH=/usr/bin:/bin"})
-	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
+	cmd.Stdin = strings.NewReader(guardRelease)
+	prepareProcess(cmd, true)
+	if mode == "moved" {
+		// init pins the initial goroutine to the exec thread.
+		cmd.Env = append(cmd.Env, fakeScopeEnv+"=1")
+	}
 	return cmd
 }
 
@@ -208,13 +231,15 @@ func TestHelperGuardParent(t *testing.T) {
   if test "$fd" -ef "$2"; then echo leaked; exit 1; fi
 done
 echo "$$" > "$1"; `
-	if args[1] == "pinned" {
+	if args[1] == "pinned" || args[1] == "moved" {
 		// A regular file cannot kill a cgroup. End the child on either
 		// write so the test can check which file received it.
 		script += boundedLoop(`if test -s "$2.opened" || test -s "$2"; then exit 0; fi;`, testPollInterval, 1500)
 	} else {
 		script += "exec sleep 15"
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	cmd := testGuardIn(t, root, args[1], script, args[0], guardControl(root))
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -223,7 +248,7 @@ echo "$$" > "$1"; `
 	if !waitUntil(func() bool { return fileSize(args[0]) > 0 }) {
 		t.Fatal("guard child never started")
 	}
-	if args[1] == "pinned" {
+	if args[1] == "pinned" || args[1] == "moved" {
 		control := guardControl(root)
 		if err := os.Rename(control, control+".opened"); err != nil {
 			t.Fatal(err)
@@ -253,15 +278,22 @@ func TestGuardKillsGroupAfterParentDeath(t *testing.T) {
 }
 
 func TestGuardUsesOpenedKillFileAfterParentDeath(t *testing.T) {
+	for _, mode := range []string{"pinned", "moved"} {
+		t.Run(mode, func(t *testing.T) { checkOpenedKillFile(t, mode) })
+	}
+}
+
+func checkOpenedKillFile(t *testing.T, mode string) {
+	t.Helper()
 	root := t.TempDir()
 	marker := filepath.Join(root, "child")
-	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, "pinned")
+	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, mode)
 	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.CombinedOutput()
 	control := guardControl(root)
 	opened := mustReadLogFile(t, control+".opened")
 	replaced := mustReadLogFile(t, control)
-	if err != nil || len(out) != 0 {
+	if err != nil || string(out) != guardStarted {
 		t.Fatalf("guard after parent exit = %q, %v", out, err)
 	}
 	if string(opened) != "1" || len(replaced) != 0 {
@@ -284,7 +316,7 @@ func TestGuardPendingStopBeforeStart(t *testing.T) {
 			cmd := testGuard(t, "pending-"+name, "echo started")
 			out, err := cmd.CombinedOutput()
 			if name == "PIPE" {
-				if err != nil || string(out) != "started\n" {
+				if err != nil || strings.Replace(string(out), guardStarted, "", 1) != "started\n" {
 					t.Fatalf("PIPE blocked start: %v, %q", err, out)
 				}
 				return

@@ -172,7 +172,7 @@ func TestShimCleansScopeAfterExitOrRefusal(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer closeLogForShim(log)
-			command := jobCommand{Argv: cfg.Command, Scope: oldScope}
+			command := scopedTestCommand(t, "inside", cfg.Command)
 			err = runBuiltJob(testContext(t), cfg, command, log)
 			if (err != nil) != tc.refuse || (tc.refuse && !strings.Contains(err.Error(), "refused")) {
 				t.Fatalf("runBuiltJob = %v, want refused=%t", err, tc.refuse)
@@ -191,6 +191,7 @@ func TestShimCleansScopeAfterExitOrRefusal(t *testing.T) {
 func TestShimRefusesUnreadableRecord(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"truncated", `{"scope":`}, {"empty", ""}, {"null", `{"scope":null}`},
+		{"object", "{}"}, {"null-record", "null"}, {"unsafe-pid", `{"pid":1}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validShimConfig(t, "broken")
@@ -237,7 +238,10 @@ func TestBareRecordIgnoresReusedPIDInAnotherScope(t *testing.T) {
 func TestSandboxPreflightRefusesMissingKill(t *testing.T) {
 	withToolLookPath(t, "systemd-run", "/bin/true")
 	withToolLookPath(t, "systemctl", "/bin/true")
-	withToolLookPath(t, "kill", filepath.Join(t.TempDir(), "kill"))
+	missing := filepath.Join(t.TempDir(), "kill")
+	withToolLookPath(t, "/usr/bin/kill", missing)
+	withToolLookPath(t, "/bin/kill", missing)
+	withToolLookPath(t, "kill", "/bin/true")
 	if err := sandboxPreflight(config.SandboxConfig{Network: "none"}); err == nil || !strings.Contains(err.Error(), "sandbox: kill:") {
 		t.Fatalf("preflight = %v, want missing kill refusal", err)
 	}
@@ -256,7 +260,7 @@ func TestCleanupFailurePreservesExitCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeLogForShim(log)
-	command := jobCommand{Argv: []string{"/bin/sh", "-c", "exit 7"}, Scope: oldScope}
+	command := scopedTestCommand(t, "inside", []string{"/bin/sh", "-c", "exit 7"})
 	err = runBuiltJob(testContext(t), cfg, command, log)
 	if err == nil || !strings.Contains(err.Error(), "cannot query user manager") {
 		t.Fatalf("cleanup = %v, want manager error", err)
@@ -291,7 +295,7 @@ func TestHelperSlowScopeShim(t *testing.T) {
 	withToolLookPath(t, "systemctl", filepath.Join(filepath.Dir(cfg.LogPath), "systemctl"))
 	scopeCollectGrace = 1500 * time.Millisecond
 	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::/app.slice/" + oldScope + "\n"), nil }
-	if err = runBuiltJob(testContext(t), cfg, jobCommand{Argv: cfg.Command, Scope: oldScope}, log); err != nil {
+	if err = runBuiltJob(testContext(t), cfg, scopedTestCommand(t, "inside", cfg.Command), log); err != nil {
 		t.Fatal(err)
 	}
 }

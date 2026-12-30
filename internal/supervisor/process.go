@@ -58,15 +58,26 @@ const (
 	scopeCleanupTimeout   = 4 * time.Second
 	scopeCommandWaitDelay = 250 * time.Millisecond
 	scopeCleanupPolls     = int((scopeCleanupTimeout + scopeCommandWaitDelay + startPollInterval - 1) / startPollInterval)
-	maxPostKillPolls      = maxStatusPolls + scopeCleanupPolls
 	maxStopTargetPolls    = int((shimReplayTimeout+2*time.Second)/startPollInterval) + scopeCleanupPolls
 )
+
+const barePostKillPolls = maxStatusPolls + scopeCleanupPolls
+
+// Keep the existing lock margin for synchronous hosts removal and file
+// closes. The shim drains output and appends the exit before proxy shutdown.
+func scopedPostKillPolls(job config.JobConfig) int {
+	tail := shimDrainTimeout(job.Stop.GraceSeconds) + shimExitAppendTimeout + proxyStopTimeout
+	return maxStatusPolls + scopeCleanupPolls + int((tail+startPollInterval-1)/startPollInterval)
+}
+
+var postKillPause = sleepContext
 
 // waitStopTarget retries the lock while a starting shim publishes its record.
 func (s *Supervisor) waitStopTarget(ctx context.Context, job config.JobConfig) (*heldLock, jobSignalTarget, error) {
 	last := errors.New("job lock is held without a record")
 	refused := 0
-	for i := 0; i < maxStopTargetPolls; i++ {
+	limit := maxStopTargetPolls
+	for i := 0; i < limit; i++ {
 		lock, err := holdLock(s.lockPath(job.Name))
 		if err == nil {
 			return lock, jobSignalTarget{}, nil
@@ -83,7 +94,9 @@ func (s *Supervisor) waitStopTarget(ctx context.Context, job config.JobConfig) (
 		} else if errors.Is(err, errSignalRefused) {
 			last = err
 			refused = stopTargetRefusals(target, refused)
-			if refused >= stopRefusalLimit(target) {
+			refusalLimit := stopRefusalLimit(target, job)
+			limit = max(limit, refusalLimit)
+			if refused >= refusalLimit {
 				return nil, jobSignalTarget{}, last
 			}
 		} else {
@@ -104,9 +117,9 @@ func stopTargetIfContextActive(ctx context.Context, target jobSignalTarget, last
 }
 
 // Even a live shim can have a dead target while it clears the scope.
-func stopRefusalLimit(target jobSignalTarget) int {
+func stopRefusalLimit(target jobSignalTarget, job config.JobConfig) int {
 	if target.Scoped {
-		return maxPostKillPolls
+		return scopedPostKillPolls(job)
 	}
 	return maxStatusPolls
 }
@@ -143,13 +156,17 @@ func (s *Supervisor) waitStopped(ctx context.Context, job config.JobConfig) bool
 	return false
 }
 
-func (s *Supervisor) waitUnlocked(ctx context.Context, job config.JobConfig) bool {
-	for i := 0; i < maxPostKillPolls; i++ {
+func (s *Supervisor) waitUnlocked(ctx context.Context, job config.JobConfig, scoped bool) bool {
+	limit := barePostKillPolls
+	if scoped {
+		limit = scopedPostKillPolls(job)
+	}
+	for i := 0; i < limit; i++ {
 		running, err := s.isRunning(job)
 		if err == nil && !running {
 			return true
 		}
-		if !sleepContext(ctx, startPollInterval) {
+		if !postKillPause(ctx, startPollInterval) {
 			return false
 		}
 	}

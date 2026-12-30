@@ -60,8 +60,14 @@ func lockHeld(path string) (bool, error) {
 	return false, err
 }
 
-func prepareProcess(cmd *exec.Cmd) {
+func prepareProcess(cmd *exec.Cmd, scoped bool) {
 	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true, Pdeathsig: unix.SIGKILL}
+	// The exec thread can differ from the thread guardJob locks. Use USR1
+	// on both. It kills systemd-run by default. Before Notify the Go guard
+	// ignores it, and its later parent pid check catches the lost shim.
+	if scoped {
+		cmd.SysProcAttr.Pdeathsig = unix.SIGUSR1
+	}
 }
 
 // errProcessGone marks a signal target that no longer exists. There is nothing to signal,

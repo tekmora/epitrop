@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 )
 
 // RunJobGuard requires Linux parent-death signals and a unified cgroup.
@@ -21,3 +22,6 @@ func RunJobGuard([]string) int {
 
 func clearPreviousScope(string, io.Writer) error { return platformSupported() }
 func finishJobScope(string, io.Writer) error     { return platformSupported() }
+
+func startScopedJob(*exec.Cmd, func() error) error { return platformSupported() }
+func clearStoppedScope(string) error               { return nil }

@@ -21,7 +21,7 @@ func lockHeld(path string) (bool, error) {
 	return false, fmt.Errorf("%w: missing flock for %s", ErrNotSupported, path)
 }
 
-func prepareProcess(cmd *exec.Cmd) {
+func prepareProcess(cmd *exec.Cmd, scoped bool) {
 }
 
 func signalProcessGroup(target jobSignalTarget, sig string) error {

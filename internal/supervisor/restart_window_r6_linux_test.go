@@ -42,7 +42,7 @@ func TestStopStaleReusedShimPID(t *testing.T) {
 func startUnrelatedGroupLeader(t *testing.T) int {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "/usr/bin/sleep", "60")
-	prepareProcess(cmd)
+	prepareProcess(cmd, false)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

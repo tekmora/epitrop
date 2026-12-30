@@ -34,11 +34,12 @@ var waitStopTargetForStop = (*Supervisor).waitStopTarget
 var terminateStopTarget = (*Supervisor).terminateTarget
 
 // stopCommitTimeout budgets each attempt's grace and bounded target/lock polls,
-// plus a final stop-marker append deadline.
+// plus the final scope check and stop-marker append.
 func stopCommitTimeout(job config.JobConfig) time.Duration {
 	grace := max(job.Stop.GraceSeconds, 0)
-	return maxStopAttempts*(time.Duration(grace)*time.Second+
-		time.Duration(maxPostKillPolls+maxStopTargetPolls+1)*startPollInterval) + supervisorStopMarkTimeout
+	polls := scopedPostKillPolls(job)
+	attempt := time.Duration(grace)*time.Second + time.Duration(polls+max(maxStopTargetPolls, polls)+1)*startPollInterval
+	return maxStopAttempts*attempt + scopeCleanupTimeout + scopeCommandWaitDelay + supervisorStopMarkTimeout
 }
 
 func (s *Supervisor) stopOne(ctx context.Context, name string) error {
@@ -51,8 +52,7 @@ func (s *Supervisor) stopOne(ctx context.Context, name string) error {
 		return fmt.Errorf("supervisor: stop %s: %w", name, err)
 	}
 	if lock != nil {
-		appendErr := s.appendJobEvent(ctx, "job.stopped", name, map[string]any{"state": string(StateStopped)})
-		return errors.Join(appendErr, lock.Close())
+		return s.recordStopped(ctx, name, lock)
 	}
 	if err = ctx.Err(); err != nil {
 		return fmt.Errorf("supervisor: stop %s: %w", name, err)
@@ -76,8 +76,7 @@ func (s *Supervisor) stopCommitted(ctx context.Context, job config.JobConfig, ta
 			return fmt.Errorf("supervisor: stop %s: %w", name, err)
 		}
 		if lock != nil {
-			appendErr := s.appendJobEvent(ctx, "job.stopped", name, map[string]any{"state": string(StateStopped)})
-			return errors.Join(appendErr, lock.Close())
+			return s.recordStopped(ctx, name, lock)
 		}
 		target = next
 	}
@@ -88,8 +87,17 @@ func (s *Supervisor) stopCommitted(ctx context.Context, job config.JobConfig, ta
 	if err != nil {
 		return fmt.Errorf("supervisor: stop %s: %w", name, err)
 	}
-	appendErr := s.appendJobEvent(ctx, "job.stopped", name, map[string]any{"state": string(StateStopped)})
-	return errors.Join(appendErr, lock.Close())
+	return s.recordStopped(ctx, name, lock)
+}
+
+// The shim can release the lock after a failed cleanup. Recheck the
+// recorded scope before committing the stop, while a restart is excluded.
+func (s *Supervisor) recordStopped(ctx context.Context, name string, lock *heldLock) error {
+	err := clearStoppedScope(s.recordPath(name))
+	if err == nil {
+		err = s.appendJobEvent(ctx, "job.stopped", name, map[string]any{"state": string(StateStopped)})
+	}
+	return errors.Join(err, lock.Close())
 }
 
 // terminate ends a running job: its stop signal to the process group, its grace period,
@@ -113,7 +121,7 @@ func (s *Supervisor) terminateTarget(ctx context.Context, job config.JobConfig, 
 		if err := killProcess(target); err != nil {
 			return s.refusalStands(job, err)
 		}
-		if !s.waitUnlocked(ctx, job) {
+		if !s.waitUnlocked(ctx, job, target.Scoped) {
 			if ctx.Err() == nil && s.stopTargetReplaced(job, target) {
 				return nil
 			}
