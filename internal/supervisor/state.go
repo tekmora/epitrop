@@ -462,18 +462,23 @@ func (s *Supervisor) adoptIfFreshStart(ctx context.Context, job config.JobConfig
 	if markedRunning && !s.markedShimMatches(st, status) {
 		return nil
 	}
-	if st.LastEvent != "job.started" && !markedRunning {
+	if !markedRunning && (st.LastEvent != "job.started" || !sameShimStart(st, status)) {
 		return nil
 	}
 	payload := map[string]any{"state": string(StateRunning), "pid": status.PID, "shim_pid": status.ShimPID, "since": status.Since, "sandbox": status.Sandbox}
 	_, err := s.appendJobEventIf(ctx, "job.adopted", job.Name, payload, func(curr eventlog.Job) bool {
-		return curr.LastEvent == st.LastEvent && curr.State == st.State && curr.Since == st.Since && curr.SupervisorStopped == st.SupervisorStopped
+		return curr.LastEvent == st.LastEvent && curr.State == st.State && sameShimStart(curr, status) && curr.SupervisorStopped == st.SupervisorStopped
 	})
 	return err
 }
 
+// A published record can precede the guard acknowledgment and job.started.
+func sameShimStart(st eventlog.Job, status JobStatus) bool {
+	return status.Since == st.Since && status.ShimPID == st.ShimPID
+}
+
 func (s *Supervisor) markedShimMatches(st eventlog.Job, status JobStatus) bool {
-	if status.Since != st.Since || status.ShimPID != st.ShimPID {
+	if !sameShimStart(st, status) {
 		return false
 	}
 	target := jobSignalTarget{Name: status.Name, PID: status.PID, ShimPID: status.ShimPID,

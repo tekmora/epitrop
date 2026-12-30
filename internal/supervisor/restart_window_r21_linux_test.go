@@ -15,12 +15,13 @@ import (
 )
 
 func TestR21StartWaitBounds(t *testing.T) {
-	want := maxStatusPolls*startPollInterval + shimReplayTimeout + maxStartPolls*startPollInterval
-	if got := time.Duration(startWaitPolls(true)) * startPollInterval; got < want {
-		t.Fatalf("automatic wait = %v, want at least %v", got, want)
-	}
-	if got := startWaitPolls(false); got != maxStartPolls {
-		t.Fatalf("manual polls = %d, want %d", got, maxStartPolls)
+	cleanup := scopeCleanupTimeout + scopeCommandWaitDelay
+	manual := maxStartPolls*startPollInterval + cleanup + guardStartTimeout
+	automatic := manual + maxStatusPolls*startPollInterval + cleanup + shimReplayTimeout
+	for auto, want := range map[bool]time.Duration{false: manual, true: automatic} {
+		if got := time.Duration(startWaitPolls(auto)) * startPollInterval; got != want {
+			t.Errorf("automatic=%t wait = %v, want %v", auto, got, want)
+		}
 	}
 }
 

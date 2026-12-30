@@ -62,12 +62,12 @@ func TestStopWaitsForScopeCleanupAndDrain(t *testing.T) {
 		return ctx.Err() == nil
 	}
 	terminateStopTarget = func(s *Supervisor, ctx context.Context, job config.JobConfig, target jobSignalTarget) error {
-		if !s.waitUnlocked(ctx, job, target.Scoped) {
+		if !s.waitUnlocked(ctx, job, target.Scope != "") {
 			return fmt.Errorf("lock wait ended at %s before cleanup and drain took %s", elapsed, release)
 		}
 		return nil
 	}
-	if err = sup.stopCommitted(testContext(t), job, jobSignalTarget{Scoped: true}); err != nil {
+	if err = sup.stopCommitted(testContext(t), job, jobSignalTarget{Scope: oldScope}); err != nil {
 		t.Fatal(err)
 	}
 	if elapsed != release || countEvents(t, sup.cfg.EventLog.Dir, "job.stopped") != 1 {

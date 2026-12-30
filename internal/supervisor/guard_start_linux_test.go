@@ -98,9 +98,7 @@ func TestGuardPublication(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			cfg := validShimConfig(t, "publication")
 			fakeScopeManager(t, "gone")
-			original := procCgroupReadFile
-			t.Cleanup(func() { procCgroupReadFile = original })
-			procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::/app.slice/" + oldScope + "\n"), nil }
+			fakeKillControl(t, "/app.slice/"+oldScope, true)
 			log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
 			if err != nil {
 				t.Fatal(err)
@@ -128,10 +126,20 @@ func checkGuardPublication(t *testing.T, cfg shimConfig, mode string, err error)
 	starts := countEvents(t, cfg.EventLogDir, "job.started")
 	ready := jobLogHasLines(cfg.LogPath, "ready")
 	if mode == "missing" {
-		if err == nil || starts != 0 || ready || countEvents(t, cfg.EventLogDir, "job.refused") != 1 {
+		if err == nil || !strings.Contains(err.Error(), "job log") || starts != 0 || ready || countEvents(t, cfg.EventLogDir, "job.refused") != 1 {
 			t.Fatalf("guard refusal = %v, starts=%d, ready=%t", err, starts, ready)
 		}
 	} else if err != nil || starts != 1 || !ready {
 		t.Fatalf("job requires published scope and null stdin: %v, starts=%d, ready=%t", err, starts, ready)
+	}
+}
+
+func TestGuardSandboxArgvOutput(t *testing.T) {
+	fakeScopeManager(t, "gone")
+	fakeKillControl(t, "/app.slice/"+oldScope, false)
+	command := scopedTestCommand(t, "inside", []string{"/bin/sh", "-c", `printf 'out\n'; printf 'err\n' >&2`})
+	out, err := runSandboxArgv(t, command)
+	if err != nil || string(out) != "out\nerr\n" {
+		t.Fatalf("guarded argv = %q, %v, want both streams without handshake", out, err)
 	}
 }

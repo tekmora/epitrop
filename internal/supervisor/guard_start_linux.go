@@ -54,13 +54,13 @@ func startScopedJob(cmd *exec.Cmd, publish func() error) (err error) {
 
 func releaseGuard(release io.Writer, ack *os.File) error {
 	if _, err := io.WriteString(release, guardRelease); err != nil {
-		return fmt.Errorf("release guard: %w", err)
+		return fmt.Errorf("release guard: %w (see the job log for the guard's reason)", err)
 	}
 	if err := ack.SetReadDeadline(time.Now().Add(guardStartTimeout)); err != nil {
 		return err
 	}
 	if err := readGuardByte(ack, guardStarted); err != nil {
-		return fmt.Errorf("guard did not confirm child start: %w", err)
+		return fmt.Errorf("guard did not confirm child start: %w (see the job log for the guard's reason)", err)
 	}
 	return nil
 }

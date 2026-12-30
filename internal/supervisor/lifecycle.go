@@ -51,14 +51,17 @@ func (s *Supervisor) stopOne(ctx context.Context, name string) error {
 	if err != nil {
 		return fmt.Errorf("supervisor: stop %s: %w", name, err)
 	}
-	if lock != nil {
-		return s.recordStopped(ctx, name, lock)
-	}
 	if err = ctx.Err(); err != nil {
+		if lock != nil {
+			err = errors.Join(err, lock.Close())
+		}
 		return fmt.Errorf("supervisor: stop %s: %w", name, err)
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopCommitTimeout(job))
 	defer cancel()
+	if lock != nil {
+		return s.recordStopped(ctx, name, lock)
+	}
 	return s.stopCommitted(ctx, job, target)
 }
 
@@ -93,7 +96,7 @@ func (s *Supervisor) stopCommitted(ctx context.Context, job config.JobConfig, ta
 // The shim can release the lock after a failed cleanup. Recheck the
 // recorded scope before committing the stop, while a restart is excluded.
 func (s *Supervisor) recordStopped(ctx context.Context, name string, lock *heldLock) error {
-	err := clearStoppedScope(s.recordPath(name))
+	err := clearStoppedScope(ctx, s.recordPath(name))
 	if err == nil {
 		err = s.appendJobEvent(ctx, "job.stopped", name, map[string]any{"state": string(StateStopped)})
 	}
@@ -121,7 +124,7 @@ func (s *Supervisor) terminateTarget(ctx context.Context, job config.JobConfig, 
 		if err := killProcess(target); err != nil {
 			return s.refusalStands(job, err)
 		}
-		if !s.waitUnlocked(ctx, job, target.Scoped) {
+		if !s.waitUnlocked(ctx, job, target.Scope != "") {
 			if ctx.Err() == nil && s.stopTargetReplaced(job, target) {
 				return nil
 			}
@@ -182,7 +185,7 @@ func (s *Supervisor) signalTarget(job config.JobConfig) (jobSignalTarget, error)
 		ShimPID:    rec.ShimPID,
 		RecordPath: recordPath,
 		LockPath:   s.lockPath(job.Name),
-		Scoped:     rec.Scope != "",
+		Scope:      rec.Scope,
 	}, nil
 }
 
@@ -411,10 +414,11 @@ func (s *Supervisor) waitStarted(ctx context.Context, name string, before eventl
 }
 
 func startWaitPolls(automatic bool) int {
+	polls := maxStartPolls + scopeCleanupPolls + int((guardStartTimeout+startPollInterval-1)/startPollInterval)
 	if automatic {
-		return maxStatusPolls + int((shimReplayTimeout+startPollInterval-1)/startPollInterval) + maxStartPolls
+		polls += shimLockPolls + int((shimReplayTimeout+startPollInterval-1)/startPollInterval)
 	}
-	return maxStartPolls
+	return polls
 }
 
 // Tests shorten the start wait through this limit.

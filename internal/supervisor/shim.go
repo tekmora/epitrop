@@ -246,17 +246,19 @@ func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rot
 	if err != nil {
 		return errors.Join(killAndCollect(cmd, err), finishScope())
 	}
-	return waitAndRecordExit(runCtx, writer, cfg, cmd, out, finishScope)
+	waitErr := cmd.waitUncollected(runCtx)
+	return errors.Join(waitErr, waitAndRecordExit(runCtx, writer, cfg, cmd.Cmd, out, finishScope))
 }
 
 // errLockBusy marks a lock another process holds. holdLock on Linux wraps it; the
 // unsupported platforms never return it.
 var errLockBusy = errors.New("lock is held")
 
+var shimLockPause = time.Sleep
 var afterShimLockBusy = func() {}
 
 // holdShimLock takes the job lock. With --unless-stopped, a concurrent stopOne may hold the
-// lock briefly while appending job.stopped; waiting boundedly lets the shim acquire the lock
+// lock while clearing a scope and appending job.stopped; waiting boundedly lets the shim acquire the lock
 // after that append and read the stopped record.
 func holdShimLock(cfg shimConfig) (*heldLock, error) {
 	lock, err := holdLock(cfg.LockPath)
@@ -264,8 +266,8 @@ func holdShimLock(cfg shimConfig) (*heldLock, error) {
 		return lock, err
 	}
 	afterShimLockBusy()
-	for i := 0; i < maxStatusPolls; i++ {
-		time.Sleep(startPollInterval)
+	for i := 0; i < shimLockPolls; i++ {
+		shimLockPause(startPollInterval)
 		lock, err = holdLock(cfg.LockPath)
 		if !errors.Is(err, errLockBusy) {
 			return lock, err
@@ -310,20 +312,10 @@ func jobDeadline(cfg shimConfig) time.Duration {
 	return maxJobRuntime
 }
 
-// stopAtDeadline is what the job's context does when it ends: the job's whole process group
-// gets the stop signal, and with no grace period the kill at once. With a grace period the
-// command's wait delay follows, and waitAndRecordExit kills what is left of the group.
-func stopAtDeadline(cfg shimConfig, pid int) error {
-	if cfg.StopGraceSeconds == 0 {
-		return killStartedProcessGroup(pid)
-	}
-	return signalStartedProcessGroup(pid, cfg.StopSignal)
-}
-
 // startConfirmedJob starts the command with a log pipe, writes its record
 // and confirms its scope. After any error the job is not running: one that had started is
-// killed with its process group.
-func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog) (*jobOutput, *exec.Cmd, string, error) {
+// killed with its scope or process group.
+func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog) (*jobOutput, *jobProcess, string, error) {
 	out, pipeW, err := startJobOutput(log)
 	if err != nil {
 		return nil, nil, "", err
@@ -333,21 +325,20 @@ func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, 
 	cmd := exec.CommandContext(ctx, command.Argv[0], command.Argv[1:]...)
 	cmd.Env = command.Env
 	cmd.Stdout, cmd.Stderr = pipeW, pipeW
-	cmd.Cancel = func() error { return stopAtDeadline(cfg, cmd.Process.Pid) }
-	cmd.WaitDelay = time.Duration(cfg.StopGraceSeconds) * time.Second
+	job := watchJob(cmd, cfg, command.Scope)
 	prepareProcess(cmd, command.Scope != "")
 	started, err := launchJob(cmd, cfg, command)
 	err = errors.Join(err, pipeW.Close())
 	if err != nil {
 		if cmd.Process != nil {
-			err = killAndCollect(cmd, err)
+			err = killAndCollect(job, err)
 		} else {
 			err = fmt.Errorf("job-shim: start %s: %w", cfg.Command[0], err)
 		}
 		out.abort()
 		return nil, nil, "", err
 	}
-	return out, cmd, started, nil
+	return out, job, started, nil
 }
 
 func launchJob(cmd *exec.Cmd, cfg shimConfig, command jobCommand) (string, error) {
@@ -460,34 +451,26 @@ func (flag *stringListFlag) Set(value string) error {
 	return nil
 }
 
-// waitAndRecordExit waits for the job and records how it ended. A job that was still
-// running at its deadline is recorded with reason "deadline", and whatever is left of its
-// process group is killed: the stop signal may have ended only the first process, and the
-// wait delay kills only that one. The kill comes before the first process is collected.
-// Once collected, its process id no longer names the group for certain, and the shim signals
-// no group it cannot check.
+// Collect the job before cleaning up its scope and recording its exit.
 func waitAndRecordExit(ctx context.Context, writer *eventlog.Writer, cfg shimConfig, cmd *exec.Cmd, out *jobOutput, finishScope func() error) error {
-	waitErr := awaitExitUncollected(cmd.Process.Pid)
 	payload := map[string]any{"state": string(StateDead)}
-	var killErr error
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		payload["reason"] = "deadline"
-		killErr = killStartedProcessGroup(cmd.Process.Pid)
 	}
 	payload["code"] = collectedExitCode(cmd)
 	// A survivor may hold the log pipe open for the entire drain timeout.
-	killErr = errors.Join(killErr, finishScope())
+	cleanupErr := finishScope()
 	drainErr := out.drain(shimDrainTimeout(cfg.StopGraceSeconds))
 	body, marshalErr := json.Marshal(payload)
 	if marshalErr != nil {
-		return errors.Join(fmt.Errorf("job-shim: marshal exited: %w", marshalErr), waitErr, killErr, drainErr)
+		return errors.Join(fmt.Errorf("job-shim: marshal exited: %w", marshalErr), cleanupErr, drainErr)
 	}
 	appendCtx, cancel := context.WithTimeout(context.Background(), shimExitAppendTimeout)
 	defer cancel()
 	if _, appendErr := writer.Append(appendCtx, eventlog.Event{Type: "job.exited", TaskID: cfg.Name, Payload: body}); appendErr != nil {
-		return errors.Join(appendErr, waitErr, killErr, drainErr)
+		return errors.Join(appendErr, cleanupErr, drainErr)
 	}
-	return errors.Join(waitErr, killErr, drainErr)
+	return errors.Join(cleanupErr, drainErr)
 }
 
 // collectedExitCode collects the job and returns its own exit code: the code it exited
@@ -549,12 +532,12 @@ func appendRefused(cfg shimConfig, cause error) error {
 	return err
 }
 
-// killAndCollect ends a job the shim started and will not run: the job's process group is
+// killAndCollect ends a job the shim started and will not run: the scope or group is
 // killed and the job is collected. Collecting also ends the watcher of the job's context,
 // which would otherwise outlive this call and stop the job once more when the context ends.
 // A job that could not be killed is not waited for.
-func killAndCollect(cmd *exec.Cmd, cause error) error {
-	if err := killStartedProcessGroup(cmd.Process.Pid); err != nil {
+func killAndCollect(cmd *jobProcess, cause error) error {
+	if err := cmd.finish(true); err != nil {
 		return errors.Join(cause, err)
 	}
 	// The exit status of a job that was just killed says nothing; Wait is called to collect.

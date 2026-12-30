@@ -62,6 +62,7 @@ const (
 )
 
 const barePostKillPolls = maxStatusPolls + scopeCleanupPolls
+const shimLockPolls = maxStatusPolls + scopeCleanupPolls
 
 // Keep the existing lock margin for synchronous hosts removal and file
 // closes. The shim drains output and appends the exit before proxy shutdown.
@@ -118,7 +119,7 @@ func stopTargetIfContextActive(ctx context.Context, target jobSignalTarget, last
 
 // Even a live shim can have a dead target while it clears the scope.
 func stopRefusalLimit(target jobSignalTarget, job config.JobConfig) int {
-	if target.Scoped {
+	if target.Scope != "" {
 		return scopedPostKillPolls(job)
 	}
 	return maxStatusPolls

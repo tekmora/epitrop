@@ -76,17 +76,15 @@ func guardJob(scope string, parent int, argv []string) (int, error) {
 var guardCgroupRoot = "/sys/fs/cgroup"
 var guardReleasePolls = scopeConfirmPolls
 var startGuardChild = (*exec.Cmd).Start
+var acknowledgeGuard = func() error {
+	_, err := os.Stdout.WriteString(guardStarted)
+	return err
+}
 
 func guardCommand(scope string, parent int, argv []string, drop, death <-chan os.Signal) (code int, err error) {
-	group, err := guardCgroup(scope)
+	kill, err := openScopeKill(os.Getpid(), scope)
 	if err != nil {
 		return 0, err
-	}
-	// OpenFile sets close-on-exec. Never create a missing kernel control file.
-	path := filepath.Join(guardCgroupRoot, group, "cgroup.kill")
-	kill, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		return 0, fmt.Errorf("open scope kill control: %w", err)
 	}
 	defer func() { err = errors.Join(err, kill.Close()) }()
 	if os.Getppid() != parent {
@@ -121,8 +119,11 @@ func launchGuardChild(cmd *exec.Cmd, scope string, parent int, drop, death <-cha
 	if pendingGuardStop(drop) != 0 {
 		return 0, endGuardScope(scope, kill)
 	}
-	if _, err = os.Stdout.WriteString(guardStarted); err != nil {
+	if err = acknowledgeGuard(); err != nil {
 		return 0, errors.Join(err, endGuardScope(scope, kill))
+	}
+	if pendingGuardStop(drop) != 0 {
+		return 0, endGuardScope(scope, kill)
 	}
 	return waitGuardChild(cmd, scope, parent, death, kill)
 }
@@ -175,8 +176,11 @@ func guardSignalExit(sig syscall.Signal) (int, error) {
 	return 0, unix.Exec(kill, []string{"kill", "-s", strconv.Itoa(int(sig)), strconv.Itoa(pid)}, nil)
 }
 
-func guardCgroup(scope string) (string, error) {
-	group, err := processCgroup(os.Getpid())
+func guardCgroup(pid int, scope string) (string, error) {
+	if err := validateScopeName(scope); err != nil {
+		return "", err
+	}
+	group, err := processCgroup(pid)
 	if err != nil {
 		return "", err
 	}
@@ -186,12 +190,30 @@ func guardCgroup(scope string) (string, error) {
 	return group, nil
 }
 
-func endGuardScope(scope string, kill *os.File) error {
-	_, err := guardCgroup(scope)
+func openScopeKill(pid int, scope string) (*os.File, error) {
+	group, err := guardCgroup(pid, scope)
 	if err != nil {
+		return nil, err
+	}
+	// Never create a missing kernel control file. OpenFile sets close-on-exec.
+	kill, err := os.OpenFile(filepath.Join(guardCgroupRoot, group, "cgroup.kill"), os.O_WRONLY, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open scope kill control: %w", err)
+	}
+	return kill, nil
+}
+
+func killScope(kill *os.File) error {
+	_, err := kill.WriteString("1")
+	return err
+}
+
+func endGuardScope(scope string, kill *os.File) error {
+	if _, err := guardCgroup(os.Getpid(), scope); err != nil {
 		return err
 	}
-	if _, err = kill.WriteString("1"); err == nil {
+	err := killScope(kill)
+	if err == nil {
 		return nil
 	}
 	pgid := unix.Getpgrp()

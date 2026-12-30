@@ -6,11 +6,14 @@
 package supervisor
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 )
+
+const guardStartTimeout = 0
 
 // RunJobGuard requires Linux parent-death signals and a unified cgroup.
 func RunJobGuard([]string) int {
@@ -23,5 +26,7 @@ func RunJobGuard([]string) int {
 func clearPreviousScope(string, io.Writer) error { return platformSupported() }
 func finishJobScope(string, io.Writer) error     { return platformSupported() }
 
-func startScopedJob(*exec.Cmd, func() error) error { return platformSupported() }
-func clearStoppedScope(string) error               { return nil }
+func startScopedJob(*exec.Cmd, func() error) error    { return platformSupported() }
+func clearStoppedScope(context.Context, string) error { return nil }
+
+func forceJob(pid int, scope string) error { return killStartedProcessGroup(pid) }

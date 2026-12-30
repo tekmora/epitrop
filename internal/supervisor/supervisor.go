@@ -33,8 +33,8 @@ const (
 	maxJobRuntime       = 365 * 24 * time.Hour
 	maxStatusPolls      = 100
 	maxStopAttempts     = 3
-	// Manual starts allow 15 s for the shim to start and confirm its scope. Automatic
-	// starts also allow the shim lock wait and its event-log replay deadline.
+	// Allow 15 s for shim startup and scope confirmation. startWaitPolls
+	// adds cleanup, acknowledgment and any automatic restart waits.
 	maxStartPolls     = 1500
 	startPollInterval = 10 * time.Millisecond
 	// Shims this supervisor started and has not collected yet. A job's lock allows one live
@@ -90,7 +90,7 @@ type jobSignalTarget struct {
 	ShimPID    int
 	RecordPath string
 	LockPath   string
-	Scoped     bool
+	Scope      string
 }
 
 type Options struct {

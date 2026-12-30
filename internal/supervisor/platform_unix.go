@@ -98,7 +98,32 @@ func killProcess(target jobSignalTarget) error {
 		}
 		return err
 	}
-	return killStartedProcessGroup(target.PID)
+	return forceJob(target.PID, target.Scope)
+}
+
+// A guard can have descendants outside its process group. Prefer the
+// validated scope, retaining the group as a fallback even during startup.
+func forceJob(pid int, scope string) error {
+	if scope == "" {
+		return killStartedProcessGroup(pid)
+	}
+	if err := validateStartedProcessGroup(pid); err != nil {
+		if errors.Is(err, errProcessGone) {
+			return nil
+		}
+		return err
+	}
+	kill, err := openScopeKill(pid, scope)
+	if err == nil {
+		err = errors.Join(killScope(kill), kill.Close())
+		if err == nil {
+			return nil
+		}
+	}
+	if fallback := killStartedProcessGroup(pid); fallback != nil {
+		return errors.Join(err, fallback)
+	}
+	return nil
 }
 
 func killStartedProcessGroup(pid int) error {

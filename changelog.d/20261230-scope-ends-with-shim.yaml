@@ -1,2 +1,2 @@
 type: fixed
-title: 'Sandboxed jobs require writable cgroup.kill on cgroup v2 (Linux 5.14 or later). The guard requests a scope kill on shim death, including for egress helpers. The guard waits for the scope record before launching the job. Stop and restart require confirmation that the recorded scope is gone (#519)'
+title: 'Sandboxed jobs require writable cgroup.kill on cgroup v2 (Linux 5.14 or later). Both the server and CLI run a guard that waits for the scope record before launching the job. Forced stops and shim death target the entire scope, including egress helpers. Stop and restart require confirmation that the recorded scope is gone (#519)'

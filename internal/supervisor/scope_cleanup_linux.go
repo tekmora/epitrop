@@ -35,15 +35,15 @@ func validateScopeName(scope string) error {
 // The lock may have been released before the kernel notified the old guard.
 // Keep the old record until its scope is gone, even when the new job runs bare.
 func clearPreviousScope(record string, log io.Writer) error {
-	return clearRecordedScope(record, log, true)
+	return clearRecordedScope(context.Background(), record, log, true)
 }
 
 // Stop only acts on named scopes. A legacy pid may have been reused.
-func clearStoppedScope(record string) error {
-	return clearRecordedScope(record, io.Discard, false)
+func clearStoppedScope(ctx context.Context, record string) error {
+	return clearRecordedScope(ctx, record, io.Discard, false)
 }
 
-func clearRecordedScope(record string, log io.Writer, checkLegacy bool) error {
+func clearRecordedScope(ctx context.Context, record string, log io.Writer, checkLegacy bool) error {
 	rec, err := loadJobRecord(record)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
@@ -53,7 +53,7 @@ func clearRecordedScope(record string, log io.Writer, checkLegacy bool) error {
 		action = "check"
 		switch {
 		case rec.Scope != "":
-			err = clearJobScope(rec.Scope, log)
+			err = clearJobScopeWithin(ctx, rec.Scope, log)
 		case checkLegacy && !rec.scopeRecorded:
 			err = checkLegacyPID(rec.PID)
 		}
@@ -99,6 +99,10 @@ func finishJobScope(scope string, log io.Writer) error {
 }
 
 func clearJobScope(scope string, log io.Writer) error {
+	return clearJobScopeWithin(context.Background(), scope, log)
+}
+
+func clearJobScopeWithin(parent context.Context, scope string, log io.Writer) error {
 	if err := validateScopeName(scope); err != nil {
 		return err
 	}
@@ -106,7 +110,7 @@ func clearJobScope(scope string, log io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("scope %s: systemctl: %w", scope, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), scopeCleanupTimeout)
+	ctx, cancel := context.WithTimeout(parent, scopeCleanupTimeout)
 	defer cancel()
 	// The manager can still list an empty scope while collecting it. If the
 	// grace period interrupts a query, confirm presence again before killing.

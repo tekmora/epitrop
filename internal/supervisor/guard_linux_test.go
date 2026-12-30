@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -44,24 +45,33 @@ func TestHelperProcessGuard(t *testing.T) {
 	if args[0] == "timeout" {
 		guardReleasePolls = 2
 	}
+	if args[0] == "stop-at-ack" {
+		stopDuringAck(t, args[2:])
+		return
+	}
 	if name, ok := strings.CutPrefix(args[0], "pending-"); ok {
-		drop := make(chan os.Signal, 1)
-		if name == "fork" {
-			startGuardChild = func(cmd *exec.Cmd) error {
-				err := cmd.Start()
-				drop <- unix.SIGTERM
-				return err
-			}
-		} else {
-			drop <- unix.SignalNum("SIG" + name)
-		}
-		code, err := guardCommand(oldScope, os.Getppid(), argsAfterDash(args[2:]), drop, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		os.Exit(code)
+		pendingGuardSignal(t, name, args[2:])
 	}
 	os.Exit(RunJobGuard(args[2:]))
+}
+
+func pendingGuardSignal(t *testing.T, name string, args []string) {
+	t.Helper()
+	drop := make(chan os.Signal, 1)
+	if name == "fork" {
+		startGuardChild = func(cmd *exec.Cmd) error {
+			err := cmd.Start()
+			drop <- unix.SIGTERM
+			return err
+		}
+	} else {
+		drop <- unix.SignalNum("SIG" + name)
+	}
+	code, err := guardCommand(oldScope, os.Getppid(), argsAfterDash(args), drop, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Exit(code)
 }
 
 func testGuard(t *testing.T, mode string, script string, extra ...string) *exec.Cmd {
@@ -345,5 +355,46 @@ func assertGuardArgv(t *testing.T, built jobCommand) {
 	}
 	if !slices.Contains(built.Env, "GOMAXPROCS=2") {
 		t.Fatal("guard processor limit missing")
+	}
+}
+
+func stopDuringAck(t *testing.T, args []string) {
+	t.Helper()
+	drop := make(chan os.Signal, 1)
+	signal.Notify(drop, unix.SIGTERM)
+	received := make(chan os.Signal, 1)
+	signal.Notify(received, unix.SIGTERM)
+	defer signal.Stop(received)
+	ack := acknowledgeGuard
+	acknowledgeGuard = func() error {
+		pid := os.Getpid()
+		if pid <= 1 {
+			return errors.New("unsafe guard pid")
+		}
+		if err := unix.Kill(pid, unix.SIGTERM); err != nil {
+			return err
+		}
+		select {
+		case <-received:
+			// Wait for delivery to finish without consuming the guard's copy.
+			signal.Stop(drop)
+			return ack()
+		case <-time.After(5 * time.Second):
+			return errors.New("TERM did not arrive")
+		}
+	}
+	code, err := guardCommand(oldScope, os.Getppid(), argsAfterDash(args), drop, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Exit(code)
+}
+
+func TestGuardStopDuringAcknowledgment(t *testing.T) {
+	root := t.TempDir()
+	cmd := testGuardIn(t, root, "stop-at-ack", "exit 7")
+	out, err := cmd.CombinedOutput()
+	if err != nil || string(out) != guardStarted || !fileHas(t, guardControl(root), "1") {
+		t.Fatalf("TERM at acknowledgment = %v, output %q, want acknowledgment and scope kill", err, out)
 	}
 }
