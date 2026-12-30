@@ -580,8 +580,8 @@ func TestSupervisorLockHeldReportsErrorsAndHeldState(t *testing.T) {
 		t.Fatal("lockHeld(free) = true, want false")
 	}
 	sup.cfg.EventLog.Dir = filePath
-	if _, err = lockHeld(sup.lockPath("bad")); err == nil || !strings.Contains(err.Error(), "mkdir lock dir") {
-		t.Fatalf("lockHeld(error path) = %v, want mkdir lock dir", err)
+	if _, err = lockHeld(sup.lockPath("bad")); err == nil || !strings.Contains(err.Error(), "open lock") {
+		t.Fatalf("lockHeld(error path) = %v, want open lock", err)
 	}
 }
 
@@ -1381,7 +1381,7 @@ func TestStartReturnsLockErrorBeforeShimStart(t *testing.T) {
 		t.Fatalf("WriteFile(jobs file) = %v, want nil", err)
 	}
 	err := sup.Start(testContext(t), "probe")
-	if err == nil || !strings.Contains(err.Error(), "mkdir lock dir") {
+	if err == nil || !strings.Contains(err.Error(), "open lock") {
 		t.Fatalf("Start(lock dir blocked) = %v, want lock error", err)
 	}
 }

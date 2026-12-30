@@ -31,7 +31,7 @@ const maxJobRecordBytes = eventlog.MaxRecordBytes
 var jobRecordReadFile = readJobRecordFile
 
 func readJobRecordFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}

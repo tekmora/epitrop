@@ -28,9 +28,7 @@ func TestLoadJobRecordFileBounds(t *testing.T) {
 	if _, err := loadJobRecord(path); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing record: %v", err)
 	}
-	if _, err := loadJobRecord(dir); err == nil || !strings.Contains(err.Error(), "regular file") {
-		t.Errorf("directory: %v, want regular file error", err)
-	}
+	assertRecordNotRegular(t, dir)
 	const record = `{"pid":42}`
 	body := record + strings.Repeat(" ", maxJobRecordBytes-len(record))
 	if err := os.WriteFile(path, []byte(body+" "), 0o600); err != nil {
@@ -48,7 +46,14 @@ func TestLoadJobRecordFileBounds(t *testing.T) {
 		if err := os.Symlink(path, link); err != nil {
 			t.Fatal(err)
 		}
-		assertJobRecordAtLimit(t, link)
+		assertRecordNotRegular(t, link)
+	}
+}
+
+func assertRecordNotRegular(t *testing.T, path string) {
+	t.Helper()
+	if _, err := loadJobRecord(path); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Errorf("record %s: %v, want regular file error", path, err)
 	}
 }
 

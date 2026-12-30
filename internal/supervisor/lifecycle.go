@@ -116,7 +116,7 @@ func (s *Supervisor) terminateTarget(ctx context.Context, job config.JobConfig, 
 	if err := killProcess(target); err != nil {
 		return s.refusalStands(job, err)
 	}
-	if s.waitUnlocked(ctx, job, target) || (ctx.Err() == nil && target.replaced()) {
+	if s.waitUnlocked(ctx, job, target) {
 		return nil
 	}
 	return fmt.Errorf("supervisor: stop %s: lock stayed held after SIGKILL", job.Name)

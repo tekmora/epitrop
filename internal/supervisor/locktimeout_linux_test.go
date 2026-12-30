@@ -3,12 +3,42 @@
 package supervisor
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jonboulle/clockwork"
 )
+
+func TestStatusNeverStartedLeavesLockAbsent(t *testing.T) {
+	sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
+	if st := statusOne(t, sup, "idle"); st.State != StateDead {
+		t.Errorf("never started: %+v, want dead", st)
+	}
+	path := sup.lockPath("idle")
+	assertPathMissing(t, filepath.Dir(path))
+	assertPathMissing(t, path)
+}
+
+func TestLockHeldLeavesMissingPathsAbsent(t *testing.T) {
+	for _, name := range []string{"file", "parent"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if name == "parent" {
+				dir = filepath.Join(dir, "missing")
+			}
+			path := filepath.Join(dir, "job.lock")
+			if held, err := lockHeld(path); err != nil || held {
+				t.Fatalf("lockHeld(%s) = %v, %v, want false nil", path, held, err)
+			}
+			if name == "parent" {
+				assertPathMissing(t, dir)
+			}
+			assertPathMissing(t, path)
+		})
+	}
+}
 
 // The supervisor reads and writes the event log under the configured lock timeout. Zero is
 // passed on as zero, which the log reads as its own default.

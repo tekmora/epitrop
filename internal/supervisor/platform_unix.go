@@ -51,14 +51,18 @@ func holdLock(path string) (*heldLock, error) {
 }
 
 func lockHeld(path string) (bool, error) {
-	lock, err := holdLock(path)
-	if err == nil {
-		return false, lock.Close()
-	}
-	if errors.Is(err, errLockBusy) {
+	// Checking an absent lock must not create it and briefly block a start.
+	lock := flock.New(path, flock.SetFlag(os.O_RDWR))
+	locked, err := lock.TryLock()
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("supervisor: open lock %s: %w", path, err)
+	case !locked:
 		return true, nil
 	}
-	return false, err
+	return false, (&heldLock{lock: lock}).Close()
 }
 
 func prepareProcess(cmd *exec.Cmd, scoped bool) {

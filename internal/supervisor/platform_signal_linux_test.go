@@ -314,7 +314,7 @@ func TestLockAndProcReadersPropagateExactErrors(t *testing.T) {
 	}
 	withShimProbe(t, nil)
 	err := validateSignalShim(target)
-	if err == nil || !strings.Contains(err.Error(), "mkdir lock dir") {
+	if err == nil || !strings.Contains(err.Error(), "open lock") {
 		t.Fatalf("validateSignalShim(lock error) = %v, want lock error", err)
 	}
 	checkProcReadersPropagateErrors(t, target)

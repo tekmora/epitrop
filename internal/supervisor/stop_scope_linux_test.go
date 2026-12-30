@@ -22,6 +22,30 @@ import (
 	"github.com/tekmora/epitrop/internal/config"
 )
 
+func TestStartAndStopRefuseAnotherJobsRecord(t *testing.T) {
+	for _, action := range []string{"start", "stop"} {
+		t.Run(action, func(t *testing.T) {
+			dir := fakeScopeManager(t, "present")
+			// Start checks the record in a separate shim process.
+			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			a := testJob("a", []string{"/bin/true"})
+			a.LogPath = filepath.Join(t.TempDir(), "a.log")
+			sup := testSupervisor(t, testJob("b", []string{"/bin/true"}), a)
+			recordedScopeChild(t, sup)
+			path := sup.recordPath(a.Name)
+			if err := os.Symlink(sup.recordPath("b"), path); err != nil {
+				t.Fatal(err)
+			}
+			run := sup.Start
+			if action == "stop" {
+				run = sup.Stop
+			}
+			checkRecovery(t, run(testContext(t), a.Name), path)
+			assertPathMissing(t, filepath.Join(dir, "calls"))
+		})
+	}
+}
+
 func TestStopChecksScopeWithFreeLock(t *testing.T) {
 	for _, mode := range []string{"unreachable", "present", "gone"} {
 		t.Run(mode, func(t *testing.T) {
@@ -101,6 +125,29 @@ func checkLastScopeStop(t *testing.T, sup *Supervisor, mode, dir string, err err
 	}
 	if _, statErr := os.Stat(calls); !os.IsNotExist(statErr) || err != nil || stops != 1 {
 		t.Fatalf("stop = %v, stops=%d, manager calls stat = %v", err, stops, statErr)
+	}
+}
+
+// The last attempt takes the lock without another wait for a target.
+func TestLastStopAttemptChecksScopeAfterRecordLoss(t *testing.T) {
+	fakeScopeManager(t, "stuck")
+	job := testJob("scope", []string{"/bin/true"})
+	sup := testSupervisor(t, job)
+	target := sup.recordTarget(job.Name, jobRecord{Scope: oldScope})
+	wait, terminate := waitStopTargetForStop, terminateStopTarget
+	t.Cleanup(func() { waitStopTargetForStop, terminateStopTarget = wait, terminate })
+	waitStopTargetForStop = func(*Supervisor, context.Context, config.JobConfig) (*heldLock, jobSignalTarget, error) {
+		return nil, target, nil
+	}
+	attempts := 0
+	terminateStopTarget = func(*Supervisor, context.Context, config.JobConfig, jobSignalTarget) error {
+		attempts++
+		return nil
+	}
+	err := sup.Stop(testContext(t), job.Name)
+	stops := countEvents(t, sup.cfg.EventLog.Dir, "job.stopped")
+	if attempts != maxStopAttempts || err == nil || !strings.Contains(err.Error(), oldScope) || stops != 0 {
+		t.Fatalf("stop = %v, attempts=%d, stops=%d, want error naming %s and no stop", err, attempts, stops, oldScope)
 	}
 }
 

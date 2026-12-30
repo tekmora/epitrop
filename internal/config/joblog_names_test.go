@@ -41,7 +41,9 @@ func TestLoadJobLogPathProtectsJobState(t *testing.T) {
 	})
 	t.Run("rotated", func(t *testing.T) {
 		mustHardLink(t, lock, normal+fmt.Sprintf(".%d", MaxLogBackupIndex))
-		refuse(t, normal, "lock")
+		if err := loadJobStateLog(t, dir, normal); err != nil {
+			t.Fatalf("backup hard-linked to lock: %v", err)
+		}
 	})
 	t.Run("record_points_to_backup", func(t *testing.T) {
 		log := filepath.Join(newResolvedTempDir(t), "job.log")
@@ -50,6 +52,21 @@ func TestLoadJobLogPathProtectsJobState(t *testing.T) {
 		mustSymlink(t, log+".target", log+".1")
 		t.Run("through_link", func(t *testing.T) { refuse(t, log, "record") })
 	})
+}
+
+func TestLoadJobLogPathBackupLinksToRecord(t *testing.T) {
+	dir := newResolvedTempDir(t)
+	log := filepath.Join(dir, "a.log")
+	record := filepath.Join(dir, "jobs", "job-b.json")
+	mustMkdirAlias(t, filepath.Dir(record))
+	mustSymlink(t, record, log+".1")
+	if err := loadJobStateLog(t, dir, log); err != nil {
+		t.Fatalf("before record creation: %v", err)
+	}
+	mustWriteAliasLogFile(t, record)
+	if err := loadJobStateLog(t, dir, log); err != nil {
+		t.Fatalf("after record creation: %v", err)
+	}
 }
 
 func TestLoadJobLogPathAfterMissingDirectory(t *testing.T) {
