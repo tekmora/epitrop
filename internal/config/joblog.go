@@ -108,9 +108,9 @@ func (folds *logFoldTable) buildJobLogRecord(path string, collectDirs bool) (job
 	rec := folds.logRecord(open, entry, via)
 	rec.rotBases = folds.foldRotatedCandidates(open, entry)
 	if collectDirs {
-		rec.dirs, err = folds.jobLogDirs(path, via)
+		rec.dirs = folds.jobLogDirs(via)
 	}
-	return rec, err
+	return rec, nil
 }
 
 func (folds *logFoldTable) logRecord(open, entry string, via []string) jobLogRecord {
@@ -129,30 +129,16 @@ func (folds *logFoldTable) logRecord(open, entry string, via []string) jobLogRec
 	}
 }
 
-// MkdirAll sees a cleaned directory. Following a link before .. can send
-// the open through different directories, so check both walks.
-func (folds *logFoldTable) jobLogDirs(path string, via []string) ([]foldedLogPath, error) {
-	dir, err := unresolvedAbs(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	mkdir := walkAbsoluteLogPath(dir, folds.step)
-	if err := mkdir.limitError(); err != nil {
-		return nil, err
-	}
-	openDirs := via[:max(0, len(via)-1)]
+func (folds *logFoldTable) jobLogDirs(via []string) []foldedLogPath {
 	seen := make(map[string]bool)
 	var dirs []foldedLogPath
-	for _, walk := range [...][]string{openDirs, mkdir.walked} {
-		for _, name := range walk {
-			if seen[name] {
-				continue
-			}
+	for _, name := range via[:max(0, len(via)-1)] {
+		if !seen[name] {
 			seen[name] = true
 			dirs = append(dirs, folds.foldLogPath(name))
 		}
 	}
-	return dirs, nil
+	return dirs
 }
 
 func duplicateJobLogOpen(rec jobLogRecord, earlier []jobLogRecord) (int, bool) {

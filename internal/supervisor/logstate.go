@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
+
+	"github.com/tekmora/epitrop/internal/config"
 )
 
 // Keep the trailing separator. Cleaning a path like link/../job.json would
@@ -20,11 +21,6 @@ func splitLogPath(path string) (dir, name string) {
 		dir = "." + string(filepath.Separator)
 	}
 	return dir, name
-}
-
-func jobStateName(name string) bool {
-	ext := filepath.Ext(name)
-	return strings.EqualFold(ext, ".json") || strings.EqualFold(ext, ".lock")
 }
 
 func (l *rotatingLog) stateConflict(name string) error {
@@ -38,7 +34,7 @@ func (l *rotatingLog) checkLogFile(log os.FileInfo) error {
 		return fmt.Errorf("read previous job record directory %s: %w", l.stateDir, err)
 	}
 	for _, entry := range entries {
-		if !jobStateName(entry.Name()) {
+		if !config.IsJobStateName(entry.Name()) {
 			continue
 		}
 		state, err := os.Stat(l.stateDir + entry.Name())
@@ -116,7 +112,7 @@ func (l *rotatingLog) createLogDir(path string, state os.FileInfo) error {
 	if err != nil {
 		return fmt.Errorf("mkdir log dir %s: %w", path, err)
 	}
-	if os.SameFile(parent, state) && jobStateName(name) {
+	if os.SameFile(parent, state) && config.IsJobStateName(name) {
 		return l.stateConflict(name)
 	}
 	if err := os.Mkdir(path, 0o750); err != nil && !errors.Is(err, os.ErrExist) {
@@ -136,14 +132,11 @@ func (l *rotatingLog) checkLogDestination(state os.FileInfo) error {
 		if err != nil {
 			return err
 		}
-		if os.SameFile(parent, state) && jobStateName(name) {
+		if os.SameFile(parent, state) && config.IsJobStateName(name) {
 			return l.stateConflict(name)
 		}
-		target, err := os.Readlink(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
+		target, err := logLinkTarget(path)
+		if err != nil || target == "" {
 			return err
 		}
 		if filepath.IsAbs(target) {
@@ -153,4 +146,16 @@ func (l *rotatingLog) checkLogDestination(state os.FileInfo) error {
 		}
 	}
 	return fmt.Errorf("more than %d symbolic links", maxLinks)
+}
+
+// Creating a parent can expose an existing file. Reopen checks its descriptor.
+func logLinkTarget(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return "", err
+	}
+	return os.Readlink(path)
 }

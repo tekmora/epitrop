@@ -6,6 +6,8 @@ package config
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
+	"strings"
 )
 
 // JobRecordPath names the run record published by the job shim.
@@ -16,6 +18,14 @@ func (log EventLogConfig) JobRecordPath(name string) string {
 // JobLockPath names the lock held for the lifetime of the job.
 func (log EventLogConfig) JobLockPath(name string) string {
 	return filepath.Join(log.Dir, "jobs", name+".lock")
+}
+
+var foldedJobNamePattern = regexp.MustCompile("(?i)" + routeNamePattern.String())
+
+// IsJobStateName reports whether a file could hold a job record or lock, ignoring case.
+func IsJobStateName(name string) bool {
+	job, ext, ok := strings.Cut(name, ".")
+	return ok && (strings.EqualFold(ext, "json") || strings.EqualFold(ext, "lock")) && foldedJobNamePattern.MatchString(job)
 }
 
 type jobStateRecord struct {

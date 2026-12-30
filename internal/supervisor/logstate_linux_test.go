@@ -65,7 +65,7 @@ func TestShimLogPathExistingState(t *testing.T) {
 			assertFileString(t, backup, "keep")
 			assertPathMissing(t, filepath.Join(cfg.EventLogDir, "events"))
 			if state != cfg.RecordPath {
-				retryWithGoodLog(t, cfg, cfg.LogPath+".good")
+				startWithGoodLog(t, cfg, cfg.LogPath+".good", "")
 			}
 		})
 	}
@@ -75,7 +75,8 @@ func TestShimLogPathMissingState(t *testing.T) {
 	for _, tc := range []struct{ route, file string }{
 		{"own", "job.json"},
 		{"other", "other.json"},
-		{"mixed case", "other.JsOn"},
+		{"mixed case", "OtHer.JsOn"},
+		{"longest name", strings.Repeat("a", 63) + ".lock"},
 		{"missing lock", "other.LOCK"},
 		{"chain", "job.json"},
 		{"proc link", "job.json"},
@@ -93,10 +94,63 @@ func TestShimLogPathMissingState(t *testing.T) {
 			assertPathMissing(t, state)
 			assertPathMissing(t, filepath.Join(cfg.EventLogDir, "events"))
 			good := filepath.Join(cfg.EventLogDir, "jobs", "output.log")
-			retryWithGoodLog(t, cfg, good)
+			startWithGoodLog(t, cfg, good, "")
 			if state != cfg.RecordPath {
 				assertPathMissing(t, state)
 			}
+		})
+	}
+}
+
+func TestShimLogPathBesideState(t *testing.T) {
+	for _, file := range []string{"build.output.json", "build.output.lock", strings.Repeat("a", 64) + ".lock"} {
+		for _, kind := range []string{"missing", "existing", "directory"} {
+			t.Run(file+"/"+kind, func(t *testing.T) {
+				cfg := validShimConfig(t, "job")
+				path := filepath.Join(filepath.Dir(cfg.RecordPath), file)
+				var before string
+				switch kind {
+				case "existing":
+					before = "before\n"
+					plantScopeRecord(t, withShimRecord(cfg, path), before)
+				case "directory":
+					path = filepath.Join(path, "out.log")
+				}
+				startWithGoodLog(t, cfg, path, before)
+			})
+		}
+	}
+}
+
+func TestShimLogPathExistingAfterMkdir(t *testing.T) {
+	for _, kind := range []string{"log", "record"} {
+		t.Run(kind, func(t *testing.T) {
+			cfg := validShimConfig(t, "job")
+			dir := t.TempDir()
+			sub := filepath.Join(dir, "real", "sub")
+			if err := os.MkdirAll(sub, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			linkLog(t, sub, filepath.Join(dir, "link"))
+			cfg.LogPath = dir + "/new/../link/../new/out.log"
+			out := filepath.Join(dir, "real", "new", "out.log")
+			if err := os.MkdirAll(filepath.Dir(out), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "log" {
+				mustWriteRawFile(t, out, "before\n")
+				startWithGoodLog(t, cfg, cfg.LogPath, "before\n")
+				assertFileString(t, out, "before\nstarted\n")
+				return
+			}
+			state := filepath.Join(filepath.Dir(cfg.RecordPath), "other.json")
+			const body = `{"name":"other","scope":""}`
+			plantScopeRecord(t, withShimRecord(cfg, state), body)
+			if err := os.Link(state, out); err != nil {
+				t.Fatal(err)
+			}
+			checkLogRefusal(t, cfg, state)
+			assertFileString(t, state, body)
 		})
 	}
 }
@@ -135,15 +189,15 @@ func missingStateLog(t *testing.T, cfg shimConfig, route, state string) string {
 	return path
 }
 
-func retryWithGoodLog(t *testing.T, cfg shimConfig, path string) {
+func startWithGoodLog(t *testing.T, cfg shimConfig, path, before string) {
 	t.Helper()
 	assertPathMissing(t, cfg.RecordPath)
 	cfg.Command = []string{"/bin/echo", "started"}
 	if err := runShim(withShimLog(cfg, path)); err != nil {
-		t.Fatalf("retry with %s: %v", path, err)
+		t.Fatalf("start with %s: %v", path, err)
 	}
-	if !fileHas(t, path, "started\n") {
-		t.Errorf("missing job output at %s", path)
+	if !fileHas(t, path, before+"started\n") {
+		t.Errorf("expected job output appended to %q at %s", before, path)
 	}
 }
 
@@ -154,7 +208,7 @@ func TestShimLogPathLookupErrors(t *testing.T) {
 		if err := runShim(cfg); err == nil || !strings.Contains(err.Error(), "log_path "+cfg.LogPath) {
 			t.Fatalf("loop: %v", err)
 		}
-		retryWithGoodLog(t, cfg, filepath.Join(t.TempDir(), "missing", "out.log"))
+		startWithGoodLog(t, cfg, filepath.Join(t.TempDir(), "missing", "out.log"), "")
 	})
 	t.Run("state stat", func(t *testing.T) {
 		cfg := validShimConfig(t, "job")
@@ -173,7 +227,7 @@ func TestShimLogPathLookupErrors(t *testing.T) {
 		}
 		target := cfg.LogPath + ".target"
 		linkLog(t, target, cfg.LogPath+".link")
-		retryWithGoodLog(t, cfg, cfg.LogPath+".link")
+		startWithGoodLog(t, cfg, cfg.LogPath+".link", "")
 		assertFileString(t, target, "started\n")
 	})
 }
@@ -182,7 +236,7 @@ func TestShimLogPathReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "out.log")
 	log := mustOpenRotatingLog(t, path, config.JobLogRotation{})
 	mustCloseRotatingLog(t, log)
-	state := path + ".json"
+	state := filepath.Join(filepath.Dir(path), "out.json")
 	if err := os.Rename(path, state); err != nil {
 		t.Fatal(err)
 	}

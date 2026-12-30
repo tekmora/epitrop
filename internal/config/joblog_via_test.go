@@ -47,17 +47,17 @@ func TestLoadJobLogPathMkdirThroughJobState(t *testing.T) {
 	sub := filepath.Join(logs, "sub")
 	mustMkdirAlias(t, jobs)
 	mustMkdirAlias(t, sub)
-	mustMkdirAlias(t, filepath.Join(logs, "job-b.json"))
-	mustMkdirAlias(t, filepath.Join(logs, "ordinary"))
 	link := filepath.Join(jobs, "link")
 	mustSymlink(t, sub, link)
 
-	// The open climbs out of sub, but MkdirAll starts back in jobs.
-	assertStateLogRefused(t, dir, link+"/../job-b.json/out", "record")
 	t.Chdir(dir)
-	assertStateLogRefused(t, dir, "jobs/link/../job-b.json/sub/out", "record")
-	if err := loadJobStateLog(t, dir, "jobs/link/../ordinary/out"); err != nil {
-		t.Fatalf("log outside reserved names: %v", err)
+	for _, path := range []string{link + "/../job-b.json/out", "jobs/link/../job-b.json/out"} {
+		checkLoadWant(t, path, loadJobStateLog(t, dir, path), "")
+		want := filepath.Join(logs, "job-b.json", "out")
+		open, _, _, err := newLogFoldTable(statExisting).jobLogKeys(path)
+		if err != nil || open != want {
+			t.Fatalf("open %q = %q, %v, want %q", path, open, err, want)
+		}
 	}
 }
 
@@ -70,9 +70,9 @@ func TestLoadJobLogPathOpenThroughJobState(t *testing.T) {
 	mustMkdirAlias(t, sub)
 	mustSymlink(t, sub, filepath.Join(logs, "link"))
 
-	// MkdirAll gets a path without the .., so only the open uses the state path.
 	assertStateLogRefused(t, dir, jobs+"/job-b.json/../out", "record")
 	assertStateLogRefused(t, dir, logs+"/link/../job-b.json/out", "record")
+	assertStateLogRefused(t, dir, logs+"/missing/../link/../job-b.json/out", "record")
 }
 
 func TestLoadSecondJobLogPathThroughJobState(t *testing.T) {
@@ -327,12 +327,11 @@ func TestLoadJobLogPathStepLimitBeforeRecord(t *testing.T) {
 	mustSymlink(t, "jobs/job-a.json", filepath.Join(dir, "out"))
 	tail := strings.Repeat("p/", links) + "out"
 	const want = "config: jobs/0/log_path: path takes more than 4096 steps to resolve"
-	// Only the cleaned MkdirAll path reaches p in the second case.
-	for _, path := range []string{filepath.Join(dir, tail), alias + "/../" + tail} {
-		if err := loadJobStateLog(t, dir, path); err == nil || err.Error() != want {
-			t.Errorf("Load(%q) = %v, want %q", path, err, want)
-		}
+	path := filepath.Join(dir, tail)
+	if err := loadJobStateLog(t, dir, path); err == nil || err.Error() != want {
+		t.Errorf("Load(%q) = %v, want %q", path, err, want)
 	}
+	checkLoadWant(t, "outside", loadJobStateLog(t, dir, alias+"/../"+tail), "")
 }
 
 // Leave exactly one step for the final name. Each p costs one link and 400 dots.
