@@ -215,6 +215,25 @@ func TestShimLogPathExistingAfterMkdir(t *testing.T) {
 	}
 }
 
+// The path resolves only after the start created dir/new, and then it names a
+// state file that does not exist yet.
+func TestShimLogPathMissingStateAfterMkdir(t *testing.T) {
+	cfg := validShimConfig(t, "job")
+	state := filepath.Join(filepath.Dir(cfg.RecordPath), "other.json")
+	dir := t.TempDir()
+	for _, path := range []string{filepath.Dir(state), filepath.Join(dir, "real", "sub")} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkLog(t, filepath.Join(dir, "real", "sub"), filepath.Join(dir, "link"))
+	linkLog(t, filepath.Dir(state), filepath.Join(dir, "real", "new"))
+	cfg.LogPath = dir + "/new/../link/../new/other.json"
+	checkLogRefusal(t, cfg, state)
+	assertPathMissing(t, state)
+	startWithGoodLog(t, cfg, filepath.Join(dir, "good.log"), "")
+}
+
 func missingStateLog(t *testing.T, cfg shimConfig, route, state string) string {
 	t.Helper()
 	path := cfg.LogPath
