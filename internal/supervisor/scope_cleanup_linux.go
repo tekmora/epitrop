@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os/exec"
 	"path"
@@ -17,7 +16,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tekmora/epitrop/internal/egressproxy"
 	"golang.org/x/sys/unix"
 )
 
@@ -34,37 +32,38 @@ func validateScopeName(scope string) error {
 
 // The lock may have been released before the kernel notified the old guard.
 // Keep the old record until its scope is gone, even when the new job runs bare.
-func clearPreviousScope(record string, log io.Writer) error {
-	return clearRecordedScope(context.Background(), record, "", log, true)
+func clearPreviousScope(record string) (string, error) {
+	return clearRecordedScope(context.Background(), record, "", true)
 }
 
 // Stop only acts on named scopes. A legacy pid may have been reused.
-func clearStoppedScope(ctx context.Context, record, lastScope string) error {
-	return clearRecordedScope(ctx, record, lastScope, io.Discard, false)
+func clearStoppedScope(ctx context.Context, record, lastScope string) (string, error) {
+	return clearRecordedScope(ctx, record, lastScope, false)
 }
 
-func clearRecordedScope(ctx context.Context, record, lastScope string, log io.Writer, checkLegacy bool) error {
+func clearRecordedScope(ctx context.Context, record, lastScope string, checkLegacy bool) (string, error) {
 	rec, err := loadJobRecord(record)
 	if errors.Is(err, fs.ErrNotExist) {
 		if lastScope != "" {
-			return clearJobScopeWithin(ctx, lastScope, log)
+			return removeJobScope(ctx, lastScope)
 		}
-		return nil
+		return "", nil
 	}
+	var cleared string
 	action := "read"
 	if err == nil {
 		action = "check"
 		switch {
 		case rec.Scope != "":
-			err = clearJobScopeWithin(ctx, rec.Scope, log)
+			cleared, err = removeJobScope(ctx, rec.Scope)
 		case checkLegacy && !rec.scopeRecorded:
 			err = checkLegacyPID(rec.PID)
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("%s previous job record %s: %w. %s", action, record, err, recordRecovery)
+		return "", fmt.Errorf("%s previous job record %s: %w. %s", action, record, err, recordRecovery)
 	}
-	return nil
+	return cleared, nil
 }
 
 // Old records identify only a pid. It may now belong to another job.
@@ -87,11 +86,10 @@ func checkLegacyPID(pid int) error {
 	return fmt.Errorf("old record pid %d is in %s, check ownership before running systemctl --user kill --signal=KILL %s", pid, unit, unit)
 }
 
-// The shim's stderr is discarded. Keep a cleanup failure in the job log as
-// well as returning it, and leave the record for the next start to check.
-func (job *jobProcess) finishScope(log io.Writer) error {
+// Keep the record for the next start to check if the manager cannot confirm removal.
+func (job *jobProcess) finishScope() (string, error) {
 	if job.scope == "" {
-		return nil
+		return "", nil
 	}
 	cleared, err := removeJobScope(context.Background(), job.scope)
 	if job.kill != nil {
@@ -100,37 +98,17 @@ func (job *jobProcess) finishScope(log io.Writer) error {
 		}
 		err = errors.Join(err, job.kill.Close())
 	}
-	if cleared {
-		err = errors.Join(err, logScopeRemoval(log, job.scope))
-	}
-	if err == nil {
-		return nil
-	}
-	_, writeErr := fmt.Fprintf(log, "epitrop: cleanup: %s\n", egressproxy.ErrorLine(err))
-	return errors.Join(err, writeErr)
+	return cleared, err
 }
 
-func clearJobScope(scope string, log io.Writer) error {
-	return clearJobScopeWithin(context.Background(), scope, log)
-}
-
-func clearJobScopeWithin(parent context.Context, scope string, log io.Writer) error {
-	cleared, err := removeJobScope(parent, scope)
-	if cleared {
-		return logScopeRemoval(log, scope)
-	}
-	return err
-}
-
-// Report a manager kill separately from a logging failure. Once absence
-// is confirmed, a failed diagnostic must never trigger cgroup.kill.
-func removeJobScope(parent context.Context, scope string) (bool, error) {
+// Return the scope name only if cleanup had to request a kill.
+func removeJobScope(parent context.Context, scope string) (string, error) {
 	if err := validateScopeName(scope); err != nil {
-		return false, err
+		return "", err
 	}
 	ctl, err := resolveExecutable("systemctl")
 	if err != nil {
-		return false, fmt.Errorf("scope %s: systemctl: %w", scope, err)
+		return "", fmt.Errorf("scope %s: systemctl: %w", scope, err)
 	}
 	ctx, cancel := context.WithTimeout(parent, scopeCleanupTimeout)
 	defer cancel()
@@ -139,24 +117,19 @@ func removeJobScope(parent context.Context, scope string) (bool, error) {
 	grace, stop := context.WithTimeout(ctx, scopeCollectGrace)
 	defer stop()
 	if err = waitScopeGone(grace, ctl, scope); !errors.Is(err, context.DeadlineExceeded) {
-		return false, err
+		return "", err
 	}
 	present, err := scopePresent(ctx, ctl, scope)
 	if err != nil || !present {
-		return false, err
+		return "", err
 	}
 	// A concurrent guard may empty the scope between the query and the kill.
 	// Only a second successful query can establish that a failed kill was benign.
 	_, killErr := scopeControl(ctx, ctl, "kill", "--signal=KILL", scope)
 	if err = waitScopeGone(ctx, ctl, scope); err != nil {
-		return false, errors.Join(err, killErr)
+		return "", errors.Join(err, killErr)
 	}
-	return true, nil
-}
-
-func logScopeRemoval(log io.Writer, scope string) error {
-	_, err := fmt.Fprintf(log, "epitrop: cleared leftover job scope %s\n", scope)
-	return err
+	return scope, nil
 }
 
 func waitScopeGone(ctx context.Context, ctl, scope string) error {
@@ -188,7 +161,9 @@ func scopePresent(ctx context.Context, ctl, scope string) (bool, error) {
 	return true, nil
 }
 
-func scopeControl(ctx context.Context, ctl string, args ...string) (string, error) {
+var scopeControl = runScopeControl
+
+func runScopeControl(ctx context.Context, ctl string, args ...string) (string, error) {
 	call, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	// The command is resolved on PATH. Only validated unit names follow fixed switches.

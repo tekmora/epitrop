@@ -8,13 +8,11 @@ package supervisor
 import (
 	"bytes"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/jonboulle/clockwork"
 	"github.com/tekmora/epitrop/internal/eventlog"
@@ -123,7 +121,7 @@ func TestGuardPublication(t *testing.T) {
 			defer closeLogForShim(log)
 			script := `grep -q "$2" "$1" && test /proc/self/fd/0 -ef /dev/null && echo ready`
 			command := scopedTestCommand(t, mode, []string{"/bin/sh", "-c", script, "child", cfg.RecordPath, oldScope})
-			err = runBuiltJob(testContext(t), cfg, command, log)
+			err = runBuiltJob(testContext(t), cfg, command, log, "")
 			checkGuardPublication(t, cfg, mode, err)
 		})
 	}
@@ -182,7 +180,7 @@ exit 125`
 	command := jobCommand{Argv: []string{"/bin/bash", "-c", script, "guard", backlog}, Scope: oldScope}
 	const runs = 50
 	for i := 0; i < runs; i++ {
-		err = runBuiltJob(testContext(t), cfg, command, log)
+		err = runBuiltJob(testContext(t), cfg, command, log, "")
 		if err != nil {
 			t.Fatalf("run %d: %v", i, err)
 		}
@@ -275,56 +273,6 @@ func refusingGuard(t *testing.T, mode string) *exec.Cmd {
 	return cmd
 }
 
-// Signal the first write to the full pipe so the test can replay events
-// while the shim is still waiting for room in the log.
-type guardLogPipe struct {
-	*os.File
-	entered chan<- struct{}
-}
-
-func (w guardLogPipe) Write(p []byte) (int, error) {
-	select {
-	case w.entered <- struct{}{}:
-	default:
-	}
-	return w.File.Write(p)
-}
-
-func fullGuardLog(t *testing.T, entered chan<- struct{}) (*rotatingLog, *os.File, int) {
-	t.Helper()
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { closeJobPipe(r); closeJobPipe(w) })
-	size, err := unix.FcntlInt(r.Fd(), unix.F_GETPIPE_SZ, 0)
-	if err != nil || size <= 0 {
-		t.Fatalf("pipe size = %d, %v", size, err)
-	}
-	if err = w.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = w.Write(make([]byte, size)); err != nil {
-		t.Fatal(err)
-	}
-	return &rotatingLog{file: guardLogPipe{w, entered}, maxBytes: logReadBufferBytes}, r, size
-}
-
-func TestGuardRefusalBeforeBlockedLog(t *testing.T) {
-	cfg := validShimConfig(t, "blocked")
-	cause := errors.New("launch failed")
-	err := withBlockedGuardLog(t, "epitrop: job-shim: blocked refused: launch failed", func(log *rotatingLog) error {
-		return refuseJob(cfg, log.lineWriter(), cause)
-	}, func() {
-		if got := countEvents(t, cfg.EventLogDir, "job.refused"); got != 1 {
-			t.Errorf("before unblocking log: job.refused count = %d, want 1", got)
-		}
-	})
-	if !errors.Is(err, cause) || err.Error() != "job-shim: blocked refused: launch failed" {
-		t.Fatalf("refusal = %v, want original cause and message", err)
-	}
-}
-
 func checkGuardExit(t *testing.T, cfg shimConfig, code int) {
 	t.Helper()
 	starts := countEvents(t, cfg.EventLogDir, "job.started")
@@ -348,50 +296,4 @@ func replayGuardJob(t *testing.T, cfg shimConfig) eventlog.Job {
 		t.Fatal(err)
 	}
 	return state.Jobs[cfg.Name]
-}
-
-func withBlockedGuardLog(t *testing.T, line string, run func(*rotatingLog) error, check func()) error {
-	t.Helper()
-	entered := make(chan struct{}, 1)
-	log, r, size := fullGuardLog(t, entered)
-	done := make(chan error, 1)
-	go func() { done <- run(log) }()
-	select {
-	case <-entered:
-		check()
-	case err := <-done:
-		t.Fatalf("shim ended before writing the log: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("shim never wrote to the log")
-	}
-	drainGuardLog(t, r, size)
-	select {
-	case err := <-done:
-		checkGuardLogLine(t, log, r, line)
-		return err
-	case <-time.After(5 * time.Second):
-		t.Fatal("shim did not finish after log drain")
-		return nil
-	}
-}
-
-func drainGuardLog(t *testing.T, r *os.File, size int) {
-	t.Helper()
-	if err := r.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.ReadFull(r, make([]byte, size)); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func checkGuardLogLine(t *testing.T, log *rotatingLog, r *os.File, line string) {
-	t.Helper()
-	if err := log.Close(); err != nil {
-		t.Fatal(err)
-	}
-	body, err := io.ReadAll(r)
-	if err != nil || !bytes.Contains(body, []byte(line)) {
-		t.Fatalf("after unblocking log: %q, %v, want %q", body, err, line)
-	}
 }

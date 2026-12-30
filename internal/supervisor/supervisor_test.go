@@ -736,14 +736,14 @@ func TestRunShimRejectsLockLogStartAndRecordErrors(t *testing.T) {
 func TestShimEventAppendAndCleanupErrors(t *testing.T) {
 	cfg := validShimConfig(t, "daemon")
 	writer := appendFailingWriter(t)
-	if err := appendStarted(writer, cfg, 1234, time.Now().UTC().Format(time.RFC3339Nano)); err == nil {
+	if err := appendStarted(writer, cfg, 1234, time.Now().UTC().Format(time.RFC3339Nano), ""); err == nil {
 		t.Fatal("appendStarted(failing writer) = nil, want append error")
 	}
 	cmd := exec.CommandContext(testContext(t), "true")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Start(true) = %v, want nil", err)
 	}
-	err := waitAndRecordExit(testContext(t), writer, cfg, cmd, nil, func() error { return nil })
+	err := waitAndRecordExit(writer, cfg, newJobProcess(cmd, ""), nil)
 	if err == nil {
 		t.Fatal("waitAndRecordExit(failing writer) = nil, want append error")
 	}

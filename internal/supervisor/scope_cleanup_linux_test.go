@@ -24,7 +24,7 @@ const oldScope = "epitrop-job-0123456789abcdef.scope"
 func TestShimClearsPreviousScopeBeforeStart(t *testing.T) {
 	for _, tc := range []struct {
 		mode, refusal string
-		lines         int
+		kills         int
 	}{
 		{"present", "", 1}, {"gone", "", 0}, {"collecting", "", 0}, {"raced", "", 1},
 		{"unreachable", "cannot query user manager", 0}, {"stuck", "still present", 0}, {"unexpected", "unexpected systemctl response", 0},
@@ -42,22 +42,20 @@ func TestShimClearsPreviousScopeBeforeStart(t *testing.T) {
 				checkRecovery(t, err, cfg.RecordPath)
 				return
 			}
-			checkScopeCleanup(t, dir, log, tc.lines)
-			if err != nil || !strings.Contains(log, "started") {
+			checkScopeCleanup(t, dir, tc.kills)
+			checkClearedScope(t, cfg, "job.started", tc.kills != 0)
+			if err != nil || log != "started\n" {
 				t.Fatalf("err = %v, log = %q, want start", err, log)
 			}
 		})
 	}
 }
 
-func checkScopeCleanup(t *testing.T, dir, log string, want int) {
+func checkScopeCleanup(t *testing.T, dir string, want int) {
 	t.Helper()
 	calls := string(mustReadLogFile(t, filepath.Join(dir, "calls")))
 	if got := strings.Count(calls, "--user kill "); got != want {
 		t.Errorf("kill calls = %d, want %d", got, want)
-	}
-	if got := strings.Count(log, "epitrop: cleared leftover job scope "+oldScope+"\n"); got != want {
-		t.Errorf("cleanup lines = %d, want %d, log = %q", got, want, log)
 	}
 }
 
@@ -154,37 +152,39 @@ func TestShimCleansScopeAfterExitOrRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		mode   string
 		refuse bool
-		lines  int
+		kills  int
 	}{
 		{"collecting", false, 0}, {"present", false, 1}, {"present", true, 1},
 	} {
-		t.Run(fmt.Sprintf("%s/refuse=%t", tc.mode, tc.refuse), func(t *testing.T) { checkShimCleansScope(t, tc.mode, tc.refuse, tc.lines) })
+		t.Run(fmt.Sprintf("%s/refuse=%t", tc.mode, tc.refuse), func(t *testing.T) { checkShimCleansScope(t, tc.mode, tc.refuse, tc.kills) })
 	}
 }
 
-func checkShimCleansScope(t *testing.T, mode string, refuse bool, lines int) {
+func checkShimCleansScope(t *testing.T, mode string, refuse bool, kills int) {
 	t.Helper()
 	cfg := validShimConfig(t, "cleanup")
+	cfg.LogRotation.MaxBytes = 4096
+	cfg.Command = []string{"/bin/echo", strings.Repeat("x", cfg.LogRotation.MaxBytes-2)}
 	dir := fakeScopeManager(t, mode)
 	group := "/app.slice/" + oldScope
 	if refuse {
 		group = "/outside"
 	}
 	control := fakeKillControl(t, group, false)
-	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
-	if err != nil {
-		t.Fatal(err)
-	}
+	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
 	defer closeLogForShim(log)
 	command := scopedTestCommand(t, "inside", cfg.Command)
-	err = runBuiltJob(testContext(t), cfg, command, log)
+	err := runBuiltJob(testContext(t), cfg, command, log, "")
 	if (err != nil) != refuse || (refuse && !strings.Contains(err.Error(), "refused")) {
 		t.Fatalf("runBuiltJob = %v, want refused=%t", err, refuse)
 	}
 	if !fileHas(t, control, "") {
 		t.Error("scope kill written after manager confirmed absence")
 	}
-	checkScopeCleanup(t, dir, string(mustReadLogFile(t, cfg.LogPath)), lines)
+	checkScopeCleanup(t, dir, kills)
+	if !refuse {
+		checkExitCleanup(t, cfg, kills)
+	}
 	if rec, ok := readJobRecord(cfg.RecordPath); !ok || rec.Scope != oldScope {
 		t.Errorf("record = %+v, want %s", rec, oldScope)
 	}
@@ -324,7 +324,7 @@ done
 mv "$1" "$1.opened" && : > "$1" || exit 9
 exit 7`
 	command := scopedTestCommand(t, "inside", []string{"/bin/sh", "-c", script, "child", control})
-	err = runBuiltJob(testContext(t), cfg, command, log)
+	err = runBuiltJob(testContext(t), cfg, command, log, "")
 	if err == nil || !strings.Contains(err.Error(), "cannot query user manager") {
 		t.Fatalf("cleanup = %v, want manager error", err)
 	}
@@ -379,7 +379,7 @@ func TestHelperSlowScopeShim(t *testing.T) {
 	if mode == "stop-before-open" {
 		removeControlOnExit(t, control, cfg.LogPath+".ready")
 	}
-	if err = runBuiltJob(testContext(t), cfg, scopedTestCommand(t, mode, cfg.Command), log); err != nil {
+	if err = runBuiltJob(testContext(t), cfg, scopedTestCommand(t, mode, cfg.Command), log, ""); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -410,7 +410,7 @@ func checkStopDuringCleanup(t *testing.T, phase string) {
 	if err := sup.Stop(testContext(t), job.Name); err != nil {
 		t.Fatal(err)
 	}
-	checkScopeCleanup(t, dir, string(mustReadLogFile(t, job.LogPath)), 1)
+	checkScopeCleanup(t, dir, 1)
 	if got := eventlogJob(t, sup, job.Name); got.LastEvent != "job.stopped" {
 		t.Fatalf("last event = %s, want job.stopped", got.LastEvent)
 	}

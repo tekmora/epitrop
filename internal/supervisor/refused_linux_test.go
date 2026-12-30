@@ -59,7 +59,8 @@ func TestShimRefusesBeforeBareStartWithoutStat(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeLogForShim(log)
-	_, cmd, _, err := startConfirmedJob(testContext(t), cfg, jobCommand{Argv: cfg.Command}, log)
+	out, cmd, _, err := startConfirmedJob(testContext(t), cfg, jobCommand{Argv: cfg.Command}, log)
+	out.abort()
 	if !errors.Is(err, os.ErrPermission) || cmd.Process != nil {
 		t.Errorf("bare command started = %t, error = %v", cmd.Process != nil, err)
 	}

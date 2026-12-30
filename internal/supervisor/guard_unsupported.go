@@ -8,7 +8,6 @@ package supervisor
 import (
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 )
@@ -23,11 +22,11 @@ func RunJobGuard([]string) int {
 	return 125
 }
 
-func clearPreviousScope(string, io.Writer) error { return platformSupported() }
-func (*jobProcess) finishScope(io.Writer) error  { return platformSupported() }
+func clearPreviousScope(string) (string, error)  { return "", platformSupported() }
+func (*jobProcess) finishScope() (string, error) { return "", platformSupported() }
 
-func startScopedJob(*exec.Cmd, func() error) error            { return platformSupported() }
-func clearStoppedScope(context.Context, string, string) error { return nil }
+func startScopedJob(*exec.Cmd, func() error) error                      { return platformSupported() }
+func clearStoppedScope(context.Context, string, string) (string, error) { return "", nil }
 
 func openScopeKill(int, string) (*os.File, error) { return nil, platformSupported() }
 func killScope(*os.File) error                    { return platformSupported() }

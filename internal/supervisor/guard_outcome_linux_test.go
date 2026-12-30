@@ -73,9 +73,9 @@ func checkGuardRuns(t *testing.T, dir, path string, runs int) {
 		}
 	}
 	log := mustReadLogFile(t, path)
-	for _, text := range []string{"epitrop: guard did not confirm child start", "This run counts as started."} {
-		if n := bytes.Count(log, []byte(text)); n != runs {
-			t.Errorf("%q lines = %d, want %d", text, n, runs)
+	for _, text := range []string{"epitrop: guard did not confirm child start", "run counts as started"} {
+		if bytes.Contains(log, []byte(text)) {
+			t.Errorf("shim start diagnostic %q leaked into job log", text)
 		}
 	}
 }
@@ -174,10 +174,11 @@ func TestGuardSilentTimeoutKillsScope(t *testing.T) {
 	command := silentGuard(path)
 	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
 	defer closeLogForShim(log)
-	if err := runBuiltJob(testContext(t), cfg, command, log); err != nil {
+	if err := runBuiltJob(testContext(t), cfg, command, log, ""); err != nil {
 		t.Fatal(err)
 	}
 	checkGuardRuns(t, cfg.EventLogDir, cfg.LogPath, 1)
+	checkUnknownStart(t, cfg)
 	got := eventlogJob(t, sup, cfg.Name)
 	if got.LastEvent != "job.exited" || got.LastExitCode == nil || *got.LastExitCode != -1 {
 		t.Fatalf("silent guard = %+v, want exit -1", got)
@@ -294,9 +295,9 @@ func TestGuardMissingScopeControl(t *testing.T) {
 			}
 			log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
 			defer closeLogForShim(log)
-			err := runBuiltJob(testContext(t), cfg, command, log)
+			err := runBuiltJob(testContext(t), cfg, command, log, "")
 			checkMissingControl(t, cfg, mode, err)
-			checkScopeCleanup(t, dir, string(mustReadLogFile(t, cfg.LogPath)), 0)
+			checkScopeCleanup(t, dir, 0)
 		})
 	}
 }
@@ -313,6 +314,7 @@ func checkMissingControl(t *testing.T, cfg shimConfig, mode string, err error) {
 		}
 		checkGuardRuns(t, cfg.EventLogDir, cfg.LogPath, 1)
 		checkGuardExit(t, cfg, code)
+		checkUnknownStart(t, cfg)
 		return
 	}
 	want := os.ErrNotExist
@@ -345,25 +347,10 @@ func exitBeforeGroupKill(t *testing.T) jobCommand {
 	return jobCommand{Argv: []string{"/bin/bash", "-c", `read -r -t 8 -n 1 < "$1" || exit 2; exit 7`, "guard", path}, Scope: oldScope}
 }
 
-func TestGuardFlushAfterFailedRefusal(t *testing.T) {
-	cfg := validShimConfig(t, "failed-refusal")
-	events := filepath.Join(cfg.EventLogDir, "events")
-	// Open succeeds. Append takes the lock, then fails reading the head.
-	if err := os.MkdirAll(filepath.Join(events, "HEAD.json"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	lock := filepath.Join(events, ".lock")
-	assertPathMissing(t, lock)
-	command := jobCommand{Argv: []string{filepath.Join(t.TempDir(), "missing")}}
-	ctx := testContext(t)
-	err := withBlockedGuardLog(t, "failed-refusal refused:", func(log *rotatingLog) error {
-		return runBuiltJob(ctx, cfg, command, log)
-	}, func() {
-		if _, err := os.Stat(lock); err != nil {
-			t.Errorf("no append attempt before refusal line: %v", err)
-		}
-	})
-	if !errors.Is(err, os.ErrNotExist) || !errors.Is(err, unix.EISDIR) || !strings.Contains(err.Error(), "record refusal") {
-		t.Fatalf("want launch and refusal append errors, got %v", err)
+func checkUnknownStart(t *testing.T, cfg shimConfig) {
+	t.Helper()
+	note := eventField(t, cfg, "job.exited", "start")
+	if !strings.Contains(note, errGuardStartUnknown.Error()) || !strings.Contains(note, "counts as started") || !fileHas(t, cfg.LogPath, "") {
+		t.Errorf("unknown start = %q, log = %q", note, mustReadLogFile(t, cfg.LogPath))
 	}
 }

@@ -204,7 +204,8 @@ func runShim(cfg shimConfig) error {
 	}
 	defer closeLogForShim(rotLog)
 	epitropLog := rotLog.lineWriter()
-	if err = clearPreviousScope(cfg.RecordPath, epitropLog); err != nil {
+	cleared, err := clearPreviousScope(cfg.RecordPath)
+	if err != nil {
 		return refuseJob(cfg, epitropLog, err)
 	}
 	// Linux Pdeathsig is tied to the creating thread, so keep the start thread
@@ -227,26 +228,25 @@ func runShim(cfg shimConfig) error {
 	if err != nil {
 		return refuseJob(cfg, epitropLog, fmt.Errorf("job-shim: sandbox %s: %w", cfg.Name, err))
 	}
-	return runBuiltJob(runCtx, cfg, command, rotLog)
+	return runBuiltJob(runCtx, cfg, command, rotLog, cleared)
 }
 
-func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rotLog *rotatingLog) error {
-	epitropLog := rotLog.lineWriter()
+func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rotLog *rotatingLog, cleared string) error {
 	out, cmd, started, startErr := startConfirmedJob(runCtx, cfg, command, rotLog)
-	finishScope := func() error { return cmd.finishScope(epitropLog) }
-	if out == nil {
-		cleanupErr := finishScope()
-		return errors.Join(refuseJob(cfg, epitropLog, startErr), cleanupErr)
+	if started == "" {
+		_, cleanupErr := cmd.finishScope()
+		return refuseLaunch(cfg, rotLog.lineWriter(), out, startErr, cleanupErr)
 	}
 	writer, err := shimWriter(cfg)
 	if err == nil {
-		err = appendStarted(writer, cfg, cmd.Process.Pid, started)
+		err = appendStarted(writer, cfg, cmd.Process.Pid, started, cleared)
 	}
 	if err != nil {
-		return errors.Join(startErr, cmd.abortStart(err), finishScope(), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
+		abortErr := cmd.abortStart(err)
+		_, cleanupErr := cmd.finishScope()
+		return errors.Join(startErr, abortErr, cleanupErr, out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
 	}
-	waitErr := cmd.waitUncollected(runCtx)
-	return errors.Join(startErr, waitErr, waitAndRecordExit(runCtx, writer, cfg, cmd.Cmd, out, finishScope))
+	return errors.Join(startErr, waitAndRecordExit(writer, cfg, cmd, out))
 }
 
 // errLockBusy marks a lock another process holds. holdLock on Linux wraps it; the
@@ -383,8 +383,16 @@ func shimEventLogLimits(cfg shimConfig, clk clockwork.Clock) eventlog.Limits {
 	return eventlog.Limits{Clock: clk, LockTimeout: time.Duration(cfg.EventLogLockTimeoutSeconds) * time.Second, MaxReplayRecords: cfg.EventLogMaxReplayRecords}
 }
 
-func appendStarted(writer *eventlog.Writer, cfg shimConfig, pid int, started string) error {
+// Only validated, fixed-length unit names reach this field.
+func addClearedScope(payload map[string]any, cleared string) {
+	if cleared != "" {
+		payload["cleared_scope"] = cleared
+	}
+}
+
+func appendStarted(writer *eventlog.Writer, cfg shimConfig, pid int, started, cleared string) error {
 	payload := map[string]any{"state": string(StateRunning), "pid": pid, "shim_pid": os.Getpid(), "since": started, "sandbox": sandboxStatus(cfg.Sandbox)}
+	addClearedScope(payload, cleared)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("job-shim: marshal started: %w", err)
@@ -407,25 +415,34 @@ func (flag *stringListFlag) Set(value string) error {
 }
 
 // Collect the job before cleaning up its scope and recording its exit.
-func waitAndRecordExit(ctx context.Context, writer *eventlog.Writer, cfg shimConfig, cmd *exec.Cmd, out *jobOutput, finishScope func() error) error {
-	payload := map[string]any{"state": string(StateDead)}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+func waitAndRecordExit(writer *eventlog.Writer, cfg shimConfig, cmd *jobProcess, out *jobOutput) error {
+	waitErr := cmd.waitUncollected()
+	payload := map[string]any{"state": string(StateDead), "code": collectedExitCode(cmd.Cmd)}
+	if cmd.deadlineExceeded {
 		payload["reason"] = "deadline"
 	}
-	payload["code"] = collectedExitCode(cmd)
+	if cmd.startNote != "" {
+		payload["start"] = cmd.startNote
+	}
 	// A survivor may hold the log pipe open for the entire drain timeout.
-	cleanupErr := finishScope()
+	cleared, cleanupErr := cmd.finishScope()
+	if cleanupErr != nil {
+		payload["cleanup"] = eventLine(cleanupErr)
+	} else if cleared != "" {
+		payload["cleanup"] = "cleared leftover job scope " + cleared
+	}
 	drainErr := out.drain(shimDrainTimeout(cfg.StopGraceSeconds))
+	runErr := errors.Join(waitErr, cleanupErr, drainErr)
 	body, marshalErr := json.Marshal(payload)
 	if marshalErr != nil {
-		return errors.Join(fmt.Errorf("job-shim: marshal exited: %w", marshalErr), cleanupErr, drainErr)
+		return errors.Join(fmt.Errorf("job-shim: marshal exited: %w", marshalErr), runErr)
 	}
 	appendCtx, cancel := context.WithTimeout(context.Background(), shimExitAppendTimeout)
 	defer cancel()
 	if _, appendErr := writer.Append(appendCtx, eventlog.Event{Type: "job.exited", TaskID: cfg.Name, Payload: body}); appendErr != nil {
-		return errors.Join(appendErr, cleanupErr, drainErr)
+		return errors.Join(appendErr, runErr)
 	}
-	return errors.Join(cleanupErr, drainErr)
+	return runErr
 }
 
 // collectedExitCode collects the job and returns its own exit code: the code it exited
@@ -453,21 +470,33 @@ func exitCode(err error) int {
 	return -1
 }
 
-// maxRefusalReasonBytes bounds the reason a job.refused event carries.
+// Keep each diagnostic within the refusal reason limit.
 const maxRefusalReasonBytes = 2048
+
+func eventLine(err error) string {
+	line := strings.ReplaceAll(egressproxy.ErrorLine(err), "\r", " ")
+	return strings.ToValidUTF8(line[:min(len(line), maxRefusalReasonBytes)], "")
+}
+
+func refuseJob(cfg shimConfig, logFile io.Writer, cause error) error {
+	return refuseLaunch(cfg, logFile, nil, cause, nil)
+}
+
+var drainRefused = (*jobOutput).drain
 
 // Record the refusal before attempting the log line. The caller needs
 // the reason even when the job log is blocked and shim stderr is discarded.
-func refuseJob(cfg shimConfig, logFile io.Writer, cause error) error {
+func refuseLaunch(cfg shimConfig, logFile io.Writer, out *jobOutput, cause, cleanupErr error) error {
 	err := fmt.Errorf("job-shim: %s refused: %w", cfg.Name, cause)
-	appendErr := appendRefused(cfg, cause)
+	appendErr := appendRefused(cfg, errors.Join(cause, cleanupErr))
+	drainErr := drainRefused(out, shimDrainTimeout(cfg.StopGraceSeconds))
 	if _, writeErr := fmt.Fprintf(logFile, "epitrop: %v\n", err); writeErr != nil {
 		err = errors.Join(err, fmt.Errorf("job-shim: write refusal to the job log: %w", writeErr))
 	}
 	if appendErr != nil {
 		err = errors.Join(err, fmt.Errorf("job-shim: record refusal: %w", appendErr))
 	}
-	return err
+	return errors.Join(err, cleanupErr, drainErr)
 }
 
 func appendRefused(cfg shimConfig, cause error) error {
@@ -475,11 +504,7 @@ func appendRefused(cfg shimConfig, cause error) error {
 	if err != nil {
 		return err
 	}
-	reason := cause.Error()
-	if len(reason) > maxRefusalReasonBytes {
-		reason = reason[:maxRefusalReasonBytes]
-	}
-	payload := map[string]any{"state": string(StateDead), "shim_pid": os.Getpid(), "at": time.Now().UTC().Format(time.RFC3339Nano), "reason": reason, "sandbox": sandboxStatus(cfg.Sandbox)}
+	payload := map[string]any{"state": string(StateDead), "shim_pid": os.Getpid(), "at": time.Now().UTC().Format(time.RFC3339Nano), "reason": eventLine(cause), "sandbox": sandboxStatus(cfg.Sandbox)}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("job-shim: marshal refused: %w", err)

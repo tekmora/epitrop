@@ -7,7 +7,6 @@ package supervisor
 
 import (
 	"context"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,7 +46,7 @@ func checkScopeEndsWithShim(t *testing.T, network string, sig unix.Signal) {
 		t.Fatalf("missing scope in record %+v", rec)
 	}
 	t.Cleanup(func() {
-		if err := clearJobScope(rec.Scope, io.Discard); err != nil {
+		if _, err := removeJobScope(context.Background(), rec.Scope); err != nil {
 			t.Errorf("cleanup: %v", err)
 		}
 	})

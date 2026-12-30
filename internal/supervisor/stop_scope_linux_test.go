@@ -73,6 +73,10 @@ func TestStopChecksScopeWithFreeLock(t *testing.T) {
 			plantScopeRecord(t, shimConfig{RecordPath: path}, fmt.Sprintf(`{"name":%q,"scope":%q,"pid":42}`, job.Name, oldScope))
 			err := sup.Stop(testContext(t), job.Name)
 			checkScopeStop(t, sup, mode, path, dir, err)
+			if err == nil {
+				cfg := shimConfig{EventLogDir: sup.cfg.EventLog.Dir, SigningKey: sup.cfg.EventLog.SigningKeyPath}
+				checkClearedScope(t, cfg, "job.stopped", mode == "present")
+			}
 		})
 	}
 }

@@ -380,12 +380,13 @@ func runSandboxArgv(t *testing.T, built jobCommand) ([]byte, error) {
 		if openErr != nil {
 			t.Fatal(openErr)
 		}
-		stream, job, _, startErr := startConfirmedJob(ctx, cfg, built, log)
+		stream, job, started, startErr := startConfirmedJob(ctx, cfg, built, log)
 		err = startErr
-		if stream != nil {
-			err = errors.Join(err, job.waitUncollected(ctx), job.Wait(), stream.drain(shimDrainTimeout(0)))
+		if started != "" {
+			err = errors.Join(err, job.waitUncollected(), job.Wait())
 		}
-		err = errors.Join(err, job.finishScope(log.lineWriter()), log.Close())
+		_, cleanupErr := job.finishScope()
+		err = errors.Join(err, cleanupErr, stream.drain(shimDrainTimeout(0)), log.Close())
 		out = mustReadLogFile(t, cfg.LogPath)
 	}
 	if ctx.Err() != nil {

@@ -12,8 +12,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	"github.com/tekmora/epitrop/internal/egressproxy"
 )
 
 var (
@@ -25,17 +23,21 @@ var (
 // pins the process group. WaitDelay would kill the guard alone.
 type jobProcess struct {
 	*exec.Cmd
-	scope          string
-	scopeConfirmed bool
-	kill           *os.File
-	scopeKilled    bool
-	mu             sync.Mutex
-	done           chan struct{}
-	killErr        error
+	scope            string
+	scopeConfirmed   bool
+	startNote        string
+	runCtx           context.Context
+	deadlineExceeded bool
+	kill             *os.File
+	scopeKilled      bool
+	mu               sync.Mutex
+	done             chan struct{}
+	killErr          error
 }
 
-func watchJob(cmd *exec.Cmd, cfg shimConfig, scope string) *jobProcess {
+func watchJob(ctx context.Context, cmd *exec.Cmd, cfg shimConfig, scope string) *jobProcess {
 	job := newJobProcess(cmd, scope)
+	job.runCtx = ctx
 	cmd.Cancel = func() error {
 		if cfg.StopGraceSeconds == 0 {
 			return job.finish(true)
@@ -52,7 +54,7 @@ func watchJob(cmd *exec.Cmd, cfg shimConfig, scope string) *jobProcess {
 }
 
 func newJobProcess(cmd *exec.Cmd, scope string) *jobProcess {
-	return &jobProcess{Cmd: cmd, scope: scope, done: make(chan struct{})}
+	return &jobProcess{Cmd: cmd, runCtx: context.Background(), scope: scope, done: make(chan struct{})}
 }
 
 func (job *jobProcess) signal(name string) error {
@@ -75,7 +77,10 @@ func (job *jobProcess) finish(force bool) error {
 	case <-job.done:
 		return job.killErr
 	default:
-		if force {
+		// A forced end can precede the start append and its lock wait.
+		runErr := job.runCtx.Err()
+		job.deadlineExceeded = errors.Is(runErr, context.DeadlineExceeded)
+		if force || runErr != nil {
 			job.killErr = job.force()
 		}
 		close(job.done)
@@ -83,12 +88,12 @@ func (job *jobProcess) finish(force bool) error {
 	}
 }
 
-func (job *jobProcess) waitUncollected(ctx context.Context) error {
+func (job *jobProcess) waitUncollected() error {
 	if job.ProcessState != nil {
 		return nil
 	}
 	err := awaitExitUncollected(job.Process.Pid)
-	return errors.Join(err, job.finish(ctx.Err() != nil || err != nil))
+	return errors.Join(err, job.finish(err != nil))
 }
 
 // Only this shim owns the uncollected process. A successful group kill
@@ -165,14 +170,14 @@ type noChild struct{ error }
 
 func (e noChild) Unwrap() error { return e.error }
 
-// A non-nil output means the caller must record the run, even when a
-// diagnostic or pipe close failed. The caller always owns scope cleanup.
+// A nonempty start time commits the shim to recording a run. Even on
+// refusal the caller owns scope cleanup and the output pipe.
 func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog) (*jobOutput, *jobProcess, string, error) {
 	// #nosec G204 -- job command comes from validated operator config and is
 	// executed as argv without a shell.
 	cmd := exec.CommandContext(ctx, command.Argv[0], command.Argv[1:]...)
 	cmd.Env = command.Env
-	job := watchJob(cmd, cfg, command.Scope)
+	job := watchJob(ctx, cmd, cfg, command.Scope)
 	out, pipeW, err := startJobOutput(log)
 	if err != nil {
 		return nil, job, "", err
@@ -184,20 +189,16 @@ func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, 
 	_, refused := errors.AsType[noChild](err)
 	if job.scopeConfirmed && !refused {
 		if errors.Is(err, errGuardStartUnknown) {
-			killErr := job.finish(true)
-			_, logErr := fmt.Fprintf(log.lineWriter(), "epitrop: %s. This run counts as started.\n", egressproxy.ErrorLine(err))
-			err = errors.Join(killErr, logErr)
+			job.startNote = eventLine(fmt.Errorf("%w, this run counts as started", err))
+			err = job.finish(true)
 		}
 		return out, job, started, errors.Join(err, closeErr)
 	}
 	if err = errors.Join(err, closeErr); err != nil {
 		if cmd.Process != nil {
-			err = errors.Join(job.abortStart(err), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
-		} else {
-			err = errors.Join(err, out.abort())
-			err = fmt.Errorf("job-shim: start %s: %w", cfg.Command[0], err)
+			return out, job, "", job.abortStart(err)
 		}
-		return nil, job, "", err
+		return out, job, "", fmt.Errorf("job-shim: start %s: %w", cfg.Command[0], err)
 	}
 	return out, job, started, nil
 }

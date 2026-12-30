@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -143,7 +142,8 @@ test "$$" -gt 1 && kill -KILL "$$"`
 	defer cancel()
 	out, cmd, _, err := startConfirmedJob(ctx, cfg, command, log)
 	defer func() {
-		if err := errors.Join(out.abort(), cmd.finishScope(io.Discard)); err != nil {
+		out.abort()
+		if _, err := cmd.finishScope(); err != nil {
 			t.Error(err)
 		}
 	}()
@@ -157,7 +157,7 @@ test "$$" -gt 1 && kill -KILL "$$"`
 		}
 	} else {
 		cancel()
-		if err = cmd.waitUncollected(ctx); err != nil {
+		if err = cmd.waitUncollected(); err != nil {
 			t.Error(err)
 		}
 		if err = cmd.Wait(); exitCode(err) != -1 {
@@ -183,14 +183,14 @@ wait`
 	if err != nil {
 		t.Fatal(err)
 	}
-	job := watchJob(cmd, shimConfig{StopSignal: "TERM", StopGraceSeconds: 20}, "")
+	job := watchJob(ctx, cmd, shimConfig{StopSignal: "TERM", StopGraceSeconds: 20}, "")
 	if err = job.Start(); err != nil {
 		t.Fatal(err)
 	}
 	var child int
 	_, scanErr := fmt.Fscan(out, &child)
 	cancel()
-	if err = job.waitUncollected(ctx); err != nil {
+	if err = job.waitUncollected(); err != nil {
 		t.Errorf("collect after deadline: %v", err)
 	}
 	if err = job.Wait(); scanErr != nil || !job.ProcessState.Success() {

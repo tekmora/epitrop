@@ -101,9 +101,11 @@ func (s *Supervisor) stopCommitted(ctx context.Context, job config.JobConfig, ta
 // A shim can die before the guard finishes cleanup. Check the record or,
 // if it disappeared, the last target's scope while a restart is excluded.
 func (s *Supervisor) recordStopped(ctx context.Context, name string, lock *heldLock, lastScope string) error {
-	err := clearStoppedScope(ctx, s.recordPath(name), lastScope)
+	cleared, err := clearStoppedScope(ctx, s.recordPath(name), lastScope)
 	if err == nil {
-		err = s.appendJobEvent(ctx, "job.stopped", name, map[string]any{"state": string(StateStopped)})
+		payload := map[string]any{"state": string(StateStopped)}
+		addClearedScope(payload, cleared)
+		err = s.appendJobEvent(ctx, "job.stopped", name, payload)
 	}
 	if err = errors.Join(err, lock.Close()); err != nil {
 		return fmt.Errorf("supervisor: stop %s: %w", name, err)
