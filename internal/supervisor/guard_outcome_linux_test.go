@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -271,11 +272,11 @@ func TestGuardStopBeforeScopeOpen(t *testing.T) {
 }
 
 func TestGuardMissingScopeControl(t *testing.T) {
-	for _, mode := range []string{"alive", "refused", "exited-during-kill"} {
+	for _, mode := range []string{"alive", "refused", "exited-during-kill", "killed-before-check"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := validShimConfig(t, "missing-control")
 			dir := fakeScopeManager(t, "gone")
-			control := fakeKillControl(t, "/app.slice/"+oldScope, mode != "refused")
+			control := fakeKillControl(t, "/app.slice/"+oldScope, mode == "alive" || mode == "exited-during-kill")
 			command := scopedTestCommand(t, "inside", cfg.Command)
 			switch mode {
 			case "refused":
@@ -283,6 +284,13 @@ func TestGuardMissingScopeControl(t *testing.T) {
 				command = scopedTestCommand(t, "missing", cfg.Command)
 			case "exited-during-kill":
 				command = exitBeforeGroupKill(t)
+			case "killed-before-check":
+				// The kill of a concurrent stop looks like the shim's own.
+				path := filepath.Join(t.TempDir(), "confirmed")
+				guardSyncFIFO(t, path)
+				removeControlOnExit(t, control, path)
+				script := `read -r -t 8 -n 1 < "$1" || exit 2; test "$$" -gt 1 && kill -KILL "$$"`
+				command = jobCommand{Argv: []string{"/bin/bash", "-c", script, "guard", path}, Scope: oldScope}
 			}
 			log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
 			defer closeLogForShim(log)
@@ -299,11 +307,12 @@ func checkMissingControl(t *testing.T, cfg shimConfig, mode string, err error) {
 	if readErr != nil || rec.PID <= 1 || processExists(rec.PID) {
 		t.Fatalf("guard pid %d not collected: %v", rec.PID, readErr)
 	}
-	if mode == "exited-during-kill" {
+	if code, ran := map[string]int{"exited-during-kill": 7, "killed-before-check": -1}[mode]; ran {
 		if err != nil {
 			t.Fatal(err)
 		}
 		checkGuardRuns(t, cfg.EventLogDir, cfg.LogPath, 1)
+		checkGuardExit(t, cfg, code)
 		return
 	}
 	want := os.ErrNotExist
@@ -334,4 +343,20 @@ func exitBeforeGroupKill(t *testing.T) jobCommand {
 		return signal(group, sig)
 	}
 	return jobCommand{Argv: []string{"/bin/bash", "-c", `read -r -t 8 -n 1 < "$1" || exit 2; exit 7`, "guard", path}, Scope: oldScope}
+}
+
+func TestGuardFlushAfterFailedRefusal(t *testing.T) {
+	cfg := validShimConfig(t, "failed-refusal")
+	cfg.EventLogLockTimeoutSeconds = -1
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := &rotatingLog{file: full, maxBytes: logReadBufferBytes}
+	defer closeLogForShim(log)
+	command := jobCommand{Argv: []string{filepath.Join(t.TempDir(), "missing")}}
+	err = runBuiltJob(testContext(t), cfg, command, log)
+	if !errors.Is(err, os.ErrNotExist) || !errors.Is(err, unix.ENOSPC) || !strings.Contains(err.Error(), "lock timeout must be non-negative") {
+		t.Fatalf("want launch, refusal append and diagnostic write errors, got %v", err)
+	}
 }

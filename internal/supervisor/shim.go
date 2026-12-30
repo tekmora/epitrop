@@ -1,6 +1,7 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -230,13 +231,20 @@ func runShim(cfg shimConfig) error {
 	return runBuiltJob(runCtx, cfg, command, rotLog)
 }
 
-func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rotLog *rotatingLog) error {
-	epitropLog := rotLog.lineWriter()
-	out, cmd, started, startErr := startConfirmedJob(runCtx, cfg, command, rotLog)
-	finishScope := func() error { return cmd.finishScope(epitropLog) }
+func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rotLog *rotatingLog) (result error) {
+	// Keep the few launch and cleanup lines off the job log until the
+	// event append has finished, even when it fails.
+	var diagnostics bytes.Buffer
+	defer func() {
+		if _, err := diagnostics.WriteTo(rotLog.lineWriter()); err != nil {
+			result = errors.Join(result, err)
+		}
+	}()
+	out, cmd, started, startErr := startConfirmedJob(runCtx, cfg, command, rotLog, &diagnostics)
+	finishScope := func() error { return cmd.finishScope(&diagnostics) }
 	if out == nil {
 		cleanupErr := finishScope()
-		return errors.Join(refuseJob(cfg, epitropLog, startErr), cleanupErr)
+		return errors.Join(refuseJob(cfg, &diagnostics, startErr), cleanupErr)
 	}
 	writer, err := shimWriter(cfg)
 	if err == nil {
@@ -461,10 +469,11 @@ const maxRefusalReasonBytes = 2048
 // caller can act on without reading a log. The shim's stderr is not kept.
 func refuseJob(cfg shimConfig, logFile io.Writer, cause error) error {
 	err := fmt.Errorf("job-shim: %s refused: %w", cfg.Name, cause)
+	appendErr := appendRefused(cfg, cause)
 	if _, writeErr := fmt.Fprintf(logFile, "epitrop: %v\n", err); writeErr != nil {
 		err = errors.Join(err, fmt.Errorf("job-shim: write refusal to the job log: %w", writeErr))
 	}
-	if appendErr := appendRefused(cfg, cause); appendErr != nil {
+	if appendErr != nil {
 		err = errors.Join(err, fmt.Errorf("job-shim: record refusal: %w", appendErr))
 	}
 	return err

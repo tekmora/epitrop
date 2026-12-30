@@ -144,7 +144,7 @@ test "$$" -gt 1 && kill -KILL "$$"`
 	command := jobCommand{Argv: []string{"/bin/bash", "-c", script, "guard", path}, Scope: oldScope}
 	ctx, cancel := context.WithCancel(testContext(t))
 	defer cancel()
-	out, cmd, _, err := startConfirmedJob(ctx, cfg, command, log)
+	out, cmd, _, err := startConfirmedJob(ctx, cfg, command, log, log.lineWriter())
 	defer func() {
 		if err := cmd.finishScope(io.Discard); err != nil {
 			t.Error(err)

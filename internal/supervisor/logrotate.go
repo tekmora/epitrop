@@ -29,7 +29,7 @@ type rotatingLog struct {
 	path          string
 	maxBytes      int
 	keepFiles     int
-	file          *os.File
+	file          io.WriteCloser
 	size          int64
 	oldestPending bool
 }

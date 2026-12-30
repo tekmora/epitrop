@@ -59,7 +59,7 @@ func TestShimRefusesBeforeBareStartWithoutStat(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeLogForShim(log)
-	_, cmd, _, err := startConfirmedJob(testContext(t), cfg, jobCommand{Argv: cfg.Command}, log)
+	_, cmd, _, err := startConfirmedJob(testContext(t), cfg, jobCommand{Argv: cfg.Command}, log, log.lineWriter())
 	if !errors.Is(err, os.ErrPermission) || cmd.Process != nil {
 		t.Errorf("bare command started = %t, error = %v", cmd.Process != nil, err)
 	}
@@ -84,11 +84,11 @@ func assertRefusedStart(t *testing.T, sup *Supervisor, name string, logPath stri
 	}
 	job := eventlogJob(t, sup, name)
 	checkRefusedJobEventLog(t, job, wantReason)
+	waitForUnlock(t, sup, mustJob(t, sup, name))
 	log, err := os.ReadFile(logPath) // #nosec G304 -- logPath is the refused test job log
 	if err != nil || !strings.Contains(string(log), "epitrop: job-shim: "+name+" refused: "+wantReason) {
 		t.Fatalf("job log = %q, %v, want the refusal line", log, err)
 	}
-	waitForUnlock(t, sup, mustJob(t, sup, name))
 }
 
 func checkRefusedJobEventLog(t *testing.T, job eventlog.Job, wantReason string) {
