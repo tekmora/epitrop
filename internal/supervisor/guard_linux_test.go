@@ -382,18 +382,14 @@ func stopDuringAck(t *testing.T, args []string) {
 	defer signal.Stop(received)
 	ack := acknowledgeGuard
 	acknowledgeGuard = func() error {
-		pid := os.Getpid()
-		if pid <= 1 {
-			return errors.New("unsafe guard pid")
-		}
-		if err := unix.Kill(pid, unix.SIGTERM); err != nil {
+		if err := ack(); err != nil {
 			return err
 		}
 		select {
 		case <-received:
 			// Wait for delivery to finish without consuming the guard's copy.
 			signal.Stop(drop)
-			return ack()
+			return nil
 		case <-time.After(5 * time.Second):
 			return errors.New("TERM did not arrive")
 		}
@@ -403,13 +399,4 @@ func stopDuringAck(t *testing.T, args []string) {
 		t.Fatal(err)
 	}
 	os.Exit(code)
-}
-
-func TestGuardStopDuringAcknowledgment(t *testing.T) {
-	root := t.TempDir()
-	cmd := testGuardIn(t, root, "stop-at-ack", "exit 7")
-	out, err := cmd.CombinedOutput()
-	if err != nil || string(out) != guardStarted || !fileHas(t, guardControl(root), "1") {
-		t.Fatalf("TERM at acknowledgment = %v, output %q, want acknowledgment and scope kill", err, out)
-	}
 }

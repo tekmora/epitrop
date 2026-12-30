@@ -18,6 +18,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/tekmora/epitrop/internal/config"
+	"github.com/tekmora/epitrop/internal/eventlog"
+	"github.com/tekmora/epitrop/internal/gitexec"
 )
 
 // heartbeatSupervisor starts a sleeping job whose heartbeat may be maxAge seconds old.
@@ -69,6 +71,7 @@ func TestGuardReleaseHeartbeatAfterSlowRecordSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setBeat(t, sup, at.Add(-time.Hour))
 	clk.Advance(at.Sub(clk.Now()))
 	reconcileOnce(t, sup, "guard release")
 	st := statusOne(t, sup, job.Name)
@@ -84,43 +87,8 @@ func TestGuardReleaseHeartbeatAfterSlowRecordSync(t *testing.T) {
 func checkSilentRelease(t *testing.T, st JobStatus, at time.Time, path string) {
 	t.Helper()
 	since, err := time.Parse(time.RFC3339Nano, st.Since)
-	if err != nil || at.Sub(since) <= 3*time.Second || st.LastBeat == st.Since || !fileHas(t, path, "") {
+	if err != nil || at.Sub(since) <= 3*time.Second || st.LastBeat != at.UTC().Format(time.RFC3339Nano) || !fileHas(t, path, "") {
 		t.Fatalf("want delayed start and silent release beat, got %+v at %v (%v)", st, at, err)
-	}
-}
-
-// The copier holds the log during a write. A blocked one must not keep the
-// shim from recording the start.
-func TestGuardReleaseHeartbeatDuringLogWrite(t *testing.T) {
-	log := &rotatingLog{}
-	log.mu.Lock()
-	defer log.mu.Unlock()
-	done := make(chan error, 1)
-	go func() { done <- log.releaseBeat() }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("release heartbeat waits for the log write")
-	}
-}
-
-func TestGuardReleaseHeartbeatFailure(t *testing.T) {
-	cfg := validShimConfig(t, "heartbeat")
-	fakeScopeManager(t, "gone")
-	fakeKillControl(t, "/app.slice/"+oldScope, false)
-	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
-	defer closeLogForShim(log)
-	log.path = filepath.Join(t.TempDir(), "missing")
-	command := scopedTestCommand(t, "inside", []string{"/bin/sh", "-c", "exit 7"})
-	if err := runBuiltJob(testContext(t), cfg, command, log, ""); err != nil {
-		t.Fatal(err)
-	}
-	checkGuardExit(t, cfg, 7)
-	if note := eventField(t, cfg, "job.exited", "start"); !strings.Contains(note, "release heartbeat") {
-		t.Fatalf("missing release heartbeat failure in job.exited.start: %q", note)
 	}
 }
 
@@ -145,7 +113,7 @@ func TestHungJobIsEndedAndRestartedOnAStaleHeartbeat(t *testing.T) {
 }
 
 // staleAfterSilence: the fresh job is not stale; after a silent minute it is, with its
-// start as the last beat.
+// job.started event as the last beat.
 func staleAfterSilence(t *testing.T, sup *Supervisor, clk *clockwork.FakeClock) JobStatus {
 	t.Helper()
 	if fresh := statusOne(t, sup, "hung"); fresh.State != StateRunning || fresh.Stale {
@@ -153,8 +121,8 @@ func staleAfterSilence(t *testing.T, sup *Supervisor, clk *clockwork.FakeClock) 
 	}
 	clk.Advance(time.Minute)
 	stale := statusOne(t, sup, "hung")
-	if stale.State != StateRunning || !stale.Stale || stale.LastBeat != stale.Since {
-		t.Fatalf("Status(silent a minute) = %+v, want running, stale, last beat at its start", stale)
+	if stale.State != StateRunning || !stale.Stale || stale.LastBeat != eventlogJob(t, sup, "hung").StartRecordedAt {
+		t.Fatalf("Status(silent a minute) = %+v, want running, stale, last beat at job.started", stale)
 	}
 	return stale
 }
@@ -322,5 +290,97 @@ func TestHeartbeatBound(t *testing.T) {
 	job.Heartbeat.MaxAgeSeconds = config.MaxHeartbeatSeconds
 	if err := checkJobBounds(job); err != nil {
 		t.Fatalf("checkJobBounds(heartbeat at the bound) = %v, want nil", err)
+	}
+}
+
+func TestHeartbeatStartSources(t *testing.T) {
+	sup, clk := historySupervisor(t)
+	job := &sup.cfg.Jobs[0]
+	job.Heartbeat.MaxAgeSeconds = 5
+	job.LogPath = filepath.Join(t.TempDir(), "job.log")
+	writeRT03File(t, job.LogPath, "")
+	since := clk.Now().UTC().Truncate(time.Second)
+	start := since.Format(time.RFC3339Nano)
+	var legacy eventlog.Job
+	if err := json.Unmarshal([]byte(`{"shim_pid":42,"since":"`+start+`"}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	now := clk.Now().UTC().Format(time.RFC3339Nano)
+	older := since.Add(-time.Second)
+	newer := since.Add(time.Second)
+	for _, tc := range []struct {
+		name      string
+		state     eventlog.Job
+		log, want time.Time
+	}{
+		{"old state", legacy, older, since},
+		{"old state with output", legacy, newer, newer},
+		{"bad time", eventlog.Job{ShimPID: 42, Since: start, StartRecordedAt: "invalid"}, older, since},
+		{"earlier event", eventlog.Job{ShimPID: 42, Since: start, StartRecordedAt: older.Format(time.RFC3339Nano)}, older, since},
+		{"other shim", eventlog.Job{ShimPID: 43, Since: start, StartRecordedAt: now}, older, since},
+		{"reused pid", eventlog.Job{ShimPID: 42, Since: now, StartRecordedAt: now}, older, since},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setBeat(t, sup, tc.log)
+			status := JobStatus{ShimPID: 42, Since: start}
+			sup.checkHeartbeat(*job, job.LogPath, tc.state, &status)
+			if !status.Stale || status.LastBeat != tc.want.Format(time.RFC3339Nano) {
+				t.Fatalf("got %+v, want stale since %v", status, tc.want)
+			}
+		})
+	}
+}
+
+func TestHeartbeatStartSurvivesCompaction(t *testing.T) {
+	sup, clk := historySupervisor(t)
+	run := map[string]any{"state": "running", "shim_pid": 42, "since": clk.Now().UTC().Format(time.RFC3339Nano)}
+	clk.Advance(time.Minute)
+	first := clk.Now().UTC().Format(time.RFC3339Nano)
+	appendHistory(t, sup, "job.started", "daemon", run)
+	clk.Advance(time.Minute)
+	// Close the 256-record segment with the adoption in the replay tail.
+	for i := 1; i < 256; i++ {
+		appendHistory(t, sup, "job.stopped", "other", nil)
+	}
+	appendHistory(t, sup, "job.adopted", "daemon", run)
+	compactJobStarts(t, sup)
+	if got := eventlogJob(t, sup, "daemon"); got.LastEvent != "job.adopted" || got.StartRecordedAt != first {
+		t.Fatalf("adopted = %+v, want original start event time %s", got, first)
+	}
+	run["shim_pid"] = 43
+	run["since"] = clk.Now().UTC().Format(time.RFC3339Nano)
+	clk.Advance(time.Minute)
+	appendHistory(t, sup, "job.started", "daemon", run)
+	if got := eventlogJob(t, sup, "daemon"); got.StartRecordedAt != clk.Now().UTC().Format(time.RFC3339Nano) {
+		t.Errorf("later start did not replace the beat: %+v", got)
+	}
+	run["shim_pid"] = 44
+	appendHistory(t, sup, "job.adopted", "daemon", run)
+	if got := eventlogJob(t, sup, "daemon"); got.StartRecordedAt != "" {
+		t.Errorf("adoption inherited another shim's beat: %+v", got)
+	}
+}
+
+func compactJobStarts(t *testing.T, sup *Supervisor) {
+	t.Helper()
+	ctx := testContext(t)
+	dir := sup.cfg.EventLog.Dir
+	if _, err := gitexec.Run(ctx, dir, gitexec.Env(os.Environ()), nil, "init", "--quiet"); err != nil {
+		t.Fatal(err)
+	}
+	w, err := eventlog.Open(dir, sup.signer, sup.eventLogLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Rotate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g := eventlog.GitRecord{Ref: sup.cfg.EventLog.Git.Ref, AuthorName: "epitrop", AuthorEmail: "epitrop@example.invalid", Timeout: 30 * time.Second}
+	if _, err := w.RecordInGit(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	if base, err := w.Compact(ctx, []eventlog.Fold{Fold(sup.cfg.Jobs)}, g); err != nil || base != 256 {
+		t.Fatalf("compact = %d, %v, want base at 256", base, err)
 	}
 }

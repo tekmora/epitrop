@@ -109,22 +109,6 @@ func (l *rotatingLog) Close() error {
 func (l *rotatingLog) touch() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.touchHeld()
-}
-
-// The guard waited for the record sync. Give the child a full heartbeat
-// interval without changing the generation or writing to the log. A write
-// that already holds the log is a beat itself. Waiting for it could keep
-// job.started unrecorded behind a blocked log.
-func (l *rotatingLog) releaseBeat() error {
-	if !l.mu.TryLock() {
-		return nil
-	}
-	defer l.mu.Unlock()
-	return l.touchHeld()
-}
-
-func (l *rotatingLog) touchHeld() error {
 	now := time.Now()
 	if err := os.Chtimes(l.path, now, now); err != nil {
 		return fmt.Errorf("job-shim: touch log %s: %w", l.path, err)

@@ -191,8 +191,6 @@ func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, 
 		if errors.Is(err, errGuardStartUnknown) {
 			job.startNote = eventLine(fmt.Errorf("%w, this run counts as started", err))
 			err = job.finish(true)
-		} else if beatErr := log.releaseBeat(); beatErr != nil {
-			job.startNote = eventLine(fmt.Errorf("job-shim: record release heartbeat: %w", beatErr))
 		}
 		return out, job, started, errors.Join(err, closeErr)
 	}

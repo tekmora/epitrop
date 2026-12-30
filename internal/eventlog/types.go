@@ -103,6 +103,8 @@ type Job struct {
 	ShimPID  int    `json:"shim_pid,omitempty"`
 	Since    string `json:"since,omitempty"`
 	Restarts int    `json:"restarts"`
+	// StartRecordedAt is the time of job.started for this shim, unchanged by adoption.
+	StartRecordedAt string `json:"start_recorded_at,omitempty"`
 	// RestartTimes are record times (RFC 3339, the record's own `time`) of the newest restarts,
 	// oldest first, at most config.MaxJobRestarts kept (the cap can never exceed that, so older
 	// ones never decide).

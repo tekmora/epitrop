@@ -114,6 +114,12 @@ func reduceJobStarted(st eventlog.State, rec eventlog.Record) (eventlog.State, e
 		return eventlog.State{}, fmt.Errorf("job payload: %w", err)
 	}
 	job := st.Jobs[rec.TaskID]
+	if rec.Type == "job.started" {
+		job.StartRecordedAt = rec.Time
+	} else if job.ShimPID != payload.ShimPID || job.Since != payload.Since {
+		// An adoption without its matching start cannot inherit another run's beat.
+		job.StartRecordedAt = ""
+	}
 	job.Name, job.State, job.PID = rec.TaskID, payload.State, payload.PID
 	job.ShimPID, job.Since, job.LastEvent = payload.ShimPID, payload.Since, rec.Type
 	job.Sandbox = payload.Sandbox
@@ -272,19 +278,23 @@ func (s *Supervisor) statusFor(job config.JobConfig, replayed eventlog.Job) JobS
 	return status
 }
 
-// checkHeartbeat uses the latest of the recorded start, confirmed guard release
-// and last log write. The lock establishes liveness. The beat only tells a hung
-// job from a working one. If the start is unreadable, only the log counts.
-// With neither timestamp the last beat is the zero time, so the job is stale.
-func (s *Supervisor) checkHeartbeat(job config.JobConfig, rec jobRecord, status *JobStatus) {
+// checkHeartbeat uses the latest of the shim's recorded start, the matching
+// job.started event and the last log write. Missing or invalid times do not
+// count. With no usable time the beat is zero and the job is stale.
+func (s *Supervisor) checkHeartbeat(job config.JobConfig, logPath string, replayed eventlog.Job, status *JobStatus) {
 	if job.Heartbeat.MaxAgeSeconds == 0 {
 		return
 	}
-	beat, err := time.Parse(time.RFC3339Nano, rec.StartedAt)
+	beat, err := time.Parse(time.RFC3339Nano, status.Since)
 	if err != nil {
 		beat = time.Time{}
 	}
-	if info, statErr := os.Stat(rec.LogPath); statErr == nil && info.ModTime().After(beat) {
+	if sameShimStart(replayed, *status) {
+		if at, err := time.Parse(time.RFC3339Nano, replayed.StartRecordedAt); err == nil && at.After(beat) {
+			beat = at
+		}
+	}
+	if info, statErr := os.Stat(logPath); statErr == nil && info.ModTime().After(beat) {
 		beat = info.ModTime()
 	}
 	status.LastBeat = beat.UTC().Format(time.RFC3339Nano)

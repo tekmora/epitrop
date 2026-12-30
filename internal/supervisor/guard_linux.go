@@ -140,9 +140,7 @@ func launchGuardChild(cmd *exec.Cmd, parent int, drop, death <-chan os.Signal, k
 	if err = acknowledgeGuard(); err != nil {
 		return 0, errors.Join(err, endGuardScope(kill))
 	}
-	if pendingGuardStop(drop) != 0 {
-		return 0, endGuardScope(kill)
-	}
+	// After + the sender owns escalation. A queued group stop must allow grace.
 	return waitGuardChild(cmd, parent, death, kill)
 }
 

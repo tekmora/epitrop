@@ -352,3 +352,42 @@ func replayGuardJob(t *testing.T, cfg shimConfig) eventlog.Job {
 	}
 	return state.Jobs[cfg.Name]
 }
+
+// Hold the guard in its acknowledgment until TERM is queued. The child
+// must have time to finish its shutdown after both processes see TERM.
+func TestGuardStopDuringAcknowledgment(t *testing.T) {
+	root := t.TempDir()
+	ack := guardSyncFIFO(t, filepath.Join(root, "ack"))
+	progress := guardSyncFIFO(t, filepath.Join(root, "progress"))
+	finish := guardSyncFIFO(t, filepath.Join(root, "finish"))
+	marker := filepath.Join(root, "done")
+	script := `trap 'printf t > "$1" && read -r -t 8 -n 1 < "$2" && printf done > "$3" && exit 7; exit 1' TERM
+printf r > "$1"
+` + boundedLoop("", testPollInterval, 500)
+	cmd := testGuardIn(t, root, "stop-at-ack", `exec "$@"`, "/bin/bash", "-c", script, "child", progress.Name(), finish.Name(), marker)
+	cmd.Stdout = ack
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := cmd.Wait(); exitCode(err) != 7 || !fileHas(t, marker, "done") || !fileHas(t, guardControl(root), "") {
+			t.Errorf("guard = %v, want marker, exit 7 and no scope kill", err)
+		}
+	}()
+	requireGuardByte(t, ack, guardStarted)
+	requireGuardByte(t, progress, "r")
+	if err := guardedKill(-cmd.Process.Pid, unix.SIGTERM, unix.Kill); err != nil {
+		t.Fatal(err)
+	}
+	requireGuardByte(t, progress, "t")
+	if _, err := finish.WriteString("1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireGuardByte(t *testing.T, pipe *os.File, want string) {
+	t.Helper()
+	if b, err := readGuardByte(pipe); err != nil || b != want {
+		t.Fatalf("%s = %q, %v, want %q", pipe.Name(), b, err, want)
+	}
+}

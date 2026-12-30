@@ -141,7 +141,7 @@ func (s *Supervisor) statusAndTarget(job config.JobConfig, replayed eventlog.Job
 	}
 	status.PID, status.ShimPID, status.Since = rec.PID, rec.ShimPID, rec.StartedAt
 	status.Sandbox = runningSandbox(rec, replayed)
-	s.checkHeartbeat(job, rec, &status)
+	s.checkHeartbeat(job, rec.LogPath, replayed, &status)
 	return status, target
 }
 

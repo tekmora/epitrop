@@ -253,8 +253,8 @@ type JobLogRotation struct {
 	KeepFiles int `koanf:"keep_files" json:"keep_files"`
 }
 
-// JobHeartbeat counts the recorded start, confirmed guard release and each log
-// write as beats. After more than MaxAgeSeconds of silence, the supervisor records
+// JobHeartbeat counts the shim's recorded start, its job.started event and each
+// log write as beats. After more than MaxAgeSeconds of silence, the supervisor records
 // job.stale and ends the job as `jobs stop` would. The restart policy decides
 // what follows. 0 turns the check off.
 type JobHeartbeat struct {
