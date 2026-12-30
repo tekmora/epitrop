@@ -256,16 +256,18 @@ var errLockBusy = errors.New("lock is held")
 var shimLockPause = time.Sleep
 var afterShimLockBusy = func() {}
 
-// holdShimLock takes the job lock. With --unless-stopped, a concurrent stopOne may hold the
-// lock while clearing a scope and appending job.stopped; waiting boundedly lets the shim acquire the lock
-// after that append and read the stopped record.
+// A status check can briefly hold the lock. Automatic starts also wait
+// for a concurrent stop to clear the scope and append job.stopped.
 func holdShimLock(cfg shimConfig) (*heldLock, error) {
 	lock, err := holdLock(cfg.LockPath)
-	if !cfg.UnlessStopped || !errors.Is(err, errLockBusy) {
+	if !errors.Is(err, errLockBusy) {
 		return lock, err
 	}
 	afterShimLockBusy()
-	limit := shimLockPolls(cfg.EventLogLockTimeoutSeconds)
+	limit := briefLockPolls
+	if cfg.UnlessStopped {
+		limit = shimLockPolls(cfg.EventLogLockTimeoutSeconds)
+	}
 	for i := 0; i < limit; i++ {
 		shimLockPause(startPollInterval)
 		lock, err = holdLock(cfg.LockPath)

@@ -62,7 +62,7 @@ func clearRecordedScope(ctx context.Context, record, lastScope string, log io.Wr
 		}
 	}
 	if err != nil {
-		return fmt.Errorf("%s previous job record %s: %w. Check that no copy of the job is running before removing the file", action, record, err)
+		return fmt.Errorf("%s previous job record %s: %w. %s", action, record, err, recordRecovery)
 	}
 	return nil
 }

@@ -214,13 +214,13 @@ func (s *Supervisor) Start(ctx context.Context, name string) error {
 	}
 	if name == "" {
 		for i := 0; i < len(s.cfg.Jobs); i++ {
-			if err := s.startOne(ctx, s.cfg.Jobs[i].Name); err != nil {
+			if err := s.startJob(ctx, s.cfg.Jobs[i].Name, eventlog.Job{}, startManual); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return s.startOne(ctx, name)
+	return s.startJob(ctx, name, eventlog.Job{}, startManual)
 }
 
 // StartOnce starts one job like Start, with one difference: a job that runs already is an
@@ -233,18 +233,7 @@ func (s *Supervisor) StartOnce(ctx context.Context, name string) error {
 	if err := readyContext(ctx, "start"); err != nil {
 		return err
 	}
-	job, err := s.job(name)
-	if err != nil {
-		return err
-	}
-	running, err := s.isRunning(job)
-	if err != nil {
-		return err
-	}
-	if running {
-		return fmt.Errorf("%w: %s", ErrRunning, job.Name)
-	}
-	return s.startOne(ctx, name)
+	return s.startJob(ctx, name, eventlog.Job{}, startOnce)
 }
 
 // Recorded returns the named job as the event log tells it: its last start, and the exit or
@@ -278,19 +267,27 @@ func (s *Supervisor) Preflight(name string) error {
 	return sandboxPreflight(job.Sandbox)
 }
 
-func (s *Supervisor) startOne(ctx context.Context, name string) error {
-	return s.startJob(ctx, name, eventlog.Job{}, false)
+type startMode int
+
+const (
+	startManual startMode = iota
+	startOnce
+	startAutomatic
+)
+
+func checkStartLock(path string) (bool, error) {
+	return lockBusy(holdLock(path))
 }
 
 func (s *Supervisor) startUnlessStopped(ctx context.Context, name string, before eventlog.Job) error {
-	err := s.startJob(ctx, name, before, true)
+	err := s.startJob(ctx, name, before, startAutomatic)
 	if errors.Is(err, ErrStoppedBeforeStart) {
 		return nil
 	}
 	return err
 }
 
-func (s *Supervisor) startJob(ctx context.Context, name string, before eventlog.Job, unlessStopped bool) (err error) {
+func (s *Supervisor) startJob(ctx context.Context, name string, before eventlog.Job, mode startMode) (err error) {
 	ctx, span := telemetry.Default().StartSpan(ctx, "supervisor.job.start", attribute.String("epitrop.job", name))
 	defer func() {
 		if err != nil && !errors.Is(err, ErrStoppedBeforeStart) {
@@ -304,14 +301,18 @@ func (s *Supervisor) startJob(ctx context.Context, name string, before eventlog.
 		telemetry.Default().JobRun(ctx, "failed")
 		return err
 	}
-	running, err := lockBusy(holdLock(s.lockPath(job.Name)))
-	if err != nil || running {
-		if err != nil {
-			telemetry.Default().JobRun(ctx, "failed")
-		}
+	_, running, err := s.runningJob(ctx, job, checkStartLock)
+	if err != nil {
+		telemetry.Default().JobRun(ctx, "failed")
 		return err
 	}
-	err = s.spawnAndAwait(ctx, job, before, unlessStopped)
+	if running {
+		if mode == startOnce {
+			return fmt.Errorf("%w: %s", ErrRunning, name)
+		}
+		return nil
+	}
+	err = s.spawnAndAwait(ctx, job, before, mode == startAutomatic)
 	if !errors.Is(err, ErrStoppedBeforeStart) {
 		s.recordJobRun(ctx, err)
 	}
@@ -521,7 +522,11 @@ func (s *Supervisor) Status(ctx context.Context, name string) ([]JobStatus, erro
 	}
 	out := make([]JobStatus, 0, len(jobs))
 	for i := 0; i < len(jobs); i++ {
-		out = append(out, s.statusFor(jobs[i], state.Jobs[jobs[i].Name]))
+		status, err := s.statusFor(ctx, jobs[i], state.Jobs[jobs[i].Name])
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, status)
 	}
 	return out, nil
 }

@@ -5,6 +5,7 @@
 package supervisor
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -111,22 +112,41 @@ func decodeJobRecord(body []byte) (jobRecord, error) {
 	return rec, nil
 }
 
+const briefLockPolls = 25
+
+var jobLockPause = sleepContext
+
+// A status check holds the lock briefly. Only a verified shim can settle
+// the question immediately. A start must also check it can create the lock.
+func (s *Supervisor) runningJob(ctx context.Context, job config.JobConfig, check func(string) (bool, error)) (jobRecord, bool, error) {
+	rec, ok := readJobRecord(s.recordPath(job.Name))
+	if ok && validateSignalShim(s.recordTarget(job.Name, rec)) == nil {
+		return rec, true, nil
+	}
+	path := s.lockPath(job.Name)
+	held, err := check(path)
+	for i := 0; i < briefLockPolls && held && err == nil; i++ {
+		if !jobLockPause(ctx, startPollInterval) || ctx.Err() != nil {
+			return jobRecord{}, false, ctx.Err()
+		}
+		held, err = check(path)
+	}
+	return jobRecord{}, held, err
+}
+
 // A new shim holds the lock while clearing the previous scope. Keep the
 // job busy, but report no run details until its own shim is identifiable.
-func (s *Supervisor) statusAndTarget(job config.JobConfig, replayed eventlog.Job) (JobStatus, jobSignalTarget) {
+func (s *Supervisor) statusAndTarget(ctx context.Context, job config.JobConfig, replayed eventlog.Job) (JobStatus, jobSignalTarget) {
 	status := JobStatus{Name: job.Name, State: StateRunning, Restarts: replayed.Restarts, Sandbox: "unknown"}
-	rec, ok := readJobRecord(s.recordPath(job.Name))
-	if ok {
-		target := s.recordTarget(job.Name, rec)
-		if validateSignalShim(target) == nil {
-			status.PID, status.ShimPID, status.Since = rec.PID, rec.ShimPID, rec.StartedAt
-			status.Sandbox = runningSandbox(rec, replayed)
-			s.checkHeartbeat(job, rec, &status)
-			return status, target
+	rec, held, err := s.runningJob(ctx, job, lockHeld)
+	if err == nil && held {
+		if rec.Name == "" {
+			return status, jobSignalTarget{}
 		}
-	}
-	if held, err := s.isRunning(job); err == nil && held {
-		return status, jobSignalTarget{}
+		status.PID, status.ShimPID, status.Since = rec.PID, rec.ShimPID, rec.StartedAt
+		status.Sandbox = runningSandbox(rec, replayed)
+		s.checkHeartbeat(job, rec, &status)
+		return status, s.recordTarget(job.Name, rec)
 	}
 	status.State, status.Sandbox = StateDead, sandboxStatus(job.Sandbox)
 	if replayed.State == string(StateStopped) {
@@ -146,10 +166,16 @@ func (s *Supervisor) recordTarget(name string, rec jobRecord) jobSignalTarget {
 		RecordPath: s.recordPath(name), LockPath: s.lockPath(name), Scope: rec.Scope, ShimStartTicks: rec.ShimStartTicks}
 }
 
+const recordRecovery = "Check that no copy of the job is running before removing the file"
+
 func (s *Supervisor) signalTarget(job config.JobConfig) (jobSignalTarget, error) {
-	rec, ok := readJobRecord(s.recordPath(job.Name))
-	if !ok {
-		return jobSignalTarget{}, fmt.Errorf("supervisor: record %s: missing or invalid", s.recordPath(job.Name))
+	path := s.recordPath(job.Name)
+	rec, err := loadJobRecord(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return jobSignalTarget{}, fmt.Errorf("supervisor: record %s: missing or invalid: %w", path, err)
+	}
+	if err != nil {
+		return jobSignalTarget{}, fmt.Errorf("supervisor: record %s: %w. %s", path, err, recordRecovery)
 	}
 	return s.recordTarget(job.Name, rec), nil
 }

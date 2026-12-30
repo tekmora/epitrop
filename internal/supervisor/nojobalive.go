@@ -71,24 +71,29 @@ var probeJobLock = lockHeld
 
 // jobAlive checks running evidence first. Once jobs are alive only while their lock is held;
 // An unreadable once lock defers the finding; cron/event jobs remain armed.
-func (s *Supervisor) jobAlive(job config.JobConfig, st eventlog.Job, now time.Time) bool {
-	if s.statusFor(job, st).State == StateRunning {
-		return true
+func (s *Supervisor) jobAlive(ctx context.Context, job config.JobConfig, st eventlog.Job, now time.Time) (bool, error) {
+	status, err := s.statusFor(ctx, job, st)
+	if err != nil || status.State == StateRunning {
+		return err == nil, err
 	}
 	if job.Schedule == "once" {
-		held, err := probeJobLock(s.lockPath(job.Name))
-		return err != nil || held
+		return s.onceAlive(job), nil
 	}
 	if st.State == string(StateRunning) || job.Schedule != "always" {
-		return true
+		return true, nil
 	}
 	if st.State == string(StateStopped) {
-		return false
+		return false, nil
 	}
 	if st.LastEvent == "" {
-		return true
+		return true, nil
 	}
-	return shouldRestart(job, st, now)
+	return shouldRestart(job, st, now), nil
+}
+
+func (s *Supervisor) onceAlive(job config.JobConfig) bool {
+	held, err := probeJobLock(s.lockPath(job.Name))
+	return err != nil || held
 }
 
 // downJobsIfNoneAlive returns the down jobs, in config order, when at least one configured
@@ -97,13 +102,14 @@ func (s *Supervisor) jobAlive(job config.JobConfig, st eventlog.Job, now time.Ti
 // or a last end with exit code 0 (other than deadline) is excluded: supervision never starts
 // it, or it completed. A stopped once job is excluded; every other once end is down with no
 // recovery time, including a once job whose replay still says running after its lock is free.
-func (s *Supervisor) downJobsIfNoneAlive(state eventlog.State, now time.Time) []downJob {
+func (s *Supervisor) downJobsIfNoneAlive(ctx context.Context, state eventlog.State, now time.Time) ([]downJob, error) {
 	var down []downJob
 	for i := 0; i < len(s.cfg.Jobs); i++ {
 		job := s.cfg.Jobs[i]
 		st := state.Jobs[job.Name]
-		if s.jobAlive(job, st, now) {
-			return nil
+		alive, err := s.jobAlive(ctx, job, st, now)
+		if err != nil || alive {
+			return nil, err
 		}
 		if !excludedFromFinding(job, st) {
 			var due time.Time
@@ -116,7 +122,7 @@ func (s *Supervisor) downJobsIfNoneAlive(state eventlog.State, now time.Time) []
 			down = append(down, downJob{job: job, st: st, restarts: restartsInWindow(job, st, now), due: due, lostOnce: lostOnce})
 		}
 	}
-	return down
+	return down, nil
 }
 
 func excludedFromFinding(job config.JobConfig, st eventlog.Job) bool {
@@ -133,7 +139,11 @@ func excludedFromFinding(job config.JobConfig, st eventlog.Job) bool {
 // An episode emits at most one non-terminal line; a terminal finding always attempts its line.
 // The episode ends when the finding no longer holds.
 func (s *Supervisor) checkNoJobAlive(ctx context.Context, state eventlog.State, episode *findingEpisode) error {
-	if len(s.downJobsIfNoneAlive(state, s.clk.Now())) == 0 {
+	down, err := s.downJobsIfNoneAlive(ctx, state, s.clk.Now())
+	if err != nil {
+		return err
+	}
+	if len(down) == 0 {
 		episode.reset()
 		return nil
 	}
@@ -141,7 +151,10 @@ func (s *Supervisor) checkNoJobAlive(ctx context.Context, state eventlog.State, 
 	if err != nil {
 		return err
 	}
-	down := s.downJobsIfNoneAlive(fresh, s.clk.Now())
+	down, err = s.downJobsIfNoneAlive(ctx, fresh, s.clk.Now())
+	if err != nil {
+		return err
+	}
 	if len(down) == 0 {
 		episode.reset()
 		return nil
@@ -186,7 +199,10 @@ func (s *Supervisor) confirmLostOnce(ctx context.Context, down []downJob) ([]dow
 	if err != nil {
 		return nil, false, err
 	}
-	confirmedDown := s.downJobsIfNoneAlive(confirmed, s.clk.Now())
+	confirmedDown, err := s.downJobsIfNoneAlive(ctx, confirmed, s.clk.Now())
+	if err != nil {
+		return nil, false, err
+	}
 	if len(confirmedDown) == 0 {
 		return nil, true, nil
 	}

@@ -125,7 +125,10 @@ func (s *Supervisor) reconcileCronJob(ctx context.Context, job config.JobConfig,
 func (s *Supervisor) triggerCronJob(ctx context.Context, job config.JobConfig, st eventlog.Job, due time.Time) error {
 	dueStr := due.Format(time.RFC3339)
 	triggerStr := canonicalTrigger(job)
-	status := s.statusFor(job, st)
+	status, err := s.statusFor(ctx, job, st)
+	if err != nil {
+		return err
+	}
 	if status.State == StateRunning {
 		payload := map[string]any{
 			"trigger": triggerStr,
@@ -161,7 +164,10 @@ func (s *Supervisor) reconcileEventJob(ctx context.Context, job config.JobConfig
 	if len(pending) == 0 {
 		return nil
 	}
-	status := s.statusFor(job, st)
+	status, err := s.statusFor(ctx, job, st)
+	if err != nil {
+		return err
+	}
 	if status.State == StateRunning {
 		// Nothing is recorded and the match waits (queued: the cursor does not move).
 		return nil

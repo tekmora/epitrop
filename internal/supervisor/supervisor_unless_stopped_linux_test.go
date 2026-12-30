@@ -319,9 +319,12 @@ func assertHoldShimLockCases(t *testing.T) {
 			closeTestHeldLock(t, held)
 		}
 	})
-	start := time.Now()
-	if got, lockErr := holdShimLock(cfg); got != nil || !errors.Is(lockErr, errLockBusy) || time.Since(start) >= 200*time.Millisecond {
-		t.Fatalf("holdShimLock(flag absent, busy) = %v, %v in %s, want immediate errLockBusy", got, lockErr, time.Since(start))
+	oldPause := shimLockPause
+	t.Cleanup(func() { shimLockPause = oldPause })
+	var waited time.Duration
+	shimLockPause = func(d time.Duration) { waited += d }
+	if got, lockErr := holdShimLock(cfg); got != nil || !errors.Is(lockErr, errLockBusy) || waited != 250*time.Millisecond {
+		t.Fatalf("holdShimLock(flag absent, busy) = %v, %v after %s, want errLockBusy after 250ms", got, lockErr, waited)
 	}
 	cfg.UnlessStopped = true
 	oldBusy := afterShimLockBusy

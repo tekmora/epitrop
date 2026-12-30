@@ -19,15 +19,20 @@ func (s *Supervisor) Stop(ctx context.Context, name string) error {
 	if err := readyContext(ctx, "stop"); err != nil {
 		return err
 	}
-	if name == "" {
-		for i := 0; i < len(s.cfg.Jobs); i++ {
-			if err := s.stopOne(ctx, s.cfg.Jobs[i].Name); err != nil {
-				return err
-			}
-		}
-		return nil
+	if name != "" {
+		return s.stopOne(ctx, name)
 	}
-	return s.stopOne(ctx, name)
+	var errs []error
+	for i := 0; i < len(s.cfg.Jobs); i++ {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		if err := s.stopOne(ctx, s.cfg.Jobs[i].Name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 var waitStopTargetForStop = (*Supervisor).waitStopTarget
@@ -100,7 +105,10 @@ func (s *Supervisor) recordStopped(ctx context.Context, name string, lock *heldL
 	if err == nil {
 		err = s.appendJobEvent(ctx, "job.stopped", name, map[string]any{"state": string(StateStopped)})
 	}
-	return errors.Join(err, lock.Close())
+	if err = errors.Join(err, lock.Close()); err != nil {
+		return fmt.Errorf("supervisor: stop %s: %w", name, err)
+	}
+	return nil
 }
 
 func (s *Supervisor) terminateTarget(ctx context.Context, job config.JobConfig, target jobSignalTarget) error {
@@ -140,7 +148,7 @@ func (s *Supervisor) refusalStands(job config.JobConfig, refusal error) error {
 // reports whether it did. No job.stopped is recorded: the shim records the exit, and the
 // job's restart policy decides on the next reconcile.
 func (s *Supervisor) endIfStale(ctx context.Context, job config.JobConfig, st eventlog.Job) (bool, error) {
-	status, target := s.statusAndTarget(job, st)
+	status, target := s.statusAndTarget(ctx, job, st)
 	if !staleChild(status, target) {
 		return false, nil
 	}
@@ -149,7 +157,7 @@ func (s *Supervisor) endIfStale(ctx context.Context, job config.JobConfig, st ev
 		if curr.State != string(StateRunning) || !sameShimStart(curr, status) {
 			return false
 		}
-		latest, live := s.statusAndTarget(job, curr)
+		latest, live := s.statusAndTarget(ctx, job, curr)
 		payload["last_beat"] = latest.LastBeat
 		return live == target && staleChild(latest, live)
 	})

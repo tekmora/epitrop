@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,5 +110,92 @@ func TestAdoptOnlyAcknowledgedStart(t *testing.T) {
 				t.Fatalf("adopted = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestStopAllContinuesAfterScopeFailure(t *testing.T) {
+	fakeScopeManager(t, "unreachable")
+	first := testJob("completed", []string{"/bin/true"})
+	second := testJob("bare", longJobCommand(t))
+	sup := testSupervisor(t, first, second)
+	path := sup.recordPath(first.Name)
+	plantScopeRecord(t, shimConfig{RecordPath: path}, fmt.Sprintf(`{"name":%q,"scope":%q,"pid":42}`, first.Name, oldScope))
+	appendHistory(t, sup, "job.started", first.Name, map[string]any{"state": "running", "pid": 42, "sandbox": "enforce"})
+	appendHistory(t, sup, "job.exited", first.Name, map[string]any{"state": "dead", "code": 0})
+	if err := sup.Start(testContext(t), second.Name); err != nil {
+		t.Fatal(err)
+	}
+	err := sup.Stop(testContext(t), "")
+	checkRecovery(t, err, path)
+	if err == nil || !strings.Contains(err.Error(), "stop completed:") || !strings.Contains(err.Error(), "cannot query user manager") {
+		t.Errorf("stop all = %v, want completed job and manager failure", err)
+	}
+	if got := eventlogJob(t, sup, first.Name); got.LastEvent != "job.exited" {
+		t.Errorf("first event = %s, want job.exited", got.LastEvent)
+	}
+	if got := eventlogJob(t, sup, second.Name); got.LastEvent != "job.stopped" {
+		t.Errorf("second event = %s, want job.stopped", got.LastEvent)
+	}
+	assertLockReleased(t, sup.lockPath(second.Name))
+}
+
+func TestStopAllJoinsCancellation(t *testing.T) {
+	sup := testSupervisor(t, testJob("first", []string{"/bin/true"}), testJob("next", []string{"/bin/true"}))
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	wait := waitStopTargetForStop
+	t.Cleanup(func() { waitStopTargetForStop = wait })
+	failure := errors.New("stop failed")
+	calls := 0
+	waitStopTargetForStop = func(*Supervisor, context.Context, config.JobConfig) (*heldLock, jobSignalTarget, error) {
+		calls++
+		cancel()
+		return nil, jobSignalTarget{}, failure
+	}
+	err := sup.Stop(ctx, "")
+	if calls != 1 || !errors.Is(err, failure) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("stop all = %v after %d calls, want both errors after one call", err, calls)
+	}
+}
+
+// A cancel that arrives while the last job is being stopped leaves nothing undone.
+func TestStopAllCanceledDuringLastStop(t *testing.T) {
+	sup := testSupervisor(t, testJob("only", longJobCommand(t)))
+	if err := sup.Start(testContext(t), "only"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	terminate := terminateStopTarget
+	t.Cleanup(func() { terminateStopTarget = terminate })
+	terminateStopTarget = func(s *Supervisor, stopCtx context.Context, job config.JobConfig, target jobSignalTarget) error {
+		cancel()
+		return terminate(s, stopCtx, job, target)
+	}
+	if err := sup.Stop(ctx, ""); err != nil {
+		t.Fatalf("stop all = %v, want nil once every job stopped", err)
+	}
+	if got := eventlogJob(t, sup, "only"); got.LastEvent != "job.stopped" {
+		t.Errorf("last event = %s, want job.stopped", got.LastEvent)
+	}
+}
+
+func TestStopForeignRecordBehindLock(t *testing.T) {
+	sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
+	path := sup.recordPath("idle")
+	plantScopeRecord(t, shimConfig{RecordPath: path}, `{"name":"other","scope":""}`)
+	holdStatusLock(t, sup.lockPath("idle"), 0)
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	read := jobRecordReadFile
+	t.Cleanup(func() { jobRecordReadFile = read })
+	jobRecordReadFile = func(path string) ([]byte, error) {
+		cancel()
+		return read(path)
+	}
+	err := sup.Stop(ctx, "idle")
+	checkRecovery(t, err, path)
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), `record belongs to another job "other"`) {
+		t.Fatalf("stop = %v, want cancellation and foreign record reason", err)
 	}
 }
