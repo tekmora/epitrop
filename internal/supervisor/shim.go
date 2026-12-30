@@ -256,8 +256,8 @@ var errLockBusy = errors.New("lock is held")
 var shimLockPause = time.Sleep
 var afterShimLockBusy = func() {}
 
-// A status check can briefly hold the lock. Automatic starts also wait
-// for a concurrent stop to clear the scope and append job.stopped.
+// Manual starts retry only while a shared check could be in the way.
+// Automatic starts also wait for a stop to clear the scope and append job.stopped.
 func holdShimLock(cfg shimConfig) (*heldLock, error) {
 	lock, err := holdLock(cfg.LockPath)
 	if !errors.Is(err, errLockBusy) {
@@ -269,6 +269,15 @@ func holdShimLock(cfg shimConfig) (*heldLock, error) {
 		limit = shimLockPolls(cfg.EventLogLockTimeoutSeconds)
 	}
 	for i := 0; i < limit; i++ {
+		if !cfg.UnlessStopped {
+			held, checkErr := lockHeld(cfg.LockPath)
+			if checkErr != nil {
+				return nil, checkErr
+			}
+			if held {
+				return nil, err
+			}
+		}
 		shimLockPause(startPollInterval)
 		lock, err = holdLock(cfg.LockPath)
 		if !errors.Is(err, errLockBusy) {

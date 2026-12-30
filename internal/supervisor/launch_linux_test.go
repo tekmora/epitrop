@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -184,7 +185,7 @@ func TestStopForeignRecordBehindLock(t *testing.T) {
 	sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
 	path := sup.recordPath("idle")
 	plantScopeRecord(t, shimConfig{RecordPath: path}, `{"name":"other","scope":""}`)
-	holdStatusLock(t, sup.lockPath("idle"), 0)
+	holdStatusLock(t, sup.lockPath("idle"))
 	ctx, cancel := context.WithCancel(testContext(t))
 	defer cancel()
 	read := jobRecordReadFile
@@ -197,5 +198,38 @@ func TestStopForeignRecordBehindLock(t *testing.T) {
 	checkRecovery(t, err, path)
 	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), `record belongs to another job "other"`) {
 		t.Fatalf("stop = %v, want cancellation and foreign record reason", err)
+	}
+}
+
+// Both callers see an idle job. The first run ends as soon as the second
+// shim returns or pauses. Waiting for that exit would run the job twice.
+func TestManualStartDoesNotFollowShortRun(t *testing.T) {
+	job := testJob("short", longJobCommand(t))
+	sup := testSupervisor(t, job)
+	ctx := testContext(t)
+	if busy, err := checkStartLock(sup.lockPath(job.Name)); err != nil || busy {
+		t.Fatalf("second caller's idle check = %t, %v", busy, err)
+	}
+	if err := sup.Start(ctx, job.Name); err != nil {
+		t.Fatal(err)
+	}
+	args := sup.shimCmd(ctx, job).Args
+	cfg, err := parseShimArgs(args[lastArgIndex(args, "__job-shim"):])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Command = []string{"/bin/true"}
+	finish := sync.OnceFunc(func() {
+		if err := sup.Stop(ctx, job.Name); err != nil {
+			t.Fatal(err)
+		}
+	})
+	pause := shimLockPause
+	t.Cleanup(func() { shimLockPause = pause })
+	shimLockPause = func(time.Duration) { finish() }
+	err = runShim(cfg)
+	finish()
+	if starts := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); !errors.Is(err, errLockBusy) || starts != 1 {
+		t.Fatalf("second shim = %v, job.started = %d, want busy and 1", err, starts)
 	}
 }

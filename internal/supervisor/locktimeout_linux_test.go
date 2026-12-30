@@ -15,7 +15,6 @@ import (
 
 	"github.com/jonboulle/clockwork"
 
-	"github.com/tekmora/epitrop/internal/config"
 	"github.com/tekmora/epitrop/internal/eventlog"
 )
 
@@ -214,156 +213,131 @@ func checkLastPause(t *testing.T, change string) {
 	}
 }
 
-// Hold the same exclusive lock as a status check and release it at a
-// chosen poll. Zero leaves it held until the test ends.
-func holdStatusLock(t *testing.T, path string, releaseAt int) *int {
+func holdStatusLock(t *testing.T, path string) func() {
 	t.Helper()
-	lock, err := holdLock(path)
+	lock, err := createJobLock(path, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	release := sync.OnceFunc(func() { closeTestHeldLock(t, lock) })
 	t.Cleanup(release)
-	oldJob, oldShim := jobLockPause, shimLockPause
-	t.Cleanup(func() { jobLockPause, shimLockPause = oldJob, oldShim })
+	return release
+}
+
+func TestStartDuringStatusLock(t *testing.T) {
+	for _, once := range []bool{false, true} {
+		t.Run(fmt.Sprintf("once=%t", once), func(t *testing.T) {
+			sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
+			appendHistory(t, sup, "job.stopped", "idle", map[string]any{"state": "stopped"})
+			release := holdStatusLock(t, sup.lockPath("idle"))
+			// Replay comes after the idle check and before spawning the shim.
+			reduce := jobReducers["job.stopped"]
+			t.Cleanup(func() { jobReducers["job.stopped"] = reduce })
+			jobReducers["job.stopped"] = func(st eventlog.State, rec eventlog.Record) (eventlog.State, error) {
+				release()
+				return reduce(st, rec)
+			}
+			start := sup.Start
+			if once {
+				start = sup.StartOnce
+			}
+			if err := start(testContext(t), "idle"); err != nil {
+				t.Fatal(err)
+			}
+			if starts := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); starts != 1 {
+				t.Fatalf("job.started = %d, want 1", starts)
+			}
+		})
+	}
+}
+
+func TestManualShimDuringStatusLock(t *testing.T) {
+	for _, releaseAt := range []int{1, 2, 25, 0} {
+		t.Run(fmt.Sprintf("release=%d", releaseAt), func(t *testing.T) {
+			checkManualShimRetry(t, releaseAt)
+		})
+	}
+}
+
+func checkManualShimRetry(t *testing.T, releaseAt int) {
+	t.Helper()
+	cfg := validShimConfig(t, "idle")
+	release := holdStatusLock(t, cfg.LockPath)
+	old := shimLockPause
+	t.Cleanup(func() { shimLockPause = old })
 	polls := 0
 	shimLockPause = func(d time.Duration) {
-		if d != startPollInterval {
-			t.Fatalf("lock pause = %s, want %s", d, startPollInterval)
+		if d != 10*time.Millisecond {
+			t.Fatalf("lock pause = %s, want 10ms", d)
 		}
 		polls++
 		if polls == releaseAt {
 			release()
 		}
 	}
-	jobLockPause = func(ctx context.Context, d time.Duration) bool {
-		shimLockPause(d)
-		return ctx.Err() == nil
-	}
-	return &polls
-}
-
-func TestStartDuringStatusLock(t *testing.T) {
-	for _, once := range []bool{false, true} {
-		for _, release := range []int{2, 0} {
-			t.Run(fmt.Sprintf("once=%t/release=%d", once, release), func(t *testing.T) {
-				checkStartDuringStatus(t, once, release)
-			})
-		}
-	}
-}
-
-func checkStartDuringStatus(t *testing.T, once bool, release int) {
-	t.Helper()
-	sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
-	polls := holdStatusLock(t, sup.lockPath("idle"), release)
-	start := sup.Start
-	if once {
-		start = sup.StartOnce
-	}
-	wantPolls, wantStarts := release, 1
-	var wantErr error
-	if release == 0 {
-		wantPolls, wantStarts = 25, 0
-		if once {
-			wantErr = ErrRunning
-		}
-	}
-	err := start(testContext(t), "idle")
-	starts := countEvents(t, sup.cfg.EventLog.Dir, "job.started")
-	if !errors.Is(err, wantErr) || *polls != wantPolls || starts != wantStarts {
-		t.Fatalf("start = %v, polls=%d, starts=%d, want %v, %d, %d", err, *polls, starts, wantErr, wantPolls, wantStarts)
-	}
-}
-
-func TestManualShimDuringStatusLock(t *testing.T) {
-	cfg := validShimConfig(t, "idle")
-	polls := holdStatusLock(t, cfg.LockPath, 2)
 	lock, err := holdShimLock(cfg)
 	if lock != nil {
 		defer closeTestHeldLock(t, lock)
 	}
-	if err != nil || lock == nil || *polls != 2 {
-		t.Fatalf("shim lock = %v, %v after %d polls, want lock after 2", lock, err, *polls)
+	wantPolls := releaseAt
+	var wantErr error
+	if releaseAt == 0 {
+		wantPolls, wantErr = 25, errLockBusy
+	}
+	if !errors.Is(err, wantErr) || (lock == nil) != (wantErr != nil) || polls != wantPolls {
+		t.Fatalf("lock = %v, %v after %d pauses, want %v after %d", lock, err, polls, wantErr, wantPolls)
 	}
 }
 
 func TestOverlappingStatusLocks(t *testing.T) {
 	sup := testSupervisor(t, testJob("ended", []string{"/bin/true"}))
 	plantScopeRecord(t, shimConfig{RecordPath: sup.recordPath("ended")}, `{"name":"ended","scope":""}`)
-	polls := holdStatusLock(t, sup.lockPath("ended"), 2)
-	if got := statusOne(t, sup, "ended"); got.State != StateDead || *polls != 2 {
-		t.Fatalf("status = %s after %d polls, want dead after 2", got.State, *polls)
+	holdStatusLock(t, sup.lockPath("ended"))
+	if got := statusOne(t, sup, "ended"); got.State != StateDead {
+		t.Fatalf("status = %s, want dead during another check", got.State)
 	}
 }
 
-func TestJobLockWaitCanceled(t *testing.T) {
-	for _, op := range []string{"start", "once", "status"} {
-		t.Run(op, func(t *testing.T) {
-			sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
-			holdStatusLock(t, sup.lockPath("idle"), 0)
-			ctx, cancel := context.WithCancel(testContext(t))
-			defer cancel()
-			jobLockPause = func(context.Context, time.Duration) bool {
-				cancel()
-				return true
-			}
-			var err error
-			switch op {
-			case "start":
-				err = sup.Start(ctx, "idle")
-			case "once":
-				err = sup.StartOnce(ctx, "idle")
-			case "status":
-				_, err = sup.Status(ctx, "idle")
-			}
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("%s = %v, want cancellation", op, err)
-			}
-		})
+func TestManualShimLockCheckError(t *testing.T) {
+	cfg := validShimConfig(t, "idle")
+	holdStatusLock(t, cfg.LockPath)
+	busy, pause := afterShimLockBusy, shimLockPause
+	t.Cleanup(func() { afterShimLockBusy, shimLockPause = busy, pause })
+	afterShimLockBusy = func() {
+		if err := os.Rename(cfg.LockPath, cfg.LockPath+".held"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(cfg.LockPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shimLockPause = func(time.Duration) { t.Fatal("unexpected pause after lock check error") }
+	lock, err := holdShimLock(cfg)
+	if lock != nil {
+		closeTestHeldLock(t, lock)
+	}
+	if lock != nil || err == nil || !strings.Contains(err.Error(), "open lock") {
+		t.Fatalf("lock = %v, %v, want open error", lock, err)
 	}
 }
 
-// A recheck cut short by a cancel decides nothing: no lost run, no trigger and no
-// finding may follow from it.
-func TestReconcileLockWaitCanceled(t *testing.T) {
-	marked := eventlog.Job{State: string(StateRunning), LastEvent: "job.started", SupervisorStopped: true}
-	paths := map[string]func(*Supervisor, context.Context, config.JobConfig) error{
-		"marked": func(s *Supervisor, ctx context.Context, job config.JobConfig) error {
-			_, err := s.reconcileMarkedJob(ctx, job, marked)
-			return err
-		},
-		"always": func(s *Supervisor, ctx context.Context, job config.JobConfig) error {
-			return s.reconcileAlwaysJob(ctx, job, marked)
-		},
-		"cron": func(s *Supervisor, ctx context.Context, job config.JobConfig) error {
-			return s.triggerCronJob(ctx, job, marked, s.clk.Now())
-		},
-		"event": func(s *Supervisor, ctx context.Context, job config.JobConfig) error {
-			return s.reconcileEventJob(ctx, job, marked, []uint64{1})
-		},
-		"finding": func(s *Supervisor, ctx context.Context, job config.JobConfig) error {
-			stopped := eventlog.State{Jobs: map[string]eventlog.Job{job.Name: {State: string(StateStopped)}}}
-			_, err := s.downJobsIfNoneAlive(ctx, stopped, s.clk.Now())
-			return err
-		},
+func TestStatusRecordPublishedDuringLockCheck(t *testing.T) {
+	sup := testSupervisor(t, testJob("daemon", longJobCommand(t)))
+	if err := sup.Start(testContext(t), "daemon"); err != nil {
+		t.Fatal(err)
 	}
-	for name, run := range paths {
-		t.Run(name, func(t *testing.T) {
-			job := testJob("busy", []string{"/bin/true"})
-			sup := testSupervisor(t, job)
-			holdStatusLock(t, sup.lockPath(job.Name), 0)
-			ctx, cancel := context.WithCancel(testContext(t))
-			defer cancel()
-			polls := 0
-			jobLockPause = func(context.Context, time.Duration) bool {
-				polls++
-				cancel()
-				return false
-			}
-			if err := run(sup, ctx, job); err != context.Canceled || polls != 1 { //nolint:errorlint // a later step would wrap the error
-				t.Fatalf("%s = %v after %d polls, want the bare cancellation after 1", name, err, polls)
-			}
-		})
+	read := jobRecordReadFile
+	t.Cleanup(func() { jobRecordReadFile = read })
+	reads := 0
+	jobRecordReadFile = func(path string) ([]byte, error) {
+		reads++
+		if reads == 1 {
+			return nil, os.ErrNotExist
+		}
+		return read(path)
+	}
+	got := statusOne(t, sup, "daemon")
+	if reads != 2 || got.State != StateRunning || got.ShimPID <= 1 || got.PID <= 1 {
+		t.Fatalf("status = %+v after %d reads, want live shim on second read", got, reads)
 	}
 }

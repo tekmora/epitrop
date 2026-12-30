@@ -5,7 +5,6 @@
 package supervisor
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,47 +111,38 @@ func decodeJobRecord(body []byte) (jobRecord, error) {
 	return rec, nil
 }
 
-const briefLockPolls = 25
-
-var jobLockPause = sleepContext
-
-// A status check holds the lock briefly. Only a verified shim can settle
-// the question immediately. A start must also check it can create the lock.
-func (s *Supervisor) runningJob(ctx context.Context, job config.JobConfig, check func(string) (bool, error)) (jobRecord, bool, error) {
-	rec, ok := readJobRecord(s.recordPath(job.Name))
-	if ok && validateSignalShim(s.recordTarget(job.Name, rec)) == nil {
-		return rec, true, nil
+func (s *Supervisor) liveJobRecord(name string) (jobRecord, jobSignalTarget, bool) {
+	rec, ok := readJobRecord(s.recordPath(name))
+	if !ok {
+		return jobRecord{}, jobSignalTarget{}, false
 	}
-	path := s.lockPath(job.Name)
-	held, err := check(path)
-	for i := 0; i < briefLockPolls && held && err == nil; i++ {
-		if !jobLockPause(ctx, startPollInterval) || ctx.Err() != nil {
-			return jobRecord{}, false, ctx.Err()
-		}
-		held, err = check(path)
-	}
-	return jobRecord{}, held, err
+	target := s.recordTarget(name, rec)
+	return rec, target, validateSignalShim(target) == nil
 }
 
-// A new shim holds the lock while clearing the previous scope. Keep the
-// job busy, but report no run details until its own shim is identifiable.
-func (s *Supervisor) statusAndTarget(ctx context.Context, job config.JobConfig, replayed eventlog.Job) (JobStatus, jobSignalTarget) {
+// A shim can publish its record between the first read and the lock check.
+// Until we identify that shim, only the exclusive lock tells us the job is busy.
+func (s *Supervisor) statusAndTarget(job config.JobConfig, replayed eventlog.Job) (JobStatus, jobSignalTarget) {
 	status := JobStatus{Name: job.Name, State: StateRunning, Restarts: replayed.Restarts, Sandbox: "unknown"}
-	rec, held, err := s.runningJob(ctx, job, lockHeld)
-	if err == nil && held {
-		if rec.Name == "" {
+	rec, target, live := s.liveJobRecord(job.Name)
+	if !live {
+		held, err := s.isRunning(job)
+		if err != nil || !held {
+			status.State, status.Sandbox = StateDead, sandboxStatus(job.Sandbox)
+			if replayed.State == string(StateStopped) {
+				status.State = StateStopped
+			}
 			return status, jobSignalTarget{}
 		}
-		status.PID, status.ShimPID, status.Since = rec.PID, rec.ShimPID, rec.StartedAt
-		status.Sandbox = runningSandbox(rec, replayed)
-		s.checkHeartbeat(job, rec, &status)
-		return status, s.recordTarget(job.Name, rec)
+		rec, target, live = s.liveJobRecord(job.Name)
+		if !live {
+			return status, jobSignalTarget{}
+		}
 	}
-	status.State, status.Sandbox = StateDead, sandboxStatus(job.Sandbox)
-	if replayed.State == string(StateStopped) {
-		status.State = StateStopped
-	}
-	return status, jobSignalTarget{}
+	status.PID, status.ShimPID, status.Since = rec.PID, rec.ShimPID, rec.StartedAt
+	status.Sandbox = runningSandbox(rec, replayed)
+	s.checkHeartbeat(job, rec, &status)
+	return status, target
 }
 
 // Cleanup keeps the lock after collection. A bare child can still be

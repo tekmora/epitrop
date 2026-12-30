@@ -266,7 +266,7 @@ func TestDownJobsIfNoneAliveCountsARestartableJobAsAlive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replayState() = %v, want nil", err)
 	}
-	if down := downJobs(t, sup, state, sup.clk.Now()); len(down) != 0 {
+	if down := sup.downJobsIfNoneAlive(state, sup.clk.Now()); len(down) != 0 {
 		t.Fatalf("downJobsIfNoneAlive(one job with budget) = %d down jobs, want none: spare restarts", len(down))
 	}
 	plantSpentBudget(t, sup, "spare", 1, intPtr(1), "")
@@ -274,7 +274,7 @@ func TestDownJobsIfNoneAliveCountsARestartableJobAsAlive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("replayState(spent) = %v, want nil", err)
 	}
-	if down := downJobs(t, sup, state, sup.clk.Now()); len(down) != 2 {
+	if down := sup.downJobsIfNoneAlive(state, sup.clk.Now()); len(down) != 2 {
 		t.Fatalf("downJobsIfNoneAlive(both spent) = %d down jobs, want 2", len(down))
 	}
 }
@@ -305,7 +305,7 @@ func TestNoJobAliveExcludesOnceAndStoppedAlways(t *testing.T) {
 
 func assertOnlyBrokenDown(t *testing.T, sup *Supervisor, state eventlog.State, stderr *bytes.Buffer) {
 	t.Helper()
-	down := downJobs(t, sup, state, sup.clk.Now())
+	down := sup.downJobsIfNoneAlive(state, sup.clk.Now())
 	if len(down) != 1 || down[0].job.Name != "broken" {
 		t.Fatalf("down = %+v, want only broken; quiet excluded", down)
 	}

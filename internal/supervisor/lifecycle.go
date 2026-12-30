@@ -148,7 +148,7 @@ func (s *Supervisor) refusalStands(job config.JobConfig, refusal error) error {
 // reports whether it did. No job.stopped is recorded: the shim records the exit, and the
 // job's restart policy decides on the next reconcile.
 func (s *Supervisor) endIfStale(ctx context.Context, job config.JobConfig, st eventlog.Job) (bool, error) {
-	status, target := s.statusAndTarget(ctx, job, st)
+	status, target := s.statusAndTarget(job, st)
 	if !staleChild(status, target) {
 		return false, nil
 	}
@@ -157,7 +157,7 @@ func (s *Supervisor) endIfStale(ctx context.Context, job config.JobConfig, st ev
 		if curr.State != string(StateRunning) || !sameShimStart(curr, status) {
 			return false
 		}
-		latest, live := s.statusAndTarget(ctx, job, curr)
+		latest, live := s.statusAndTarget(job, curr)
 		payload["last_beat"] = latest.LastBeat
 		return live == target && staleChild(latest, live)
 	})

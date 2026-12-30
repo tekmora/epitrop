@@ -35,16 +35,20 @@ func platformSupported() error {
 	return nil
 }
 
-func holdLock(path string) (*heldLock, error) {
+func createJobLock(path string, shared bool) (*heldLock, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil { // #nosec G703 -- path is the caller-selected shim or supervisor lock path
 		return nil, fmt.Errorf("supervisor: mkdir lock dir: %w", err)
 	}
-	return tryJobLock(path, os.O_CREATE|os.O_RDWR)
+	return tryJobLock(path, os.O_CREATE|os.O_RDWR, shared)
 }
 
-func tryJobLock(path string, flags int) (*heldLock, error) {
+func tryJobLock(path string, flags int, shared bool) (*heldLock, error) {
 	lock := flock.New(path, flock.SetFlag(flags), flock.SetPermissions(0o600))
-	locked, err := lock.TryLock()
+	try := lock.TryLock
+	if shared {
+		try = lock.TryRLock
+	}
+	locked, err := try()
 	if err != nil {
 		return nil, fmt.Errorf("supervisor: open lock %s: %w", path, err)
 	}
@@ -56,7 +60,7 @@ func tryJobLock(path string, flags int) (*heldLock, error) {
 
 func lockHeld(path string) (bool, error) {
 	// Checking an absent lock must not create it and briefly block a start.
-	lock, err := tryJobLock(path, os.O_RDWR)
+	lock, err := tryJobLock(path, os.O_RDWR, true)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}

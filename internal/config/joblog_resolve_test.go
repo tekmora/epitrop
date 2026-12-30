@@ -283,6 +283,13 @@ func TestWalkLogPathBoundsAfterMissingDirectory(t *testing.T) {
 	assertWalkLogPathTail(t, prefix+padding+"./"+filepath.Base(last), last, []string{last})
 }
 
+func TestWalkLogPathStopsAtNonDirectory(t *testing.T) {
+	file, link := newLinkedJobLogFile(t)
+	// After ENOTDIR the rest is joined lexically, even when .. reaches a link.
+	in := file + "/child/../../../" + filepath.Base(link)
+	assertWalkLogPathTail(t, in, link, []string{link})
+}
+
 func TestWalkLogPathRecordsWalkedEntries(t *testing.T) {
 	t.Run("chained_links_and_missing_target", func(t *testing.T) {
 		root := newResolvedTempDir(t)

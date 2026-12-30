@@ -36,6 +36,7 @@ const (
 	// Allow 15 s for shim startup and scope confirmation. startWaitPolls
 	// adds cleanup, acknowledgment and any automatic restart waits.
 	maxStartPolls     = 1500
+	briefLockPolls    = 25
 	startPollInterval = 10 * time.Millisecond
 	// Shims this supervisor started and has not collected yet. A job's lock allows one live
 	// shim per job, so twice the number of jobs a config may hold is never reached in order.
@@ -275,8 +276,12 @@ const (
 	startAutomatic
 )
 
+func holdLock(path string) (*heldLock, error) {
+	return createJobLock(path, false)
+}
+
 func checkStartLock(path string) (bool, error) {
-	return lockBusy(holdLock(path))
+	return lockBusy(createJobLock(path, true))
 }
 
 func (s *Supervisor) startUnlessStopped(ctx context.Context, name string, before eventlog.Job) error {
@@ -290,7 +295,7 @@ func (s *Supervisor) startUnlessStopped(ctx context.Context, name string, before
 func (s *Supervisor) startJob(ctx context.Context, name string, before eventlog.Job, mode startMode) (err error) {
 	ctx, span := telemetry.Default().StartSpan(ctx, "supervisor.job.start", attribute.String("epitrop.job", name))
 	defer func() {
-		if err != nil && !errors.Is(err, ErrStoppedBeforeStart) {
+		if err != nil && !errors.Is(err, ErrStoppedBeforeStart) && !errors.Is(err, ErrRunning) {
 			span.RecordError(err)
 			span.SetStatus(codes.Error, err.Error())
 		}
@@ -301,7 +306,7 @@ func (s *Supervisor) startJob(ctx context.Context, name string, before eventlog.
 		telemetry.Default().JobRun(ctx, "failed")
 		return err
 	}
-	_, running, err := s.runningJob(ctx, job, checkStartLock)
+	running, err := checkStartLock(s.lockPath(job.Name))
 	if err != nil {
 		telemetry.Default().JobRun(ctx, "failed")
 		return err
@@ -522,11 +527,7 @@ func (s *Supervisor) Status(ctx context.Context, name string) ([]JobStatus, erro
 	}
 	out := make([]JobStatus, 0, len(jobs))
 	for i := 0; i < len(jobs); i++ {
-		status, err := s.statusFor(ctx, jobs[i], state.Jobs[jobs[i].Name])
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, status)
+		out = append(out, s.statusFor(jobs[i], state.Jobs[jobs[i].Name]))
 	}
 	return out, nil
 }

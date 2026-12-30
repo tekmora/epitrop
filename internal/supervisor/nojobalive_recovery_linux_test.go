@@ -68,7 +68,7 @@ func TestNoJobAliveCancellationWins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	down := downJobs(t, sup, state, sup.clk.Now())
+	down := sup.downJobsIfNoneAlive(state, sup.clk.Now())
 	if len(down) != 1 {
 		t.Fatalf("down = %+v, want one candidate before cancellation", down)
 	}
@@ -91,7 +91,7 @@ func TestNoJobAliveReplaysCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if down := downJobs(t, sup, old, sup.clk.Now()); len(down) != 1 {
+	if down := sup.downJobsIfNoneAlive(old, sup.clk.Now()); len(down) != 1 {
 		t.Fatalf("initial judgment = %+v, want one down job", down)
 	}
 	if err = sup.appendJobEvent(testContext(t), "job.started", "changed", map[string]any{"state": "running"}); err != nil {
@@ -275,21 +275,12 @@ func TestSuperviseWaitsForWindowAndRestarts(t *testing.T) {
 	}
 }
 
-func downJobs(t *testing.T, sup *Supervisor, state eventlog.State, now time.Time) []downJob {
-	t.Helper()
-	down, err := sup.downJobsIfNoneAlive(testContext(t), state, now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return down
-}
-
 func TestStoppedEventRemainsAlive(t *testing.T) {
 	sup := testSupervisor(t)
 	job := testJob("armed", []string{"/bin/true"})
 	job.Schedule = "event"
 	st := eventlog.Job{State: "stopped", LastEvent: "job.stopped"}
-	if alive, err := sup.jobAlive(testContext(t), job, st, sup.clk.Now()); err != nil || !alive {
+	if !sup.jobAlive(job, st, sup.clk.Now()) {
 		t.Fatal("stopped event job is not alive, want armed for its next match")
 	}
 }
@@ -367,7 +358,7 @@ func TestUnrecordedAlwaysJobPreventsFinding(t *testing.T) {
 	state := eventlog.State{Jobs: map[string]eventlog.Job{
 		down.Name: {State: "dead", LastEvent: "job.exited", LastExitCode: intPtr(1)},
 	}}
-	if got := downJobs(t, sup, state, sup.clk.Now()); got != nil {
+	if got := sup.downJobsIfNoneAlive(state, sup.clk.Now()); got != nil {
 		t.Fatalf("down jobs = %+v, want nil while an always job has no record", got)
 	}
 }

@@ -267,14 +267,9 @@ func reduceJobTriggered(st eventlog.State, rec eventlog.Record) (eventlog.State,
 	return st, nil
 }
 
-// statusFor returns the context's error with a job that is not running once ctx ended: a
-// canceled lock recheck leaves that undecided, and a caller must not act on it.
-func (s *Supervisor) statusFor(ctx context.Context, job config.JobConfig, replayed eventlog.Job) (JobStatus, error) {
-	status, _ := s.statusAndTarget(ctx, job, replayed)
-	if status.State == StateRunning {
-		return status, nil
-	}
-	return status, ctx.Err()
+func (s *Supervisor) statusFor(job config.JobConfig, replayed eventlog.Job) JobStatus {
+	status, _ := s.statusAndTarget(job, replayed)
+	return status
 }
 
 // checkHeartbeat sets LastBeat and Stale of a running job that has a heartbeat. The last
@@ -398,10 +393,7 @@ func (s *Supervisor) reconcileMarkedJob(ctx context.Context, job config.JobConfi
 	if st.State != string(StateRunning) || !st.SupervisorStopped {
 		return false, nil
 	}
-	status, err := s.statusFor(ctx, job, st)
-	if err != nil {
-		return true, err
-	}
+	status := s.statusFor(job, st)
 	if status.State != StateRunning {
 		return true, s.recordInterruptedIfUnlocked(ctx, job, st)
 	}
@@ -428,10 +420,7 @@ func (s *Supervisor) recordInterruptedIfUnlocked(ctx context.Context, job config
 }
 
 func (s *Supervisor) reconcileAlwaysJob(ctx context.Context, job config.JobConfig, st eventlog.Job) error {
-	status, err := s.statusFor(ctx, job, st)
-	if err != nil {
-		return err
-	}
+	status := s.statusFor(job, st)
 	if status.State == StateRunning {
 		return s.adoptIfFreshStart(ctx, job, st, status)
 	}

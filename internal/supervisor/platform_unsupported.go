@@ -13,7 +13,7 @@ func platformSupported() error {
 	return fmt.Errorf("%w: missing linux parent-death signal, flock and process-group signals", ErrNotSupported)
 }
 
-func holdLock(path string) (*heldLock, error) {
+func createJobLock(path string, shared bool) (*heldLock, error) {
 	return nil, fmt.Errorf("%w: missing flock for %s", ErrNotSupported, path)
 }
 
