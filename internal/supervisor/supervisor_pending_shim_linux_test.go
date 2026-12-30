@@ -397,7 +397,7 @@ func holdRunningRecordForShim(t *testing.T, sup *Supervisor, name string, shimPI
 		t.Fatalf("holdLock(%s) = %v, want nil", name, err)
 	}
 	cfg := shimConfig{Name: name, RecordPath: sup.recordPath(name), LogPath: sup.cfg.Jobs[0].LogPath}
-	if err = writeRecord(cfg, shimPID+1, since); err != nil {
+	if err = writeRecord(cfg, shimPID+1, since, ""); err != nil {
 		t.Fatalf("writeRecord(%s) = %v, want nil", name, err)
 	}
 	return lock

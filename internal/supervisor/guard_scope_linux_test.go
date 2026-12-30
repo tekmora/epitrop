@@ -1,0 +1,112 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+// SPDX-License-Identifier: EUPL-1.2
+
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func TestSandboxScopeEndsWithShim(t *testing.T) {
+	for _, network := range []string{"none", "egress", "proxy"} {
+		for _, sig := range []unix.Signal{unix.SIGTERM, unix.SIGKILL} {
+			t.Run(network+"/"+unix.SignalName(sig), func(t *testing.T) {
+				checkScopeEndsWithShim(t, network, sig)
+			})
+		}
+	}
+}
+
+func checkScopeEndsWithShim(t *testing.T, network string, sig unix.Signal) {
+	t.Helper()
+	job := sandboxedSupervisorJob(t, "guard-"+network, `printf ready > "$PWD/ready"; exec sleep 60`)
+	job.Sandbox.Network = network
+	if network == "proxy" {
+		job.Sandbox.Destinations = []string{"gateway.example:443"}
+	}
+	requireSandboxToolchain(t, job.Sandbox)
+	requireSystemdUserScope(t)
+	sup := testSupervisor(t, job)
+	if err := sup.Start(testContext(t), job.Name); err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := readJobRecord(sup.recordPath(job.Name))
+	if !ok || !jobScopeName.MatchString(rec.Scope) {
+		t.Fatalf("missing scope in record %+v", rec)
+	}
+	t.Cleanup(func() {
+		if err := clearJobScope(rec.Scope, io.Discard); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
+	ready := filepath.Join(job.Sandbox.Workspace, "ready")
+	if !waitUntil(func() bool { return fileSize(ready) > 0 }) {
+		log, err := os.ReadFile(job.LogPath)
+		t.Fatalf("job did not start, log %q (%v)", log, err)
+	}
+	group, err := processCgroup(rec.PID)
+	if err != nil || !cgroupInScope(group, rec.Scope) {
+		t.Fatalf("job cgroup = %q, %v, want %s", group, err, rec.Scope)
+	}
+	pids := scopePIDs(t, group, rec.PID)
+	logGuardThreads(t, rec.PID)
+	if err = guardedKill(rec.ShimPID, sig, unix.Kill); err != nil {
+		t.Fatal(err)
+	}
+	checkScopeRemoved(t, group, rec.Scope, pids)
+}
+
+func scopePIDs(t *testing.T, group string, guard int) []int {
+	t.Helper()
+	fields := strings.Fields(cgroupValue(t, group, "cgroup.procs"))
+	pids := make([]int, len(fields))
+	for i := 0; i < len(fields); i++ {
+		pid, err := strconv.Atoi(fields[i])
+		if err != nil || pid <= 1 {
+			t.Fatalf("unexpected scope pid %q", fields[i])
+		}
+		pids[i] = pid
+	}
+	if len(pids) < 3 || !slices.Contains(pids, guard) {
+		t.Fatalf("scope pids = %v, want guard %d, bwrap and command", pids, guard)
+	}
+	t.Logf("scope %s pids %v", group, pids)
+	return pids
+}
+
+func checkScopeRemoved(t *testing.T, group, unit string, pids []int) {
+	t.Helper()
+	if !waitUntil(func() bool {
+		_, err := os.Stat(filepath.Join("/sys/fs/cgroup", group))
+		return os.IsNotExist(err)
+	}) {
+		t.Fatalf("cgroup %s remains after shim exit", group)
+	}
+	for i := 0; i < len(pids); i++ {
+		gone, err := processGone(pids[i])
+		if err != nil || !gone {
+			t.Errorf("scope pid %d remains after shim exit: %v", pids[i], err)
+		}
+	}
+	ctl, err := resolveExecutable("systemctl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err = waitScopeGone(ctx, ctl, unit); err != nil {
+		t.Fatal(err)
+	}
+}

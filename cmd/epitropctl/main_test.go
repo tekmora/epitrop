@@ -82,3 +82,15 @@ func TestRelayCommandIsDispatched(t *testing.T) {
 		t.Fatalf("epitropctl __egress-relay = %q, want the command's output %q", output, want)
 	}
 }
+
+func TestGuardCommandIsDispatched(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the guard needs Linux parent-death signals")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	output, err := newCLICommand(ctx, buildCLI(t), "__job-guard", "--scope", "other.scope", "--parent", "2", "--", "/usr/bin/true").CombinedOutput()
+	if err == nil || !bytes.Contains(output, []byte("invalid job scope")) || bytes.Contains(output, []byte("Usage:")) {
+		t.Fatalf("guard = %q, %v, want invalid scope refusal", output, err)
+	}
+}

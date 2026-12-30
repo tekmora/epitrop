@@ -79,7 +79,8 @@ func TestReadJobRecordReadsTheV010Record(t *testing.T) {
 	if !ok {
 		t.Fatalf("readJobRecord(v0.1.0 record) reports no record")
 	}
-	if want := jobRecord(v010); rec != want || rec.Name != "fixture-job" || rec.PID == 0 || rec.ShimPID == 0 || rec.StartedAt == "" || rec.LogPath == "" {
+	want := jobRecord{Name: v010.Name, PID: v010.PID, ShimPID: v010.ShimPID, StartedAt: v010.StartedAt, LogPath: v010.LogPath}
+	if rec.Scope != "" || rec != want || rec.Name != "fixture-job" || rec.PID == 0 || rec.ShimPID == 0 || rec.StartedAt == "" || rec.LogPath == "" {
 		t.Fatalf("readJobRecord(v0.1.0 record) = %+v, want %+v with every field set", rec, want)
 	}
 }

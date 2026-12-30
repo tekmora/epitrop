@@ -235,14 +235,14 @@ func TestRefusedJobThatHadStartedIsKilled(t *testing.T) {
 	cfg := validShimConfig(t, "norecord")
 	marker := filepath.Join(t.TempDir(), "refused-job-marker")
 	cfg.Command = []string{"/bin/sh", "-c", `/bin/sh -c "sleep 30; :" "$0" & wait`, marker}
-	blocker := filepath.Join(t.TempDir(), "state-file")
-	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
-		t.Fatalf("WriteFile(state-file) = %v, want nil", err)
-	}
-	cfg.RecordPath = filepath.Join(blocker, "norecord.json")
+	// Fail the write after Start. A bad directory now fails the earlier record read.
+	oldSync := recordSync
+	t.Cleanup(func() { recordSync = oldSync })
+	syncErr := errors.New("record sync failed")
+	recordSync = func(*os.File) error { return syncErr }
 	before := zombieChildren(t)
 	err := errorWithoutPanic(t, "runShim", func() error { return runShim(cfg) })
-	if err == nil || !strings.Contains(err.Error(), "norecord refused: ") || !strings.Contains(err.Error(), "mkdir state dir") {
+	if err == nil || !strings.Contains(err.Error(), "norecord refused: ") || !errors.Is(err, syncErr) {
 		t.Fatalf("runShim(record unwritable) = %v, want the refusal naming the record error", err)
 	}
 	var alive []int

@@ -33,7 +33,7 @@ func TestWriteRecordInterrupted(t *testing.T) {
 		LogPath:    filepath.Join(dir, "job.log"),
 	}
 
-	err := writeRecord(cfg, 42, "2026-10-18T20:00:00Z")
+	err := writeRecord(cfg, 42, "2026-10-18T20:00:00Z", "")
 	if err == nil {
 		t.Fatal("writeRecord with failing sync = nil, want error")
 	}
@@ -76,7 +76,7 @@ func TestWriteRecordReplacesContentAndMode(t *testing.T) {
 		LogPath:    filepath.Join(dir, "job.log"),
 	}
 
-	if err := writeRecord(cfg, 1234, "2026-10-18T21:00:00Z"); err != nil {
+	if err := writeRecord(cfg, 1234, "2026-10-18T21:00:00Z", ""); err != nil {
 		t.Fatalf("writeRecord() = %v, want nil", err)
 	}
 
@@ -91,6 +91,9 @@ func TestWriteRecordReplacesContentAndMode(t *testing.T) {
 		t.Fatalf("record missing pid: %s", string(got))
 	}
 
+	if bytes.Contains(got, []byte(`"scope"`)) {
+		t.Fatalf("unscoped record includes scope: %s", got)
+	}
 	assertRecordMode(t, recordPath)
 }
 
@@ -118,7 +121,7 @@ func TestWriteRecordCreatesMissingDir(t *testing.T) {
 		LogPath:    filepath.Join(dir, "job.log"),
 	}
 
-	if err := writeRecord(cfg, 5678, "2026-10-18T22:00:00Z"); err != nil {
+	if err := writeRecord(cfg, 5678, "2026-10-18T22:00:00Z", ""); err != nil {
 		t.Fatalf("writeRecord(missing dir) = %v, want nil", err)
 	}
 

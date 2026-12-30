@@ -1,0 +1,2 @@
+type: fixed
+title: 'Sandboxed jobs now end with their shim, including pasta processes left behind by egress jobs. A restart waits for the previous scope to disappear before starting another copy in the workspace (#519)'

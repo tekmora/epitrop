@@ -35,7 +35,7 @@ func startJobProxy(ctx context.Context, cfg shimConfig, log io.Writer) (jobProxy
 	if sandbox.Mode != "enforce" || sandbox.Network != "proxy" {
 		return jobProxy{}, nil
 	}
-	relay, err := relayProgram()
+	relay, err := sandboxProgram()
 	if err != nil {
 		return jobProxy{}, err
 	}
@@ -49,16 +49,15 @@ func startJobProxy(ctx context.Context, cfg shimConfig, log io.Writer) (jobProxy
 	return jobProxy{server: server, relay: relay, cancel: cancel, served: served, log: log}, nil
 }
 
-// relayProgram is the program the sandbox runs as the relay: this one, which answers to
-// egressproxy.RelayCommand.
-func relayProgram() (string, error) {
+// sandboxProgram resolves this executable for both the scope guard and the relay.
+func sandboxProgram() (string, error) {
 	path, err := os.Executable()
 	if err != nil {
-		return "", fmt.Errorf("egress proxy: own executable: %w", err)
+		return "", fmt.Errorf("sandbox: own executable: %w", err)
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", fmt.Errorf("egress proxy: own executable %s: %w", path, err)
+		return "", fmt.Errorf("sandbox: own executable %s: %w", path, err)
 	}
 	return resolved, nil
 }

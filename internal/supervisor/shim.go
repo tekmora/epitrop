@@ -203,6 +203,9 @@ func runShim(cfg shimConfig) error {
 	}
 	defer closeLogForShim(rotLog)
 	epitropLog := rotLog.lineWriter()
+	if err = clearPreviousScope(cfg.RecordPath, epitropLog); err != nil {
+		return refuseJob(cfg, epitropLog, err)
+	}
 	// Linux Pdeathsig is tied to the creating thread, so keep the start thread
 	// alive until the child exits or is killed on a shim error path.
 	runtime.LockOSThread()
@@ -219,19 +222,30 @@ func runShim(cfg shimConfig) error {
 		return refuseJob(cfg, epitropLog, err)
 	}
 	defer stopHostsForShim(hosts, epitropLog)
-	out, cmd, started, err := startConfirmedJob(runCtx, cfg, proxy.binds(), hosts.path, rotLog)
+	command, err := buildJobCommand(cfg.Command, cfg.Sandbox, shimBuildOptions(cfg, proxy.binds(), hosts.path, time.Now()))
 	if err != nil {
-		return refuseJob(cfg, epitropLog, err)
+		return refuseJob(cfg, epitropLog, fmt.Errorf("job-shim: sandbox %s: %w", cfg.Name, err))
+	}
+	return runBuiltJob(runCtx, cfg, command, rotLog)
+}
+
+func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rotLog *rotatingLog) error {
+	epitropLog := rotLog.lineWriter()
+	finishScope := func() error { return finishJobScope(command.Scope, epitropLog) }
+	out, cmd, started, err := startConfirmedJob(runCtx, cfg, command, rotLog)
+	if err != nil {
+		cleanupErr := finishScope()
+		return errors.Join(refuseJob(cfg, epitropLog, err), cleanupErr)
 	}
 	defer out.abort()
 	writer, err := shimWriter(cfg)
+	if err == nil {
+		err = appendStarted(writer, cfg, cmd.Process.Pid, started)
+	}
 	if err != nil {
-		return killAndCollect(cmd, err)
+		return errors.Join(killAndCollect(cmd, err), finishScope())
 	}
-	if err = appendStarted(writer, cfg, cmd.Process.Pid, started); err != nil {
-		return killAndCollect(cmd, err)
-	}
-	return waitAndRecordExit(runCtx, writer, cfg, cmd, out)
+	return waitAndRecordExit(runCtx, writer, cfg, cmd, out, finishScope)
 }
 
 // errLockBusy marks a lock another process holds. holdLock on Linux wraps it; the
@@ -305,14 +319,10 @@ func stopAtDeadline(cfg shimConfig, pid int) error {
 	return signalStartedProcessGroup(pid, cfg.StopSignal)
 }
 
-// startConfirmedJob builds the job's command, starts it with a log pipe, writes its record
+// startConfirmedJob starts the command with a log pipe, writes its record
 // and confirms its scope. After any error the job is not running: one that had started is
 // killed with its process group.
-func startConfirmedJob(ctx context.Context, cfg shimConfig, proxy sandboxProxy, hosts string, log *rotatingLog) (*jobOutput, *exec.Cmd, string, error) {
-	command, err := buildJobCommand(cfg.Command, cfg.Sandbox, shimBuildOptions(cfg, proxy, hosts, time.Now()))
-	if err != nil {
-		return nil, nil, "", fmt.Errorf("job-shim: sandbox %s: %w", cfg.Name, err)
-	}
+func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog) (*jobOutput, *exec.Cmd, string, error) {
 	out, pipeW, err := startJobOutput(log)
 	if err != nil {
 		return nil, nil, "", err
@@ -341,7 +351,7 @@ func startConfirmedJob(ctx context.Context, cfg shimConfig, proxy sandboxProxy, 
 
 func confirmStartedJob(cfg shimConfig, cmd *exec.Cmd, scope, argv0 string, out *jobOutput) (*jobOutput, *exec.Cmd, string, error) {
 	started := time.Now().UTC().Format(time.RFC3339Nano)
-	if err := writeRecord(cfg, cmd.Process.Pid, started); err != nil {
+	if err := writeRecord(cfg, cmd.Process.Pid, started, scope); err != nil {
 		err = killAndCollect(cmd, err)
 		out.abort()
 		return nil, nil, "", err
@@ -393,11 +403,11 @@ func openAppendLog(path string) (*os.File, error) {
 // it to simulate a sync failure.
 var recordSync = atomicfile.Sync
 
-func writeRecord(cfg shimConfig, pid int, started string) error {
+func writeRecord(cfg shimConfig, pid int, started, scope string) error {
 	if err := os.MkdirAll(filepath.Dir(cfg.RecordPath), 0o750); err != nil {
 		return fmt.Errorf("job-shim: mkdir state dir: %w", err)
 	}
-	rec := jobRecord{Name: cfg.Name, PID: pid, ShimPID: os.Getpid(), StartedAt: started, LogPath: cfg.LogPath}
+	rec := jobRecord{Name: cfg.Name, PID: pid, ShimPID: os.Getpid(), StartedAt: started, LogPath: cfg.LogPath, Scope: scope}
 	body, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("job-shim: marshal record: %w", err)
@@ -454,7 +464,7 @@ func (flag *stringListFlag) Set(value string) error {
 // wait delay kills only that one. The kill comes before the first process is collected.
 // Once collected, its process id no longer names the group for certain, and the shim signals
 // no group it cannot check.
-func waitAndRecordExit(ctx context.Context, writer *eventlog.Writer, cfg shimConfig, cmd *exec.Cmd, out *jobOutput) error {
+func waitAndRecordExit(ctx context.Context, writer *eventlog.Writer, cfg shimConfig, cmd *exec.Cmd, out *jobOutput, finishScope func() error) error {
 	waitErr := awaitExitUncollected(cmd.Process.Pid)
 	payload := map[string]any{"state": string(StateDead)}
 	var killErr error
@@ -463,6 +473,8 @@ func waitAndRecordExit(ctx context.Context, writer *eventlog.Writer, cfg shimCon
 		killErr = killStartedProcessGroup(cmd.Process.Pid)
 	}
 	payload["code"] = collectedExitCode(cmd)
+	// A survivor may hold the log pipe open for the entire drain timeout.
+	killErr = errors.Join(killErr, finishScope())
 	drainErr := out.drain(shimDrainTimeout(cfg.StopGraceSeconds))
 	body, marshalErr := json.Marshal(payload)
 	if marshalErr != nil {

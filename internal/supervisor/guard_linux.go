@@ -1,0 +1,187 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+// SPDX-License-Identifier: EUPL-1.2
+
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/tekmora/epitrop/internal/egressproxy"
+	"golang.org/x/sys/unix"
+)
+
+// RunJobGuard runs as the scope's first process, before any program that can
+// discard the parent-death signal or leave the job's process group.
+func RunJobGuard(args []string) int {
+	fs := flag.NewFlagSet(GuardCommand, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	scope := fs.String("scope", "", "")
+	parent := fs.Int("parent", 0, "")
+	err := fs.Parse(args)
+	if err == nil {
+		err = validateScopeName(*scope)
+	}
+	if err == nil && (*parent <= 1 || fs.NArg() == 0) {
+		err = errors.New("expected a shim pid above 1 and a command")
+	}
+	if err == nil {
+		var code int
+		code, err = guardJob(*scope, *parent, fs.Args())
+		if err == nil {
+			return code
+		}
+	}
+	if _, writeErr := fmt.Fprintf(os.Stderr, "epitrop: job guard: %s\n", egressproxy.ErrorLine(err)); writeErr != nil {
+		return 1
+	}
+	return 125
+}
+
+func guardJob(scope string, parent int, argv []string) (int, error) {
+	// The child's Pdeathsig belongs to the thread that starts it.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	// Caught signals revert to their default actions on exec. Ignored signals
+	// would stay ignored in the child. A broken log pipe must not stop cleanup.
+	drop := make(chan os.Signal, 1)
+	signal.Notify(drop, unix.SIGTERM, unix.SIGINT, unix.SIGHUP, unix.SIGPIPE)
+	defer signal.Stop(drop)
+	death := make(chan os.Signal, 1)
+	signal.Notify(death, unix.SIGUSR1)
+	defer signal.Stop(death)
+	if err := unix.Prctl(unix.PR_SET_PDEATHSIG, uintptr(unix.SIGUSR1), 0, 0, 0); err != nil {
+		return 0, fmt.Errorf("set parent-death signal: %w", err)
+	}
+	if os.Getppid() != parent {
+		return 0, endGuardScope(scope)
+	}
+	// Even a runner that execs without creating the unit must start no work.
+	if _, err := guardCgroup(scope); err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), egressproxy.MaxRelayLife)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Env = guardChildEnv(os.Environ())
+	cmd.SysProcAttr = &unix.SysProcAttr{Pdeathsig: unix.SIGKILL}
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("start %s: %w", argv[0], err)
+	}
+	return waitGuardChild(cmd, scope, parent, death)
+}
+
+func waitGuardChild(cmd *exec.Cmd, scope string, parent int, death <-chan os.Signal) (int, error) {
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for i := 0; i < maxWaitRetries; i++ {
+		select {
+		case err := <-done:
+			if os.Getppid() != parent {
+				return 0, endGuardScope(scope)
+			}
+			return guardExit(cmd, err)
+		case <-death:
+			if os.Getppid() != parent {
+				return 0, endGuardScope(scope)
+			}
+		}
+	}
+	return 0, errors.New("too many unrelated parent-death signals")
+}
+
+// Go catches signals such as USR1 even after signal.Reset. Exec replaces those
+// handlers with the kernel defaults while keeping the pid the shim waits for.
+func guardExit(cmd *exec.Cmd, err error) (int, error) {
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		return 0, fmt.Errorf("wait for guarded job: %w", err)
+	}
+	status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
+	if !ok {
+		return 0, errors.New("missing guarded job wait status")
+	}
+	if !status.Signaled() {
+		return status.ExitStatus(), nil
+	}
+	pid := os.Getpid()
+	if pid <= 1 {
+		return 0, fmt.Errorf("unsafe guard pid %d", pid)
+	}
+	kill, err := resolveExecutable("kill")
+	if err != nil {
+		return 0, fmt.Errorf("resolve kill: %w", err)
+	}
+	return 0, unix.Exec(kill, []string{"kill", "-s", strconv.Itoa(int(status.Signal())), strconv.Itoa(pid)}, nil)
+}
+
+func guardCgroup(scope string) (string, error) {
+	group, err := processCgroup(os.Getpid())
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(group) || filepath.Clean(group) != group || !cgroupInScope(group, scope) {
+		return "", fmt.Errorf("guard in cgroup %s outside scope %s", group, scope)
+	}
+	return group, nil
+}
+
+var writeGroupKill = os.WriteFile
+
+func endGuardScope(scope string) error {
+	group, err := guardCgroup(scope)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join("/sys/fs/cgroup", group, "cgroup.kill")
+	if err = writeGroupKill(path, []byte("1"), 0o600); err == nil {
+		return nil
+	}
+	pgid := unix.Getpgrp()
+	if pgid <= 1 || pgid != os.Getpid() {
+		return fmt.Errorf("unsafe guard group %d after cgroup.kill: %w", pgid, err)
+	}
+	_, logErr := fmt.Fprintf(os.Stderr, "epitrop: job guard: cgroup.kill failed: %s, killing process group %d\n", egressproxy.ErrorLine(err), pgid)
+	return errors.Join(logErr, unix.Kill(-pgid, unix.SIGKILL))
+}
+
+// The lower-case name cannot collide with an env_allow entry. Preserve a
+// job's own GOMAXPROCS without putting its value on argv.
+const savedJobProcs = "epitrop_job_GOMAXPROCS="
+
+func guardEnv(env []string) []string {
+	for i := 0; i < len(env); i++ {
+		if value, ok := strings.CutPrefix(env[i], relayProcsEnv+"="); ok {
+			env[i] = savedJobProcs + value
+		}
+	}
+	return append(env, relayProcsEnv+"="+strconv.Itoa(egressproxy.RelayProcs))
+}
+
+func guardChildEnv(env []string) []string {
+	out := env[:0]
+	for i := 0; i < len(env); i++ {
+		if strings.HasPrefix(env[i], relayProcsEnv+"=") {
+			continue
+		}
+		if value, ok := strings.CutPrefix(env[i], savedJobProcs); ok {
+			env[i] = relayProcsEnv + "=" + value
+		}
+		out = append(out, env[i])
+	}
+	return out
+}

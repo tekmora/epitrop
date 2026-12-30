@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+// SPDX-License-Identifier: EUPL-1.2
+
+//go:build linux
+
+package supervisor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os/exec"
+	"path"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/tekmora/epitrop/internal/egressproxy"
+	"golang.org/x/sys/unix"
+)
+
+var jobScopeName = regexp.MustCompile("^" + scopeNamePrefix + `[0-9a-fA-F]{16}\.scope$`)
+
+func validateScopeName(scope string) error {
+	if !jobScopeName.MatchString(scope) {
+		return fmt.Errorf("invalid job scope %q", scope)
+	}
+	return nil
+}
+
+// The lock may have been released before the kernel notified the old guard.
+// Keep the old record until its scope is gone, even when the new job runs bare.
+func clearPreviousScope(record string, log io.Writer) error {
+	rec, err := loadJobRecord(record)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read previous job record: %w", err)
+	}
+	if rec.Scope != "" {
+		return clearJobScope(rec.Scope, log)
+	}
+	return checkLegacyPID(rec.PID)
+}
+
+// Old records identify only a pid. It may now belong to another job.
+func checkLegacyPID(pid int) error {
+	if pid <= 1 {
+		return nil
+	}
+	gone, err := processGone(pid)
+	if err != nil || gone {
+		return err
+	}
+	group, err := processCgroup(pid)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	unit := path.Base(strings.TrimSuffix(group, " (deleted)"))
+	if !jobScopeName.MatchString(unit) {
+		return nil
+	}
+	return fmt.Errorf("old record pid %d is in %s, check ownership before running systemctl --user kill --signal=KILL %s", pid, unit, unit)
+}
+
+// The shim's stderr is discarded. Keep a cleanup failure in the job log as
+// well as returning it, and leave the record for the next start to check.
+func finishJobScope(scope string, log io.Writer) error {
+	if scope == "" {
+		return nil
+	}
+	err := clearJobScope(scope, log)
+	if err == nil {
+		return nil
+	}
+	_, writeErr := fmt.Fprintf(log, "epitrop: cleanup: %s\n", egressproxy.ErrorLine(err))
+	return errors.Join(err, writeErr)
+}
+
+func clearJobScope(scope string, log io.Writer) error {
+	if err := validateScopeName(scope); err != nil {
+		return err
+	}
+	ctl, err := resolveExecutable("systemctl")
+	if err != nil {
+		return fmt.Errorf("scope %s: systemctl: %w", scope, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	present, err := scopePresent(ctx, ctl, scope)
+	if err != nil || !present {
+		return err
+	}
+	// A concurrent guard may empty the scope between the query and the kill.
+	// Only a second successful query can establish that a failed kill was benign.
+	_, killErr := scopeControl(ctx, ctl, "kill", "--signal=KILL", scope)
+	if err = waitScopeGone(ctx, ctl, scope); err != nil {
+		return errors.Join(err, killErr)
+	}
+	_, err = fmt.Fprintf(log, "epitrop: cleared leftover job scope %s\n", scope)
+	return err
+}
+
+func waitScopeGone(ctx context.Context, ctl, scope string) error {
+	for i := 0; i < 100; i++ {
+		present, err := scopePresent(ctx, ctl, scope)
+		if err != nil || !present {
+			return err
+		}
+		if !sleepContext(ctx, scopeConfirmInterval) {
+			break
+		}
+	}
+	return fmt.Errorf("scope %s still present after systemctl kill", scope)
+}
+
+// list-units returns an empty list for a collected scope. A failed request
+// must never count as absence, regardless of the manager's diagnostic text.
+func scopePresent(ctx context.Context, ctl, scope string) (bool, error) {
+	out, err := scopeControl(ctx, ctl, "list-units", "--all", "--plain", "--no-legend", "--no-pager", scope)
+	if err != nil {
+		return false, fmt.Errorf("cannot query user manager: %w", err)
+	}
+	if out == "" {
+		return false, nil
+	}
+	if strings.Fields(out)[0] != scope {
+		return false, fmt.Errorf("unexpected systemctl response for scope %s: %q", scope, out)
+	}
+	return true, nil
+}
+
+func scopeControl(ctx context.Context, ctl string, args ...string) (string, error) {
+	call, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	// The command is resolved on PATH. Only validated unit names follow fixed switches.
+	cmd := exec.CommandContext(call, ctl, append([]string{"--user"}, args...)...)
+	cmd.WaitDelay = 250 * time.Millisecond
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("systemctl --user %s for scope %s: %w", args[0], args[len(args)-1], errors.Join(err, call.Err()))
+	}
+	return strings.TrimSpace(string(out)), nil
+}

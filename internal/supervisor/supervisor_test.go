@@ -718,7 +718,7 @@ func TestRunShimRejectsLockLogStartAndRecordErrors(t *testing.T) {
 		{name: "lock", cfg: withShimLock(cfg, filepath.Join(fileParent, "daemon.lock")), want: "mkdir lock dir"},
 		{name: "log", cfg: withShimLog(cfg, filepath.Join(fileParent, "daemon.log")), want: "mkdir log dir"},
 		{name: "start", cfg: withShimCommand(cfg, []string{filepath.Join(t.TempDir(), "missing-command")}), want: "start"},
-		{name: "record", cfg: withShimRecord(cfg, filepath.Join(fileParent, "daemon.json")), want: "mkdir state dir"},
+		{name: "record", cfg: withShimRecord(cfg, filepath.Join(fileParent, "daemon.json")), want: "read previous job record"},
 	}
 	for i := 0; i < len(cases); i++ {
 		t.Run(cases[i].name, func(t *testing.T) {
@@ -743,7 +743,7 @@ func TestShimEventAppendAndCleanupErrors(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Start(true) = %v, want nil", err)
 	}
-	err := waitAndRecordExit(testContext(t), writer, cfg, cmd, nil)
+	err := waitAndRecordExit(testContext(t), writer, cfg, cmd, nil, func() error { return nil })
 	if err == nil {
 		t.Fatal("waitAndRecordExit(failing writer) = nil, want append error")
 	}

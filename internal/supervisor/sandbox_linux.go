@@ -36,7 +36,7 @@ const (
 	sandboxRelayPath   = "/run/epitrop/relay"
 	sandboxProxyListen = "127.0.0.1:3128"
 	sandboxProxyURL    = "http://" + sandboxProxyListen
-	// relayProcsEnv tells the Go runtime of the relay its number of processors before it
+	// relayProcsEnv tells the Go runtime of the guard or relay its number of processors before it
 	// starts a thread. The job's command starts without it.
 	relayProcsEnv = "GOMAXPROCS"
 )
@@ -100,7 +100,13 @@ func buildSandboxCommand(command []string, sandbox config.SandboxConfig, opts sa
 	if err != nil {
 		return jobCommand{}, err
 	}
-	return jobCommand{Argv: append(systemdRunArgs(tools.SystemdRun, scope, sandbox), inner...), Env: env, Scope: scope}, nil
+	self, err := sandboxProgram()
+	if err != nil {
+		return jobCommand{}, err
+	}
+	args := systemdRunArgs(tools.SystemdRun, scope, sandbox)
+	args = append(args, self, GuardCommand, "--scope", scope, "--parent", strconv.Itoa(os.Getpid()), "--")
+	return jobCommand{Argv: append(args, inner...), Env: guardEnv(env), Scope: scope}, nil
 }
 
 // sandboxPreflight looks for the tools a sandboxed start needs, as the shim will.

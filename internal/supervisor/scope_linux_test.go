@@ -37,6 +37,9 @@ const (
 // success does, waits a moment and execs the command in place, but creates no scope. Asked by
 // the preflight whether it knows scopeNoExpand, it answers as a current systemd-run does.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == GuardCommand {
+		os.Exit(RunJobGuard(os.Args[2:]))
+	}
 	if os.Getenv(fakeScopeEnv) == "1" && slices.Equal(os.Args[1:], []string{scopeNoExpand, "--version"}) {
 		fmt.Println("systemd 262 (stand-in)")
 		os.Exit(0)

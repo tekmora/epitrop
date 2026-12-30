@@ -89,11 +89,12 @@ func TestSandboxProductionArgvKeepsSystemdPrefix(t *testing.T) {
 			t.Fatalf("argv[%d] = %q, want %q in %q", i, args[i], want[i], args)
 		}
 	}
+	assertGuardArgv(t, built)
 	direct, err := buildSandboxCommand([]string{"/usr/bin/bash", "-c", "true"}, sandbox, sandboxBuildOptions{
 		Tools: sandboxTools{Bwrap: "/usr/bin/bwrap", Env: "/usr/bin/env"},
 		Hosts: testHosts(t),
 	})
-	if err != nil || direct.Scope != "" || strings.Contains(strings.Join(direct.Argv, " "), "--unit=") {
+	if err != nil || direct.Scope != "" || strings.Contains(strings.Join(direct.Argv, " "), "__job-guard") || strings.Contains(strings.Join(direct.Argv, " "), "--unit=") {
 		t.Fatalf("buildSandboxCommand(no systemd) = scope %q argv %q, %v, want no scope to confirm", direct.Scope, direct.Argv, err)
 	}
 }

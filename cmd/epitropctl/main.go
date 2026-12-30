@@ -15,6 +15,7 @@ import (
 
 	golusorisotel "github.com/golusoris/golusoris/otel"
 	"github.com/tekmora/epitrop/internal/egressproxy"
+	"github.com/tekmora/epitrop/internal/supervisor"
 )
 
 var version = ""
@@ -32,6 +33,8 @@ func run() int {
 	switch os.Args[1] {
 	case "__job-shim":
 		return runJobShim(os.Args[1:])
+	case supervisor.GuardCommand:
+		return supervisor.RunJobGuard(os.Args[2:])
 	case egressproxy.RelayCommand:
 		return egressproxy.RunRelay(os.Args[1:], os.Stderr)
 	}
