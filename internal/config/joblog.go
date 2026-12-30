@@ -45,12 +45,12 @@ type jobLogRecord struct {
 	rotatedFiles []existingLogFile
 }
 
-// validateJobNamesAndLogPaths refuses a repeated job name, then a repeated log file.
-func validateJobNamesAndLogPaths(jobs []JobConfig) error {
+// validateJobNamesAndLogPaths checks job names and reserves records and locks before launch.
+func validateJobNamesAndLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
 	if err := validateJobNames(jobs); err != nil {
 		return err
 	}
-	return validateJobLogPaths(jobs)
+	return validateJobLogPaths(jobs, eventLog)
 }
 
 // validateJobLogPaths resolves each job's log_path through symlinks in order,
@@ -74,7 +74,7 @@ func validateJobNamesAndLogPaths(jobs []JobConfig) error {
 // entry, or walked via paths matches any job's entry under (B), or when its
 // existing open target matches an existing entry.1 to entry.101 of any job
 // under (A).
-func validateJobLogPaths(jobs []JobConfig) error {
+func validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
 	records := make([]jobLogRecord, 0, len(jobs))
 	for i := 0; i < len(jobs); i++ {
 		rec, err := buildJobLogRecord(jobs[i].LogPath)
@@ -85,6 +85,9 @@ func validateJobLogPaths(jobs []JobConfig) error {
 			return fmt.Errorf("config: jobs/%d/log_path: %q names the same file as jobs/%d (%q)", i, jobs[i].LogPath, first, jobs[first].LogPath)
 		}
 		records = append(records, rec)
+	}
+	if err := validateJobStatePaths(jobs, records, eventLog); err != nil {
+		return err
 	}
 	return validateJobLogRotatedNames(jobs, records)
 }
@@ -145,7 +148,6 @@ func duplicateJobLogOpen(rec jobLogRecord, earlier []jobLogRecord) (int, bool) {
 // validateJobLogRotatedNames refuses any job whose open target, directory
 // entry, or resolution walk hits a rotated name or existing rotated file of any job.
 func validateJobLogRotatedNames(jobs []JobConfig, records []jobLogRecord) error {
-	populateExistingRotatedFiles(records)
 	for i := 0; i < len(records); i++ {
 		if j, ok := rotatedLogOwner(records[i], records); ok {
 			return fmt.Errorf("config: jobs/%d/log_path: %q is a rotated name of jobs/%d (%q)", i, jobs[i].LogPath, j, jobs[j].LogPath)
@@ -160,26 +162,8 @@ func validateJobLogRotatedNames(jobs []JobConfig, records []jobLogRecord) error 
 	return nil
 }
 
-func populateExistingRotatedFiles(records []jobLogRecord) {
-	if !anyOpenFileExists(records) {
-		return
-	}
-	for i := 0; i < len(records); i++ {
-		records[i].rotatedFiles = existingRotatedLogFiles(records[i].entry)
-	}
-}
-
-func anyOpenFileExists(records []jobLogRecord) bool {
-	for i := 0; i < len(records); i++ {
-		if records[i].openInfo != nil {
-			return true
-		}
-	}
-	return false
-}
-
 func existingRotatedLogFiles(entry string) []existingLogFile {
-	var found []existingLogFile
+	found := []existingLogFile{}
 	for n := 1; n <= MaxLogBackupIndex; n++ {
 		rotPath := entry + "." + strconv.Itoa(n)
 		if info := statExisting(rotPath); info != nil {
@@ -223,6 +207,10 @@ func rotatedLogFileOwner(openInfo os.FileInfo, records []jobLogRecord) (string, 
 		return "", 0, false
 	}
 	for j := 0; j < len(records); j++ {
+		// Scan backups once, on the first existing log or state file.
+		if records[j].rotatedFiles == nil {
+			records[j].rotatedFiles = existingRotatedLogFiles(records[j].entry)
+		}
 		if rotPath, ok := matchExistingRotatedFile(openInfo, records[j].rotatedFiles); ok {
 			return rotPath, j, true
 		}

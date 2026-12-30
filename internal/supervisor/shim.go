@@ -340,15 +340,18 @@ func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, 
 }
 
 func launchJob(cmd *jobProcess, cfg shimConfig, command jobCommand) (string, error) {
+	ticks, err := shimStartTicks(os.Getpid())
+	if err != nil {
+		return "", fmt.Errorf("job-shim: read shim start time: %w", err)
+	}
 	var started string
 	publish := func() error {
 		started = time.Now().UTC().Format(time.RFC3339Nano)
-		if err := writeRecord(cfg, cmd.Process.Pid, started, command.Scope); err != nil {
+		if err := writeRecord(cfg, cmd.Process.Pid, started, command.Scope, ticks); err != nil {
 			return err
 		}
 		return cmd.confirmScope(command.Argv[0])
 	}
-	var err error
 	if command.Scope != "" {
 		err = startScopedJob(cmd.Cmd, publish)
 	} else if err = cmd.Start(); err == nil {
@@ -394,13 +397,9 @@ func openAppendLog(path string) (*os.File, error) {
 // it to simulate a sync failure.
 var recordSync = atomicfile.Sync
 
-func writeRecord(cfg shimConfig, pid int, started, scope string) error {
+func writeRecord(cfg shimConfig, pid int, started, scope, ticks string) error {
 	if err := os.MkdirAll(filepath.Dir(cfg.RecordPath), 0o750); err != nil {
 		return fmt.Errorf("job-shim: mkdir state dir: %w", err)
-	}
-	ticks, err := shimStartTicks(os.Getpid())
-	if err != nil {
-		return fmt.Errorf("job-shim: read shim start time: %w", err)
 	}
 	rec := jobRecord{Name: cfg.Name, PID: pid, ShimPID: os.Getpid(), ShimStartTicks: ticks, StartedAt: started, LogPath: cfg.LogPath, Scope: scope}
 	body, err := json.Marshal(rec)

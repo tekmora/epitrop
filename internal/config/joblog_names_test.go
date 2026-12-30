@@ -7,6 +7,57 @@ import (
 	"testing"
 )
 
+func TestLoadJobLogPathProtectsJobState(t *testing.T) {
+	dir := newAliasTempDir(t)
+	jobs := filepath.Join(dir, "jobs")
+	normal := filepath.Join(jobs, "job-a.log")
+	load := func(t *testing.T, path string) error {
+		body := fmt.Sprintf(`{"event_log":{"dir":%q},`, dir) + twoJobsLogPathConfig(path, filepath.Join(dir, "b.log"))[1:]
+		_, err := Load(testContext(t), writeConfig(t, body))
+		return err
+	}
+	refuse := func(t *testing.T, path, reason string) {
+		t.Helper()
+		err := load(t, path)
+		if err == nil {
+			t.Fatalf("accepted %s as log_path", path)
+		}
+		assertErrorContains(t, err, []string{"job-a", "log_path", fmt.Sprintf("%q", path), reason})
+	}
+	for _, tc := range []struct{ file, reason string }{
+		{"job-a.json", "record"}, {"job-b.json", "record"}, {"job-b.lock", "lock"}, {"JOB-A.LOCK", "lock"},
+	} {
+		t.Run(tc.file, func(t *testing.T) { refuse(t, filepath.Join(jobs, tc.file), tc.reason) })
+	}
+	mustMkdirAlias(t, jobs)
+	if err := load(t, normal); err != nil {
+		t.Fatalf("log beside state files: %v", err)
+	}
+	lock := filepath.Join(jobs, "job-b.lock")
+	t.Run("symlink", func(t *testing.T) {
+		link := filepath.Join(newResolvedTempDir(t), "alias.log")
+		mustSymlink(t, lock, link)
+		refuse(t, link, "lock")
+	})
+	mustWriteAliasLogFile(t, lock)
+	t.Run("hardlink", func(t *testing.T) {
+		link := filepath.Join(dir, "alias.log")
+		mustHardLink(t, lock, link)
+		refuse(t, link, "lock")
+	})
+	t.Run("rotated", func(t *testing.T) {
+		mustHardLink(t, lock, normal+fmt.Sprintf(".%d", MaxLogBackupIndex))
+		refuse(t, normal, "lock")
+	})
+	t.Run("record_points_to_backup", func(t *testing.T) {
+		log := filepath.Join(newResolvedTempDir(t), "job.log")
+		mustSymlink(t, log+".1", filepath.Join(jobs, "job-b.json"))
+		t.Run("direct", func(t *testing.T) { refuse(t, log, "record") })
+		mustSymlink(t, log+".target", log+".1")
+		t.Run("through_link", func(t *testing.T) { refuse(t, log, "record") })
+	})
+}
+
 type rotatedNameCase struct {
 	firstPath  string
 	secondPath string

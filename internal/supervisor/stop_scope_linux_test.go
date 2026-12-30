@@ -47,16 +47,16 @@ func TestStopWaitsForScopeCleanupAndDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	held := true
-	originalPause, originalTerminate := postKillPause, terminateStopTarget
+	originalPause, originalTerminate := stopPollPause, terminateStopTarget
 	t.Cleanup(func() {
-		postKillPause, terminateStopTarget = originalPause, originalTerminate
+		stopPollPause, terminateStopTarget = originalPause, originalTerminate
 		if held {
 			closeLockForShim(lock)
 		}
 	})
 	var elapsed time.Duration
 	release := scopeCleanupTimeout + shimDrainTimeout(job.Stop.GraceSeconds)
-	postKillPause = func(ctx context.Context, d time.Duration) bool {
+	stopPollPause = func(ctx context.Context, d time.Duration) bool {
 		elapsed += d
 		if elapsed >= release && held {
 			held = false
@@ -67,7 +67,7 @@ func TestStopWaitsForScopeCleanupAndDrain(t *testing.T) {
 		return ctx.Err() == nil
 	}
 	terminateStopTarget = func(s *Supervisor, ctx context.Context, job config.JobConfig, target jobSignalTarget) error {
-		if !s.waitUnlocked(ctx, job, target.Scope != "") {
+		if !s.waitUnlocked(ctx, job, target) {
 			return fmt.Errorf("lock wait ended at %s before cleanup and drain took %s", elapsed, release)
 		}
 		return nil
@@ -113,7 +113,7 @@ func recordedScopeChild(t *testing.T, sup *Supervisor) (*exec.Cmd, func()) {
 	release := sync.OnceFunc(func() { closeTestHeldLock(t, lock) })
 	t.Cleanup(release)
 	child := startSleep(t, true)
-	if err = writeRecord(cfg, child.Process.Pid, time.Now().UTC().Format(time.RFC3339Nano), oldScope); err != nil {
+	if err = writeTestRecord(cfg, child.Process.Pid, time.Now().UTC().Format(time.RFC3339Nano), oldScope); err != nil {
 		t.Fatal(err)
 	}
 	withProcCmdline(t, []string{"__job-shim", "--name", cfg.Name, "--record", cfg.RecordPath, "--lock", cfg.LockPath})
@@ -142,8 +142,8 @@ func checkStopDuringScopeOpen(t *testing.T, mode string) {
 	sup := testSupervisor(t, job)
 	child, release := recordedScopeChild(t, sup)
 	want := []recordedSignal{{-child.Process.Pid, unix.SIGTERM}}
-	read, pause := procCgroupReadFile, postKillPause
-	t.Cleanup(func() { procCgroupReadFile, postKillPause = read, pause })
+	read, pause := procCgroupReadFile, stopPollPause
+	t.Cleanup(func() { procCgroupReadFile, stopPollPause = read, pause })
 	procCgroupReadFile = func(string) ([]byte, error) {
 		if mode == "collected" {
 			collectScopeChild(t, child)
@@ -151,18 +151,19 @@ func checkStopDuringScopeOpen(t *testing.T, mode string) {
 			next := sleeper(t, true)
 			want = append(want, recordedSignal{-next, unix.SIGTERM})
 			cfg := shimConfig{Name: job.Name, RecordPath: sup.recordPath(job.Name)}
-			if err := writeRecord(cfg, next, "next", oldScope); err != nil {
+			if err := writeTestRecord(cfg, next, "next", oldScope); err != nil {
 				t.Fatal(err)
 			}
 		}
 		return nil, os.ErrNotExist
 	}
-	postKillPause = func(context.Context, time.Duration) bool {
+	pauses := 0
+	stopPollPause = func(context.Context, time.Duration) bool {
+		pauses++
 		if mode == "collected" {
 			release()
-			return true
 		}
-		return false
+		return true
 	}
 	signals := withStopSignaller(t, func(pid int, sig unix.Signal) error {
 		if pid != -child.Process.Pid && sig == unix.SIGTERM {
@@ -171,8 +172,58 @@ func checkStopDuringScopeOpen(t *testing.T, mode string) {
 		return nil
 	})
 	err := sup.Stop(testContext(t), job.Name)
+	if mode == "replaced" && pauses != 0 {
+		t.Errorf("post-kill pauses after replacement = %d, want 0", pauses)
+	}
 	if !slices.Equal(*signals, want) {
 		t.Errorf("signals = %v, want %v", *signals, want)
 	}
 	checkScopeStop(t, sup, "gone", sup.recordPath(job.Name), manager, err)
+}
+
+func TestStopWaitsOnlyForTargetRun(t *testing.T) {
+	for _, phase := range []string{"grace", "post-kill"} {
+		t.Run(phase, func(t *testing.T) { checkStopWaitReplacement(t, phase) })
+	}
+}
+
+func checkStopWaitReplacement(t *testing.T, phase string) {
+	t.Helper()
+	fakeScopeManager(t, "gone")
+	job := boundedJob("daemon", 1, 0, 0)
+	if phase == "grace" {
+		job.Stop.GraceSeconds = 1
+	}
+	sup := testSupervisor(t, job)
+	child, _ := recordedScopeChild(t, sup)
+	control := fakeKillControl(t, "/app.slice/"+oldScope, false)
+	signals := withRecordingSignaller(t)
+	next, err := loadJobRecord(sup.recordPath(job.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := sup.recordTarget(job.Name, next)
+	next.StartedAt = "next"
+	read, pause := jobRecordReadFile, stopPollPause
+	t.Cleanup(func() { jobRecordReadFile, stopPollPause = read, pause })
+	pauses := 0
+	stopPollPause = func(context.Context, time.Duration) bool {
+		pauses++
+		switch pauses {
+		case 1:
+			jobRecordReadFile = func(string) ([]byte, error) { return nil, os.ErrNotExist }
+		case 2:
+			jobRecordReadFile = func(string) ([]byte, error) { return nil, os.ErrPermission }
+		case 3:
+			replaceRunRecord(t, next)
+		}
+		return true
+	}
+	err = sup.terminateTarget(testContext(t), job, target)
+	if err != nil || pauses != 3 {
+		t.Errorf("terminateTarget = %v after %d pauses, want nil after 3", err, pauses)
+	}
+	if !slices.Equal(*signals, []recordedSignal{{-child.Process.Pid, unix.SIGTERM}}) || fileHas(t, control, "1") != (phase == "post-kill") {
+		t.Errorf("signals = %v, scope control = %q", *signals, mustReadLogFile(t, control))
+	}
 }

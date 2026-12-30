@@ -47,6 +47,35 @@ func TestRefusedStartIsAnEvent(t *testing.T) {
 	})
 }
 
+func TestShimRefusesBeforeBareStartWithoutStat(t *testing.T) {
+	cfg := validShimConfig(t, "no-stat")
+	read := procStatReadFile
+	t.Cleanup(func() { procStatReadFile = read })
+	procStatReadFile = func(string) ([]byte, error) { return nil, os.ErrPermission }
+
+	// The process handle survives collection even if the command exits immediately.
+	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLogForShim(log)
+	_, cmd, _, err := startConfirmedJob(testContext(t), cfg, jobCommand{Argv: cfg.Command}, log)
+	if !errors.Is(err, os.ErrPermission) || cmd.Process != nil {
+		t.Errorf("bare command started = %t, error = %v", cmd.Process != nil, err)
+	}
+	if err = runShim(cfg); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("runShim = %v, want stat failure", err)
+	}
+	state, err := eventlog.Replay(testContext(t), cfg.EventLogDir, shimPublicKey(t, cfg), eventlog.Limits{Clock: clockwork.NewRealClock()}, JobReducer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := state.Jobs[cfg.Name]
+	if got.LastEvent != "job.refused" || !strings.Contains(got.LastReason, "read shim start time") {
+		t.Fatalf("last event = %s, reason = %q", got.LastEvent, got.LastReason)
+	}
+}
+
 func assertRefusedStart(t *testing.T, sup *Supervisor, name string, logPath string, wantReason string) {
 	t.Helper()
 	err := sup.Start(testContext(t), name)

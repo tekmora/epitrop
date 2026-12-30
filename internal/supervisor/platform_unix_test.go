@@ -260,7 +260,7 @@ func TestWaitStoppedCanceledContextProbesOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	stopped := true
-	opens := countFileOpens(t, lockPath, func() { stopped = sup.waitStopped(ctx, job) })
+	opens := countFileOpens(t, lockPath, func() { stopped = sup.waitStopped(ctx, job, jobSignalTarget{}) })
 	if stopped {
 		t.Fatal("waitStopped(canceled ctx, held lock) = true, want false")
 	}

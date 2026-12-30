@@ -14,6 +14,14 @@ import (
 	"testing"
 )
 
+func writeTestRecord(cfg shimConfig, pid int, started, scope string) error {
+	ticks, err := shimStartTicks(os.Getpid())
+	if err != nil {
+		return err
+	}
+	return writeRecord(cfg, pid, started, scope, ticks)
+}
+
 func TestWriteRecordInterrupted(t *testing.T) {
 	dir := t.TempDir()
 	recordPath := filepath.Join(dir, "job.json")
@@ -33,7 +41,7 @@ func TestWriteRecordInterrupted(t *testing.T) {
 		LogPath:    filepath.Join(dir, "job.log"),
 	}
 
-	err := writeRecord(cfg, 42, "2026-10-18T20:00:00Z", "")
+	err := writeTestRecord(cfg, 42, "2026-10-18T20:00:00Z", "")
 	if err == nil {
 		t.Fatal("writeRecord with failing sync = nil, want error")
 	}
@@ -76,7 +84,7 @@ func TestWriteRecordReplacesContentAndMode(t *testing.T) {
 		LogPath:    filepath.Join(dir, "job.log"),
 	}
 
-	if err := writeRecord(cfg, 1234, "2026-10-18T21:00:00Z", ""); err != nil {
+	if err := writeTestRecord(cfg, 1234, "2026-10-18T21:00:00Z", ""); err != nil {
 		t.Fatalf("writeRecord() = %v, want nil", err)
 	}
 
@@ -117,7 +125,7 @@ func TestWriteRecordRejectsFileAsStateDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := shimConfig{RecordPath: filepath.Join(blocker, "job.json")}
-	if err := writeRecord(cfg, 42, "2026-10-18T22:00:00Z", ""); err == nil || !strings.Contains(err.Error(), "mkdir state dir") {
+	if err := writeTestRecord(cfg, 42, "2026-10-18T22:00:00Z", ""); err == nil || !strings.Contains(err.Error(), "mkdir state dir") {
 		t.Fatalf("writeRecord = %v, want mkdir state dir error", err)
 	}
 }
@@ -132,7 +140,7 @@ func TestWriteRecordCreatesMissingDir(t *testing.T) {
 		LogPath:    filepath.Join(dir, "job.log"),
 	}
 
-	if err := writeRecord(cfg, 5678, "2026-10-18T22:00:00Z", ""); err != nil {
+	if err := writeTestRecord(cfg, 5678, "2026-10-18T22:00:00Z", ""); err != nil {
 		t.Fatalf("writeRecord(missing dir) = %v, want nil", err)
 	}
 

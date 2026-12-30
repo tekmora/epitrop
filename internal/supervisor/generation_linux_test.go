@@ -145,9 +145,9 @@ func checkStaleChild(t *testing.T, phase string) {
 	if phase == "already-collected" {
 		collectScopeChild(t, child)
 	}
-	pause := postKillPause
-	t.Cleanup(func() { postKillPause = pause })
-	postKillPause = func(context.Context, time.Duration) bool { return false }
+	pause := stopPollPause
+	t.Cleanup(func() { stopPollPause = pause })
+	stopPollPause = func(context.Context, time.Duration) bool { return false }
 	signals := withStopSignaller(t, unixEPERMOnAnySignal)
 	attempted := false
 	beforeAppendCheck(t, func() {

@@ -225,7 +225,7 @@ func checkRecovery(t *testing.T, err error, path string) {
 func TestBareRecordIgnoresReusedPIDInAnotherScope(t *testing.T) {
 	cfg := validShimConfig(t, "bare")
 	pid := sleeper(t, true)
-	if err := writeRecord(cfg, pid, "2026-10-18T21:00:00Z", ""); err != nil {
+	if err := writeTestRecord(cfg, pid, "2026-10-18T21:00:00Z", ""); err != nil {
 		t.Fatal(err)
 	}
 	original := procCgroupReadFile

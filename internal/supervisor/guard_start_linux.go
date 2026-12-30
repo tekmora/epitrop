@@ -57,7 +57,7 @@ func releaseGuard(release io.Writer, ack *os.File) error {
 		return fmt.Errorf("release guard: %w (see the job log for the guard's reason)", err)
 	}
 	if err := ack.SetReadDeadline(time.Now().Add(guardStartTimeout)); err != nil {
-		return err
+		return fmt.Errorf("set guard acknowledgment deadline: %w (see the job log for the guard's reason)", err)
 	}
 	if err := readGuardByte(ack, guardStarted); err != nil {
 		return fmt.Errorf("guard did not confirm child start: %w (see the job log for the guard's reason)", err)

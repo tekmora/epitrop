@@ -56,7 +56,7 @@ func TestStopKillsRecordedScope(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer closeTestHeldLock(t, lock)
-			if err := writeRecord(cfg, pid, "now", oldScope); err != nil {
+			if err := writeTestRecord(cfg, pid, "now", oldScope); err != nil {
 				t.Fatal(err)
 			}
 			target, err := sup.signalTarget(job)
@@ -221,7 +221,7 @@ func TestForceRefusesChangedIdentity(t *testing.T) {
 	}
 	defer closeTestHeldLock(t, lock)
 	cfg := shimConfig{Name: job.Name, RecordPath: sup.recordPath(job.Name)}
-	if err = writeRecord(cfg, sleeper(t, true), "now", oldScope); err != nil {
+	if err = writeTestRecord(cfg, sleeper(t, true), "now", oldScope); err != nil {
 		t.Fatal(err)
 	}
 	target, err := sup.signalTarget(job)

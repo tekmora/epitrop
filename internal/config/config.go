@@ -669,7 +669,7 @@ func insertPath(root map[string]any, parts []string, value any) error {
 }
 
 func validateNames(cfg Config) error {
-	if err := validateJobNamesAndLogPaths(cfg.Jobs); err != nil {
+	if err := validateJobNamesAndLogPaths(cfg.Jobs, cfg.EventLog); err != nil {
 		return err
 	}
 	return validateWatchNames(cfg.Watches)

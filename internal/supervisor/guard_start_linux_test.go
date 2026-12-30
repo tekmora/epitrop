@@ -15,6 +15,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestGuardDeadlineRefusalNamesJobLog(t *testing.T) {
+	var release bytes.Buffer
+	err := releaseGuard(&release, preclosedFile(t))
+	if err == nil || !strings.Contains(err.Error(), "job log") || release.String() != guardRelease {
+		t.Fatalf("release = %q, deadline error = %v, want job log hint", release.String(), err)
+	}
+}
+
 func TestGuardLaunchAttributes(t *testing.T) {
 	for _, tc := range []struct {
 		scoped bool

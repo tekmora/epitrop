@@ -110,21 +110,16 @@ func (s *Supervisor) terminateTarget(ctx context.Context, job config.JobConfig, 
 	if err := signalProcessGroup(target, job.Stop.Signal); err != nil {
 		return s.refusalStands(job, err)
 	}
-	if !s.waitStopped(ctx, job) {
-		if !target.current() {
-			return nil
-		}
-		if err := killProcess(target); err != nil {
-			return s.refusalStands(job, err)
-		}
-		if !s.waitUnlocked(ctx, job, target.Scope != "") {
-			if ctx.Err() == nil && !target.current() {
-				return nil
-			}
-			return fmt.Errorf("supervisor: stop %s: lock stayed held after SIGKILL", job.Name)
-		}
+	if s.waitStopped(ctx, job, target) || !target.current() {
+		return nil
 	}
-	return nil
+	if err := killProcess(target); err != nil {
+		return s.refusalStands(job, err)
+	}
+	if s.waitUnlocked(ctx, job, target) || (ctx.Err() == nil && target.replaced()) {
+		return nil
+	}
+	return fmt.Errorf("supervisor: stop %s: lock stayed held after SIGKILL", job.Name)
 }
 
 // refusalStands is the result of a signal that was refused. A shim that exits releases the

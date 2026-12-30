@@ -121,7 +121,16 @@ func (s *Supervisor) signalTarget(job config.JobConfig) (jobSignalTarget, error)
 
 func (target jobSignalTarget) current() bool {
 	rec, ok := readJobRecord(target.RecordPath)
-	return ok && rec.PID == target.PID && rec.ShimPID == target.ShimPID && rec.StartedAt == target.Since &&
+	return ok && target.matches(rec)
+}
+
+func (target jobSignalTarget) replaced() bool {
+	rec, ok := readJobRecord(target.RecordPath)
+	return ok && !target.matches(rec)
+}
+
+func (target jobSignalTarget) matches(rec jobRecord) bool {
+	return rec.PID == target.PID && rec.ShimPID == target.ShimPID && rec.StartedAt == target.Since &&
 		rec.Scope == target.Scope && rec.ShimStartTicks == target.ShimStartTicks
 }
 

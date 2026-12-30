@@ -1,0 +1,51 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+// SPDX-License-Identifier: EUPL-1.2
+
+package config
+
+import (
+	"fmt"
+	"path/filepath"
+)
+
+// JobRecordPath names the run record published by the job shim.
+func (log EventLogConfig) JobRecordPath(name string) string {
+	return filepath.Join(log.Dir, "jobs", name+".json")
+}
+
+// JobLockPath names the lock held for the lifetime of the job.
+func (log EventLogConfig) JobLockPath(name string) string {
+	return filepath.Join(log.Dir, "jobs", name+".lock")
+}
+
+func validateJobStatePaths(jobs []JobConfig, logs []jobLogRecord, eventLog EventLogConfig) error {
+	for i := 0; i < len(jobs); i++ {
+		name := jobs[i].Name
+		for _, file := range [...]struct{ kind, path string }{
+			{"record", eventLog.JobRecordPath(name)}, {"lock", eventLog.JobLockPath(name)},
+		} {
+			state, err := buildJobLogRecord(file.path)
+			if err != nil {
+				return fmt.Errorf("config: job %q %s: %w", name, file.kind, err)
+			}
+			if j, ok := conflictingJobLog(state, logs); ok {
+				return fmt.Errorf("config: jobs/%d/log_path: job %q log %q or its rotations conflict with job %q %s %q", j, jobs[j].Name, jobs[j].LogPath, name, file.kind, file.path)
+			}
+		}
+	}
+	return nil
+}
+
+func conflictingJobLog(state jobLogRecord, logs []jobLogRecord) (int, bool) {
+	if j, ok := duplicateJobLogOpen(state, logs); ok {
+		return j, true
+	}
+	if j, ok := rotatedLogOwner(state, logs); ok {
+		return j, true
+	}
+	if _, j, ok := rotatedLogViaOwner(state.rotVia, logs); ok {
+		return j, true
+	}
+	_, j, ok := rotatedLogFileOwner(state.openInfo, logs)
+	return j, ok
+}

@@ -79,8 +79,6 @@ func scopedPostKillPolls(job config.JobConfig) int {
 	return maxStatusPolls + scopeCleanupPolls + int((tail+startPollInterval-1)/startPollInterval)
 }
 
-var postKillPause = sleepContext
-
 // waitStopTarget retries the lock while a starting shim publishes its record.
 func (s *Supervisor) waitStopTarget(ctx context.Context, job config.JobConfig) (*heldLock, jobSignalTarget, error) {
 	last := errors.New("job lock is held without a record")
@@ -144,38 +142,30 @@ func (s *Supervisor) isRunning(job config.JobConfig) (bool, error) {
 	return lockHeld(s.lockPath(job.Name))
 }
 
-func (s *Supervisor) waitStopped(ctx context.Context, job config.JobConfig) bool {
-	grace := job.Stop.GraceSeconds
-	if grace < 0 {
-		grace = 0
-	}
-	limit := grace*100 + 1
-	for i := 0; i < limit; i++ {
-		running, err := s.isRunning(job)
-		if err == nil && !running {
-			return true
-		}
-		if grace <= 0 {
-			return false
-		}
-		if !sleepContext(ctx, startPollInterval) {
-			return false
-		}
-	}
-	return false
+var stopPollPause = sleepContext
+
+func (s *Supervisor) waitStopped(ctx context.Context, job config.JobConfig, target jobSignalTarget) bool {
+	grace := max(job.Stop.GraceSeconds, 0)
+	return s.waitForTarget(ctx, job, target, grace*100+1)
 }
 
-func (s *Supervisor) waitUnlocked(ctx context.Context, job config.JobConfig, scoped bool) bool {
+func (s *Supervisor) waitUnlocked(ctx context.Context, job config.JobConfig, target jobSignalTarget) bool {
 	limit := barePostKillPolls
-	if scoped {
+	if target.Scope != "" {
 		limit = scopedPostKillPolls(job)
 	}
+	return s.waitForTarget(ctx, job, target, limit)
+}
+
+// A successor can hold the same lock. Only a readable replacement record
+// ends the wait early. With zero grace, check once without sleeping.
+func (s *Supervisor) waitForTarget(ctx context.Context, job config.JobConfig, target jobSignalTarget, limit int) bool {
 	for i := 0; i < limit; i++ {
 		running, err := s.isRunning(job)
-		if err == nil && !running {
+		if (err == nil && !running) || target.replaced() {
 			return true
 		}
-		if !postKillPause(ctx, startPollInterval) {
+		if limit == 1 || !stopPollPause(ctx, startPollInterval) {
 			return false
 		}
 	}

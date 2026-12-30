@@ -30,12 +30,7 @@ func TestHelperProcessGuard(t *testing.T) {
 	if len(args) == 0 {
 		return
 	}
-	group := "/app.slice/" + oldScope
-	if args[0] == "outside" || args[0] == "wrong-outside" {
-		group = "/app.slice/session-3.scope"
-	}
-	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::" + group + "\n"), nil }
-	guardCgroupRoot = args[1]
+	installGuardCgroup(args[0], args[1])
 	if args[0] == "moved" {
 		runtime.LockOSThread()
 		if unix.Gettid() == os.Getpid() {
@@ -53,6 +48,28 @@ func TestHelperProcessGuard(t *testing.T) {
 		pendingGuardSignal(t, name, args[2:])
 	}
 	os.Exit(RunJobGuard(args[2:]))
+}
+
+func installGuardCgroup(mode, root string) {
+	guardCgroupRoot = root
+	group := "/app.slice/" + oldScope
+	if mode == "outside" || mode == "wrong-outside" {
+		group = "/app.slice/session-3.scope"
+	}
+	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::" + group + "\n"), nil }
+	if mode == "unreadable" || mode == "subgroup" {
+		startGuardChild = func(cmd *exec.Cmd) error {
+			if err := cmd.Start(); err != nil {
+				return err
+			}
+			if mode == "unreadable" {
+				procCgroupReadFile = func(string) ([]byte, error) { return nil, os.ErrPermission }
+			} else {
+				group += "/child"
+			}
+			return nil
+		}
+	}
 }
 
 func pendingGuardSignal(t *testing.T, name string, args []string) {
@@ -244,7 +261,7 @@ func TestHelperGuardParent(t *testing.T) {
   if test "$fd" -ef "$2"; then echo leaked; exit 1; fi
 done
 echo "$$" > "$1"; `
-	if args[1] == "pinned" || args[1] == "moved" {
+	if args[1] != "orphan" {
 		// A regular file cannot kill a cgroup. End the child on either
 		// write so the test can check which file received it.
 		script += boundedLoop(`if test -s "$2.opened" || test -s "$2"; then exit 0; fi;`, testPollInterval, 1500)
@@ -261,7 +278,7 @@ echo "$$" > "$1"; `
 	if !waitUntil(func() bool { return fileSize(args[0]) > 0 }) {
 		t.Fatal("guard child never started")
 	}
-	if args[1] == "pinned" || args[1] == "moved" {
+	if args[1] != "orphan" {
 		control := guardControl(root)
 		if err := os.Rename(control, control+".opened"); err != nil {
 			t.Fatal(err)
@@ -291,7 +308,7 @@ func TestGuardKillsGroupAfterParentDeath(t *testing.T) {
 }
 
 func TestGuardUsesOpenedKillFileAfterParentDeath(t *testing.T) {
-	for _, mode := range []string{"pinned", "moved"} {
+	for _, mode := range []string{"pinned", "moved", "unreadable", "subgroup"} {
 		t.Run(mode, func(t *testing.T) { checkOpenedKillFile(t, mode) })
 	}
 }

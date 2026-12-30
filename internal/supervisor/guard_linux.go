@@ -88,7 +88,7 @@ func guardCommand(scope string, parent int, argv []string, drop, death <-chan os
 	}
 	defer func() { err = errors.Join(err, kill.Close()) }()
 	if os.Getppid() != parent {
-		return 0, endGuardScope(scope, kill)
+		return 0, endGuardScope(kill)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), egressproxy.MaxRelayLife)
 	defer cancel()
@@ -96,10 +96,10 @@ func guardCommand(scope string, parent int, argv []string, drop, death <-chan os
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.Env = guardChildEnv(os.Environ())
 	cmd.SysProcAttr = &unix.SysProcAttr{Pdeathsig: unix.SIGKILL}
-	return launchGuardChild(cmd, scope, parent, drop, death, kill)
+	return launchGuardChild(cmd, parent, drop, death, kill)
 }
 
-func launchGuardChild(cmd *exec.Cmd, scope string, parent int, drop, death <-chan os.Signal, kill *os.File) (int, error) {
+func launchGuardChild(cmd *exec.Cmd, parent int, drop, death <-chan os.Signal, kill *os.File) (int, error) {
 	sig, err := waitGuardRelease(drop, guardReleasePolls)
 	if sig != 0 {
 		return guardSignalExit(sig)
@@ -108,7 +108,7 @@ func launchGuardChild(cmd *exec.Cmd, scope string, parent int, drop, death <-cha
 		return 0, fmt.Errorf("wait for shim: %w", err)
 	}
 	if os.Getppid() != parent {
-		return 0, endGuardScope(scope, kill)
+		return 0, endGuardScope(kill)
 	}
 	if sig = pendingGuardStop(drop); sig != 0 {
 		return guardSignalExit(sig)
@@ -117,30 +117,30 @@ func launchGuardChild(cmd *exec.Cmd, scope string, parent int, drop, death <-cha
 		return 0, fmt.Errorf("start %s: %w", cmd.Args[0], err)
 	}
 	if pendingGuardStop(drop) != 0 {
-		return 0, endGuardScope(scope, kill)
+		return 0, endGuardScope(kill)
 	}
 	if err = acknowledgeGuard(); err != nil {
-		return 0, errors.Join(err, endGuardScope(scope, kill))
+		return 0, errors.Join(err, endGuardScope(kill))
 	}
 	if pendingGuardStop(drop) != 0 {
-		return 0, endGuardScope(scope, kill)
+		return 0, endGuardScope(kill)
 	}
-	return waitGuardChild(cmd, scope, parent, death, kill)
+	return waitGuardChild(cmd, parent, death, kill)
 }
 
-func waitGuardChild(cmd *exec.Cmd, scope string, parent int, death <-chan os.Signal, kill *os.File) (int, error) {
+func waitGuardChild(cmd *exec.Cmd, parent int, death <-chan os.Signal, kill *os.File) (int, error) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	for i := 0; i < maxWaitRetries; i++ {
 		select {
 		case err := <-done:
 			if os.Getppid() != parent {
-				return 0, endGuardScope(scope, kill)
+				return 0, endGuardScope(kill)
 			}
 			return guardExit(cmd, err)
 		case <-death:
 			if os.Getppid() != parent {
-				return 0, endGuardScope(scope, kill)
+				return 0, endGuardScope(kill)
 			}
 		}
 	}
@@ -208,10 +208,8 @@ func killScope(kill *os.File) error {
 	return err
 }
 
-func endGuardScope(scope string, kill *os.File) error {
-	if _, err := guardCgroup(os.Getpid(), scope); err != nil {
-		return err
-	}
+// The descriptor pins the scope checked before launch, even if the guard moves.
+func endGuardScope(kill *os.File) error {
 	err := killScope(kill)
 	if err == nil {
 		return nil

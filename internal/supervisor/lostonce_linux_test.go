@@ -17,7 +17,7 @@ import (
 func plantRunningOnce(t *testing.T, sup *Supervisor, name, since string) eventlog.State {
 	t.Helper()
 	cfg := shimConfig{Name: name, RecordPath: sup.recordPath(name), LogPath: sup.cfg.Jobs[0].LogPath}
-	if err := writeRecord(cfg, 4242, since, ""); err != nil {
+	if err := writeTestRecord(cfg, 4242, since, ""); err != nil {
 		t.Fatal(err)
 	}
 	payload := map[string]any{"state": string(StateRunning), "pid": 4242, "shim_pid": 4241, "since": since, "sandbox": "off"}

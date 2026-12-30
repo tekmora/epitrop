@@ -589,7 +589,7 @@ func TestWaitStoppedBoundaries(t *testing.T) {
 	sup := &Supervisor{cfg: config.Config{EventLog: config.EventLogConfig{Dir: t.TempDir()}}}
 	job := testJob("free", []string{"/bin/true"})
 	job.Stop.GraceSeconds = -1
-	if !sup.waitStopped(testContext(t), job) {
+	if !sup.waitStopped(testContext(t), job, jobSignalTarget{}) {
 		t.Fatal("waitStopped(free negative grace) = false, want true")
 	}
 	lock, err := holdLock(sup.lockPath("held"))
@@ -603,10 +603,10 @@ func TestWaitStoppedBoundaries(t *testing.T) {
 	}()
 	job.Name = "held"
 	job.Stop.GraceSeconds = 0
-	if sup.waitStopped(testContext(t), job) {
+	if sup.waitStopped(testContext(t), job, jobSignalTarget{}) {
 		t.Fatal("waitStopped(held grace zero) = true, want false")
 	}
-	if sup.waitStopped(canceledContext(t), job) {
+	if sup.waitStopped(canceledContext(t), job, jobSignalTarget{}) {
 		t.Fatal("waitStopped(canceled) = true, want false")
 	}
 }
@@ -625,7 +625,7 @@ func TestWaitStoppedZeroGraceReturnsWithoutSleep(t *testing.T) {
 	}()
 	job.Stop.GraceSeconds = 0
 	started := time.Now()
-	if sup.waitStopped(testContext(t), job) {
+	if sup.waitStopped(testContext(t), job, jobSignalTarget{}) {
 		t.Fatal("waitStopped(held zero grace) = true, want false")
 	}
 	if elapsed := time.Since(started); elapsed >= 8*time.Millisecond {
