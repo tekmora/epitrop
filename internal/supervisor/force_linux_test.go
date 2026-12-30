@@ -127,10 +127,7 @@ func checkForceOrder(t *testing.T, phase string) {
 	if phase == "grace" {
 		cfg.StopGraceSeconds = 1
 	}
-	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
-	if err != nil {
-		t.Fatal(err)
-	}
+	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
 	defer closeLogForShim(log)
 	// The stand-in reads cgroup.kill through a FIFO. Only a guard still
 	// alive when the write arrives can acknowledge it before dying by signal.
@@ -144,16 +141,15 @@ test "$$" -gt 1 && kill -KILL "$$"`
 	command := jobCommand{Argv: []string{"/bin/bash", "-c", script, "guard", path}, Scope: oldScope}
 	ctx, cancel := context.WithCancel(testContext(t))
 	defer cancel()
-	out, cmd, _, err := startConfirmedJob(ctx, cfg, command, log, log.lineWriter())
+	out, cmd, _, err := startConfirmedJob(ctx, cfg, command, log)
 	defer func() {
-		if err := cmd.finishScope(io.Discard); err != nil {
+		if err := errors.Join(out.abort(), cmd.finishScope(io.Discard)); err != nil {
 			t.Error(err)
 		}
 	}()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer out.abort()
 	if phase == "failed-start" {
 		cause := errors.New("append failed")
 		if err = killAndCollect(cmd, cause); !errors.Is(err, cause) {

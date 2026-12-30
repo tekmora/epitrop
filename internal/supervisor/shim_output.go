@@ -8,7 +8,34 @@ import (
 	"time"
 )
 
+var shimLogTimeout = 2 * time.Second
+
+type jobLogTimeout struct{ path string }
+
+func (e *jobLogTimeout) Error() string {
+	return fmt.Sprintf("job-shim: timed out waiting for job log %s", e.path)
+}
+
+func (l *rotatingLog) run(op func(*rotatingLog) error) error {
+	done := make(chan error, 1)
+	go func() { done <- op(l) }()
+	return l.wait(done)
+}
+
+// Only the shim waits here. The running job keeps back pressure from the
+// copier. A timed-out operation can still finish, so its result is buffered.
+func (l *rotatingLog) wait(done <-chan error) error {
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(shimLogTimeout):
+		l.blocked.Store(true)
+		return &jobLogTimeout{l.path}
+	}
+}
+
 type jobOutput struct {
+	log     *rotatingLog
 	pipeR   *os.File
 	done    chan error
 	once    sync.Once
@@ -21,6 +48,7 @@ func startJobOutput(log *rotatingLog) (*jobOutput, *os.File, error) {
 		return nil, nil, fmt.Errorf("job-shim: pipe job output: %w", err)
 	}
 	out := &jobOutput{
+		log:   log,
 		pipeR: pipeR,
 		done:  make(chan error, 1),
 	}
@@ -42,38 +70,21 @@ func (o *jobOutput) drain(timeout time.Duration) error {
 		return nil
 	}
 	o.once.Do(func() {
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
 		select {
 		case o.readErr = <-o.done:
 			closeJobPipe(o.pipeR)
-		case <-timer.C:
-			interruptJobPipe(o.pipeR)
-			o.readErr = <-o.done
+		case <-time.After(timeout):
+			// Closing the read end interrupts a pending read, but the
+			// copier may already be inside a log write.
 			closeJobPipe(o.pipeR)
+			o.readErr = o.log.wait(o.done)
 		}
 	})
 	return o.readErr
 }
 
-func (o *jobOutput) abort() {
-	if o == nil {
-		return
-	}
-	o.once.Do(func() {
-		interruptJobPipe(o.pipeR)
-		o.readErr = <-o.done
-		closeJobPipe(o.pipeR)
-	})
-}
-
-func interruptJobPipe(pipeR *os.File) {
-	if err := pipeR.SetReadDeadline(time.Now()); err != nil {
-		if !errors.Is(err, os.ErrNoDeadline) && !errors.Is(err, os.ErrClosed) {
-			fmt.Fprintf(os.Stderr, "Error: set job pipe deadline: %v\n", err)
-		}
-		closeJobPipe(pipeR)
-	}
+func (o *jobOutput) abort() error {
+	return o.drain(0)
 }
 
 func closeJobPipe(pipeR *os.File) {

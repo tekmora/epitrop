@@ -440,7 +440,7 @@ func (s *Supervisor) startNotRecorded(ctx context.Context, name string, gone, au
 	if automatic && shimStoppedBeforeStart(ctx, result) {
 		return fmt.Errorf("%w: %s", ErrStoppedBeforeStart, name)
 	}
-	return fmt.Errorf("supervisor: %s did not start: its shim exited without recording a start; a refused job's log names the reason", name)
+	return fmt.Errorf("supervisor: %s did not start: its shim exited without recording a start; the job log may contain a refusal reason", name)
 }
 
 func shimStoppedBeforeStart(ctx context.Context, result *shimStartResult) bool {

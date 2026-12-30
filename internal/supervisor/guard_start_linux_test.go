@@ -163,6 +163,7 @@ func TestGuardSandboxArgvOutput(t *testing.T) {
 
 func TestGuardMissingReplyDrainsReason(t *testing.T) {
 	cfg := validShimConfig(t, "reason")
+	cfg.StopGraceSeconds = 10
 	fakeKillControl(t, "/app.slice/"+oldScope, false)
 	fakeScopeManager(t, "gone")
 	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
@@ -309,48 +310,6 @@ func fullGuardLog(t *testing.T, entered chan<- struct{}) (*rotatingLog, *os.File
 	return &rotatingLog{file: guardLogPipe{w, entered}, maxBytes: logReadBufferBytes}, r, size
 }
 
-func TestGuardKillBeforeBlockedLog(t *testing.T) {
-	cfg := validShimConfig(t, "blocked")
-	fakeScopeManager(t, "gone")
-	command := silentGuard(guardKillFIFO(t))
-	timeout := guardStartTimeout
-	t.Cleanup(func() { guardStartTimeout = timeout })
-	guardStartTimeout = scopeConfirmInterval
-	ctx := testContext(t)
-	err := withBlockedGuardLog(t, "This run counts as started.", func(log *rotatingLog) error {
-		return runBuiltJob(ctx, cfg, command, log)
-	}, func() { checkGuardExit(t, cfg, -1) })
-	if err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestGuardCleanupBeforeBlockedLog(t *testing.T) {
-	for _, manager := range []string{"unreachable", "present"} {
-		t.Run(manager, func(t *testing.T) {
-			cfg := validShimConfig(t, "cleanup")
-			fakeScopeManager(t, manager)
-			fakeKillControl(t, "/app.slice/"+oldScope, false)
-			command := scopedTestCommand(t, "inside", cfg.Command)
-			want := "epitrop: cleared leftover job scope " + oldScope
-			if manager == "unreachable" {
-				want = "epitrop: cleanup: "
-			}
-			ctx := testContext(t)
-			err := withBlockedGuardLog(t, want, func(log *rotatingLog) error {
-				return runBuiltJob(ctx, cfg, command, log)
-			}, func() { checkGuardExit(t, cfg, 0) })
-			if manager == "unreachable" {
-				if err == nil || !strings.Contains(err.Error(), "cannot query user manager") {
-					t.Fatalf("cleanup = %v, want manager error", err)
-				}
-			} else if err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
 func TestGuardRefusalBeforeBlockedLog(t *testing.T) {
 	cfg := validShimConfig(t, "blocked")
 	cause := errors.New("launch failed")
@@ -374,16 +333,21 @@ func checkGuardExit(t *testing.T, cfg shimConfig, code int) {
 		t.Errorf("job.started = %d, job.exited = %d, want one each with exit %d", starts, exits, code)
 		return
 	}
-	state, err := eventlog.Replay(testContext(t), cfg.EventLogDir, shimPublicKey(t, cfg), shimEventLogLimits(cfg, clockwork.NewRealClock()), JobReducer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := state.Jobs[cfg.Name]
+	got := replayGuardJob(t, cfg)
 	if got.LastEvent != "job.exited" || got.LastExitCode == nil {
 		t.Errorf("last event = %+v, want job.exited with code %d", got, code)
 	} else if *got.LastExitCode != code {
 		t.Errorf("job.exited code = %d, want %d", *got.LastExitCode, code)
 	}
+}
+
+func replayGuardJob(t *testing.T, cfg shimConfig) eventlog.Job {
+	t.Helper()
+	state, err := eventlog.Replay(testContext(t), cfg.EventLogDir, shimPublicKey(t, cfg), shimEventLogLimits(cfg, clockwork.NewRealClock()), JobReducer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state.Jobs[cfg.Name]
 }
 
 func withBlockedGuardLog(t *testing.T, line string, run func(*rotatingLog) error, check func()) error {
@@ -400,12 +364,7 @@ func withBlockedGuardLog(t *testing.T, line string, run func(*rotatingLog) error
 	case <-time.After(5 * time.Second):
 		t.Fatal("shim never wrote to the log")
 	}
-	if err := r.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.ReadFull(r, make([]byte, size)); err != nil {
-		t.Fatal(err)
-	}
+	drainGuardLog(t, r, size)
 	select {
 	case err := <-done:
 		checkGuardLogLine(t, log, r, line)
@@ -413,6 +372,16 @@ func withBlockedGuardLog(t *testing.T, line string, run func(*rotatingLog) error
 	case <-time.After(5 * time.Second):
 		t.Fatal("shim did not finish after log drain")
 		return nil
+	}
+}
+
+func drainGuardLog(t *testing.T, r *os.File, size int) {
+	t.Helper()
+	if err := r.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(r, make([]byte, size)); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"sync"
@@ -168,7 +167,7 @@ func (e noChild) Unwrap() error { return e.error }
 
 // A non-nil output means the caller must record the run, even when a
 // diagnostic or pipe close failed. The caller always owns scope cleanup.
-func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog, diagnostics io.Writer) (*jobOutput, *jobProcess, string, error) {
+func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog) (*jobOutput, *jobProcess, string, error) {
 	// #nosec G204 -- job command comes from validated operator config and is
 	// executed as argv without a shell.
 	cmd := exec.CommandContext(ctx, command.Argv[0], command.Argv[1:]...)
@@ -186,7 +185,7 @@ func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, 
 	if job.scopeConfirmed && !refused {
 		if errors.Is(err, errGuardStartUnknown) {
 			killErr := job.finish(true)
-			_, logErr := fmt.Fprintf(diagnostics, "epitrop: %s. This run counts as started.\n", egressproxy.ErrorLine(err))
+			_, logErr := fmt.Fprintf(log.lineWriter(), "epitrop: %s. This run counts as started.\n", egressproxy.ErrorLine(err))
 			err = errors.Join(killErr, logErr)
 		}
 		return out, job, started, errors.Join(err, closeErr)
@@ -195,7 +194,7 @@ func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, 
 		if cmd.Process != nil {
 			err = errors.Join(job.abortStart(err), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
 		} else {
-			out.abort()
+			err = errors.Join(err, out.abort())
 			err = fmt.Errorf("job-shim: start %s: %w", cfg.Command[0], err)
 		}
 		return nil, job, "", err

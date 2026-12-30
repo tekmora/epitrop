@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tekmora/epitrop/internal/config"
@@ -26,6 +27,8 @@ const (
 // keepFiles+1 files exist after every successful write.
 type rotatingLog struct {
 	mu            sync.Mutex
+	blocked       atomic.Bool
+	closed        bool
 	path          string
 	maxBytes      int
 	keepFiles     int
@@ -44,13 +47,25 @@ func openRotatingLog(path string, rot config.JobLogRotation) (*rotatingLog, erro
 		maxBytes:  rot.MaxBytes,
 		keepFiles: rot.KeepFiles,
 	}
-	if err := l.reopen(); err != nil {
+	if err := l.run(openShimLog); err != nil {
 		return nil, err
 	}
-	if err := pruneStaleBackups(path, rot.KeepFiles); err != nil {
-		return nil, errors.Join(err, l.Close())
-	}
 	return l, nil
+}
+
+var openShimLog = (*rotatingLog).open
+
+func (l *rotatingLog) open() error {
+	if err := l.reopen(); err != nil {
+		return err
+	}
+	if l.blocked.Load() {
+		return l.closeFile()
+	}
+	if err := pruneStaleBackups(l.path, l.keepFiles); err != nil {
+		return errors.Join(err, l.closeFile())
+	}
+	return nil
 }
 
 func pruneStaleBackups(path string, keepFiles int) error {
@@ -96,8 +111,13 @@ func (l *rotatingLog) reopen() error {
 }
 
 func (l *rotatingLog) Close() error {
+	return l.run((*rotatingLog).closeFile)
+}
+
+func (l *rotatingLog) closeFile() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.closed = true
 	if l.file == nil {
 		return nil
 	}
@@ -126,6 +146,10 @@ func (l *rotatingLog) writeLine(line []byte) error {
 }
 
 func (l *rotatingLog) writeLineLocked(line []byte) error {
+	// A copier left behind at shutdown must not reopen the file.
+	if l.closed {
+		return os.ErrClosed
+	}
 	if len(line) <= l.maxBytes {
 		return l.writePieceLocked(line)
 	}
@@ -245,31 +269,38 @@ func (l *rotatingLog) lineWriter() io.Writer {
 }
 
 func (w rotatingLineWriter) Write(p []byte) (int, error) {
+	if w.log.blocked.Load() {
+		return 0, &jobLogTimeout{w.log.path}
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	w.log.mu.Lock()
-	defer w.log.mu.Unlock()
-	rest := p
-	limit := len(p)
-	for step := 0; step < limit && len(rest) > 0; step++ {
-		nl := bytes.IndexByte(rest, '\n')
-		if nl >= 0 {
-			if err := w.log.writeLineLocked(rest[:nl+1]); err != nil {
-				return 0, err
-			}
-			rest = rest[nl+1:]
-			continue
-		}
-		line := make([]byte, len(rest)+1)
-		copy(line, rest)
-		line[len(rest)] = '\n'
-		if err := w.log.writeLineLocked(line); err != nil {
-			return 0, err
-		}
-		rest = nil
+	// The caller may reuse p as soon as the wait expires.
+	line := bytes.Clone(p)
+	if err := w.log.run(func(l *rotatingLog) error { return l.writeLines(line) }); err != nil {
+		return 0, err
 	}
 	return len(p), nil
+}
+
+func (l *rotatingLog) writeLines(rest []byte) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.blocked.Load() {
+		return &jobLogTimeout{l.path}
+	}
+	limit := len(rest)
+	for step := 0; step < limit && len(rest) > 0; step++ {
+		nl := bytes.IndexByte(rest, '\n')
+		if nl < 0 {
+			return l.writeLineLocked(append(rest, '\n'))
+		}
+		if err := l.writeLineLocked(rest[:nl+1]); err != nil {
+			return err
+		}
+		rest = rest[nl+1:]
+	}
+	return nil
 }
 
 // lineSplitter buffers partial job lines up to cap bytes (max_bytes) and forwards whole

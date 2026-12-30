@@ -347,16 +347,23 @@ func exitBeforeGroupKill(t *testing.T) jobCommand {
 
 func TestGuardFlushAfterFailedRefusal(t *testing.T) {
 	cfg := validShimConfig(t, "failed-refusal")
-	cfg.EventLogLockTimeoutSeconds = -1
-	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
-	if err != nil {
+	events := filepath.Join(cfg.EventLogDir, "events")
+	// Open succeeds. Append takes the lock, then fails reading the head.
+	if err := os.MkdirAll(filepath.Join(events, "HEAD.json"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	log := &rotatingLog{file: full, maxBytes: logReadBufferBytes}
-	defer closeLogForShim(log)
+	lock := filepath.Join(events, ".lock")
+	assertPathMissing(t, lock)
 	command := jobCommand{Argv: []string{filepath.Join(t.TempDir(), "missing")}}
-	err = runBuiltJob(testContext(t), cfg, command, log)
-	if !errors.Is(err, os.ErrNotExist) || !errors.Is(err, unix.ENOSPC) || !strings.Contains(err.Error(), "lock timeout must be non-negative") {
-		t.Fatalf("want launch, refusal append and diagnostic write errors, got %v", err)
+	ctx := testContext(t)
+	err := withBlockedGuardLog(t, "failed-refusal refused:", func(log *rotatingLog) error {
+		return runBuiltJob(ctx, cfg, command, log)
+	}, func() {
+		if _, err := os.Stat(lock); err != nil {
+			t.Errorf("no append attempt before refusal line: %v", err)
+		}
+	})
+	if !errors.Is(err, os.ErrNotExist) || !errors.Is(err, unix.EISDIR) || !strings.Contains(err.Error(), "record refusal") {
+		t.Fatalf("want launch and refusal append errors, got %v", err)
 	}
 }

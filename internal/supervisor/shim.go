@@ -1,7 +1,6 @@
 package supervisor
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -231,20 +230,13 @@ func runShim(cfg shimConfig) error {
 	return runBuiltJob(runCtx, cfg, command, rotLog)
 }
 
-func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rotLog *rotatingLog) (result error) {
-	// Keep the few launch and cleanup lines off the job log until the
-	// event append has finished, even when it fails.
-	var diagnostics bytes.Buffer
-	defer func() {
-		if _, err := diagnostics.WriteTo(rotLog.lineWriter()); err != nil {
-			result = errors.Join(result, err)
-		}
-	}()
-	out, cmd, started, startErr := startConfirmedJob(runCtx, cfg, command, rotLog, &diagnostics)
-	finishScope := func() error { return cmd.finishScope(&diagnostics) }
+func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rotLog *rotatingLog) error {
+	epitropLog := rotLog.lineWriter()
+	out, cmd, started, startErr := startConfirmedJob(runCtx, cfg, command, rotLog)
+	finishScope := func() error { return cmd.finishScope(epitropLog) }
 	if out == nil {
 		cleanupErr := finishScope()
-		return errors.Join(refuseJob(cfg, &diagnostics, startErr), cleanupErr)
+		return errors.Join(refuseJob(cfg, epitropLog, startErr), cleanupErr)
 	}
 	writer, err := shimWriter(cfg)
 	if err == nil {
@@ -464,9 +456,8 @@ func exitCode(err error) int {
 // maxRefusalReasonBytes bounds the reason a job.refused event carries.
 const maxRefusalReasonBytes = 2048
 
-// refuseJob records why the shim did not start a job, or killed it before recording a start:
-// a line in the job's log, where its own output is read, and a job.refused event, which a
-// caller can act on without reading a log. The shim's stderr is not kept.
+// Record the refusal before attempting the log line. The caller needs
+// the reason even when the job log is blocked and shim stderr is discarded.
 func refuseJob(cfg shimConfig, logFile io.Writer, cause error) error {
 	err := fmt.Errorf("job-shim: %s refused: %w", cfg.Name, cause)
 	appendErr := appendRefused(cfg, cause)
