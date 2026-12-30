@@ -198,7 +198,8 @@ func runShim(cfg shimConfig) error {
 	if err = checkShimNotStopped(cfg); err != nil {
 		return err
 	}
-	rotLog, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
+	stateDir, _ := splitLogPath(cfg.RecordPath)
+	rotLog, err := openJobLog(cfg.LogPath, stateDir, cfg.LogRotation)
 	if err != nil {
 		return err
 	}
@@ -336,9 +337,6 @@ func latestEnd(cfg shimConfig, now time.Time) time.Time {
 }
 
 func openAppendLog(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-		return nil, fmt.Errorf("job-shim: mkdir log dir %s: %w", filepath.Dir(path), err)
-	}
 	// #nosec G304 -- log path comes from validated operator config for this job.
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {

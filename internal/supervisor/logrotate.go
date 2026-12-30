@@ -27,6 +27,7 @@ const (
 type rotatingLog struct {
 	mu            sync.Mutex
 	path          string
+	stateDir      string
 	maxBytes      int
 	keepFiles     int
 	file          io.WriteCloser
@@ -34,13 +35,14 @@ type rotatingLog struct {
 	oldestPending bool
 }
 
-func openRotatingLog(path string, rot config.JobLogRotation) (*rotatingLog, error) {
+func openJobLog(path, stateDir string, rot config.JobLogRotation) (*rotatingLog, error) {
 	rot = config.NormalizeLogRotation(rot)
 	if rot.MaxBytes < 1 || rot.KeepFiles < 1 {
 		return nil, fmt.Errorf("job-shim: invalid log rotation bounds %d/%d", rot.MaxBytes, rot.KeepFiles)
 	}
 	l := &rotatingLog{
 		path:      path,
+		stateDir:  stateDir,
 		maxBytes:  rot.MaxBytes,
 		keepFiles: rot.KeepFiles,
 	}
@@ -81,14 +83,17 @@ func removeRegularIfExists(path string) error {
 }
 
 func (l *rotatingLog) reopen() error {
-	f, err := openAppendLog(l.path)
+	f, err := l.openLogFile()
 	if err != nil {
-		return err
+		return fmt.Errorf("job-shim: log_path %s: %w", l.path, err)
 	}
 	info, err := f.Stat()
 	if err != nil {
 		closeErr := f.Close()
 		return errors.Join(fmt.Errorf("job-shim: stat log %s: %w", l.path, err), closeErr)
+	}
+	if err := l.checkLogFile(info); err != nil {
+		return errors.Join(fmt.Errorf("job-shim: log_path %s: %w", l.path, err), f.Close())
 	}
 	l.file = f
 	l.size = info.Size()
