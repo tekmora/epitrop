@@ -88,6 +88,7 @@ type jobSignalTarget struct {
 	Name       string
 	PID        int
 	ShimPID    int
+	Since      string
 	RecordPath string
 	LockPath   string
 	Scope      string

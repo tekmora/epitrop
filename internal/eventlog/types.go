@@ -18,7 +18,9 @@ const (
 	CheckpointCommand = "epitrop event-log checkpoint"
 	MaxRecordBytes    = 64 * 1024
 
-	defaultLockTimeout = 5 * time.Second
+	// DefaultLockTimeout applies when Limits.LockTimeout is zero.
+	DefaultLockTimeout = 5 * time.Second
+	defaultLockTimeout = DefaultLockTimeout
 	defaultReplayCap   = 100000
 	zeroHash           = "0000000000000000000000000000000000000000000000000000000000000000"
 )

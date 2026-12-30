@@ -24,9 +24,10 @@ func RunJobGuard([]string) int {
 }
 
 func clearPreviousScope(string, io.Writer) error { return platformSupported() }
-func finishJobScope(string, io.Writer) error     { return platformSupported() }
+func (*jobProcess) finishScope(io.Writer) error  { return platformSupported() }
 
 func startScopedJob(*exec.Cmd, func() error) error    { return platformSupported() }
 func clearStoppedScope(context.Context, string) error { return nil }
 
-func forceJob(pid int, scope string) error { return killStartedProcessGroup(pid) }
+func openScopeKill(int, string) (*os.File, error) { return nil, platformSupported() }
+func killScope(*os.File) error                    { return platformSupported() }

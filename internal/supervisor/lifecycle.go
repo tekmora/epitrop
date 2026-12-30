@@ -103,43 +103,28 @@ func (s *Supervisor) recordStopped(ctx context.Context, name string, lock *heldL
 	return errors.Join(err, lock.Close())
 }
 
-// terminate ends a running job: its stop signal to the process group, its grace period,
-// then a kill of the group. It records nothing; the shim records the exit.
-func (s *Supervisor) terminate(ctx context.Context, job config.JobConfig) error {
-	target, err := s.signalTarget(job)
-	if err != nil {
-		return err
-	}
-	return s.terminateTarget(ctx, job, target)
-}
-
 func (s *Supervisor) terminateTarget(ctx context.Context, job config.JobConfig, target jobSignalTarget) error {
+	if !target.current() {
+		return nil
+	}
 	if err := signalProcessGroup(target, job.Stop.Signal); err != nil {
 		return s.refusalStands(job, err)
 	}
 	if !s.waitStopped(ctx, job) {
-		if s.stopTargetReplaced(job, target) {
+		if !target.current() {
 			return nil
 		}
 		if err := killProcess(target); err != nil {
 			return s.refusalStands(job, err)
 		}
 		if !s.waitUnlocked(ctx, job, target.Scope != "") {
-			if ctx.Err() == nil && s.stopTargetReplaced(job, target) {
+			if ctx.Err() == nil && !target.current() {
 				return nil
 			}
 			return fmt.Errorf("supervisor: stop %s: lock stayed held after SIGKILL", job.Name)
 		}
 	}
 	return nil
-}
-
-func (s *Supervisor) stopTargetReplaced(job config.JobConfig, target jobSignalTarget) bool {
-	current, err := s.signalTarget(job)
-	if err != nil || (current.PID == target.PID && current.ShimPID == target.ShimPID) {
-		return false
-	}
-	return validateSignalTarget(current) == nil
 }
 
 // refusalStands is the result of a signal that was refused. A shim that exits releases the
@@ -160,34 +145,21 @@ func (s *Supervisor) refusalStands(job config.JobConfig, refusal error) error {
 // reports whether it did. No job.stopped is recorded: the shim records the exit, and the
 // job's restart policy decides on the next reconcile.
 func (s *Supervisor) endIfStale(ctx context.Context, job config.JobConfig, st eventlog.Job) (bool, error) {
-	status := s.statusFor(job, st)
+	status, target := s.statusAndTarget(job, st)
 	if status.State != StateRunning || !status.Stale {
 		return false, nil
 	}
 	payload := map[string]any{"pid": status.PID, "shim_pid": status.ShimPID, "last_beat": status.LastBeat, "max_age_seconds": job.Heartbeat.MaxAgeSeconds}
-	if err := s.appendJobEvent(ctx, "job.stale", job.Name, payload); err != nil {
+	appended, err := s.appendJobEventIf(ctx, "job.stale", job.Name, payload, func(curr eventlog.Job) bool {
+		return curr.State == string(StateRunning) && sameShimStart(curr, status) && target.current() && validateSignalShim(target) == nil
+	})
+	if err != nil || !appended {
 		return false, err
 	}
-	return true, s.terminate(ctx, job)
+	return true, s.terminateTarget(ctx, job, target)
 }
 
 var errSignalRefused = errors.New("signal target refused")
-
-func (s *Supervisor) signalTarget(job config.JobConfig) (jobSignalTarget, error) {
-	recordPath := s.recordPath(job.Name)
-	rec, ok := readJobRecord(recordPath)
-	if !ok {
-		return jobSignalTarget{}, fmt.Errorf("supervisor: record %s: missing or invalid", recordPath)
-	}
-	return jobSignalTarget{
-		Name:       job.Name,
-		PID:        rec.PID,
-		ShimPID:    rec.ShimPID,
-		RecordPath: recordPath,
-		LockPath:   s.lockPath(job.Name),
-		Scope:      rec.Scope,
-	}, nil
-}
 
 // Supervise reconciles every poll interval until ctx ends, and on every return marks the
 // jobs it leaves recorded running (see markSupervisorStopped). A marker that cannot be
@@ -413,10 +385,10 @@ func (s *Supervisor) waitStarted(ctx context.Context, name string, before eventl
 	return s.waitStartedFor(ctx, name, before, shimPID, automatic, nil)
 }
 
-func startWaitPolls(automatic bool) int {
+func startWaitPolls(automatic bool, lockSeconds int) int {
 	polls := maxStartPolls + scopeCleanupPolls + int((guardStartTimeout+startPollInterval-1)/startPollInterval)
 	if automatic {
-		polls += shimLockPolls + int((shimReplayTimeout+startPollInterval-1)/startPollInterval)
+		polls += shimLockPolls(lockSeconds) + int((shimReplayTimeout+startPollInterval-1)/startPollInterval)
 	}
 	return polls
 }
@@ -427,7 +399,8 @@ var startWaitPollLimit = startWaitPolls
 func (s *Supervisor) waitStartedFor(ctx context.Context, name string, before eventlog.Job, shimPID int, automatic bool, result *shimStartResult) error {
 	var lastErr error
 	shimGone := false
-	for i := 0; i < startWaitPollLimit(automatic); i++ {
+	limit := startWaitPollLimit(automatic, s.cfg.EventLog.LockTimeoutSeconds)
+	for i := 0; i < limit; i++ {
 		state, err := s.replayState(ctx)
 		if err == nil {
 			if settled, startErr := s.settleStart(name, state.Jobs[name], before, shimPID, shimGone); settled {

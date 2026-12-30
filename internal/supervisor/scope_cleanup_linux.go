@@ -86,11 +86,20 @@ func checkLegacyPID(pid int) error {
 
 // The shim's stderr is discarded. Keep a cleanup failure in the job log as
 // well as returning it, and leave the record for the next start to check.
-func finishJobScope(scope string, log io.Writer) error {
-	if scope == "" {
+func (job *jobProcess) finishScope(log io.Writer) error {
+	if job.scope == "" {
 		return nil
 	}
-	err := clearJobScope(scope, log)
+	cleared, err := removeJobScope(context.Background(), job.scope)
+	if job.kill != nil {
+		if err != nil && !job.scopeKilled {
+			err = errors.Join(err, killScope(job.kill))
+		}
+		err = errors.Join(err, job.kill.Close())
+	}
+	if cleared {
+		err = errors.Join(err, logScopeRemoval(log, job.scope))
+	}
 	if err == nil {
 		return nil
 	}
@@ -103,12 +112,22 @@ func clearJobScope(scope string, log io.Writer) error {
 }
 
 func clearJobScopeWithin(parent context.Context, scope string, log io.Writer) error {
+	cleared, err := removeJobScope(parent, scope)
+	if cleared {
+		return logScopeRemoval(log, scope)
+	}
+	return err
+}
+
+// Report a manager kill separately from a logging failure. Once absence
+// is confirmed, a failed diagnostic must never trigger cgroup.kill.
+func removeJobScope(parent context.Context, scope string) (bool, error) {
 	if err := validateScopeName(scope); err != nil {
-		return err
+		return false, err
 	}
 	ctl, err := resolveExecutable("systemctl")
 	if err != nil {
-		return fmt.Errorf("scope %s: systemctl: %w", scope, err)
+		return false, fmt.Errorf("scope %s: systemctl: %w", scope, err)
 	}
 	ctx, cancel := context.WithTimeout(parent, scopeCleanupTimeout)
 	defer cancel()
@@ -117,19 +136,23 @@ func clearJobScopeWithin(parent context.Context, scope string, log io.Writer) er
 	grace, stop := context.WithTimeout(ctx, scopeCollectGrace)
 	defer stop()
 	if err = waitScopeGone(grace, ctl, scope); !errors.Is(err, context.DeadlineExceeded) {
-		return err
+		return false, err
 	}
 	present, err := scopePresent(ctx, ctl, scope)
 	if err != nil || !present {
-		return err
+		return false, err
 	}
 	// A concurrent guard may empty the scope between the query and the kill.
 	// Only a second successful query can establish that a failed kill was benign.
 	_, killErr := scopeControl(ctx, ctl, "kill", "--signal=KILL", scope)
 	if err = waitScopeGone(ctx, ctl, scope); err != nil {
-		return errors.Join(err, killErr)
+		return false, errors.Join(err, killErr)
 	}
-	_, err = fmt.Fprintf(log, "epitrop: cleared leftover job scope %s\n", scope)
+	return true, nil
+}
+
+func logScopeRemoval(log io.Writer, scope string) error {
+	_, err := fmt.Fprintf(log, "epitrop: cleared leftover job scope %s\n", scope)
 	return err
 }
 

@@ -169,9 +169,7 @@ func checkShimCleansScope(t *testing.T, mode string, refuse bool, lines int) {
 	if refuse {
 		group = "/outside"
 	}
-	original := procCgroupReadFile
-	t.Cleanup(func() { procCgroupReadFile = original })
-	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::" + group + "\n"), nil }
+	control := fakeKillControl(t, group, false)
 	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
 	if err != nil {
 		t.Fatal(err)
@@ -181,6 +179,9 @@ func checkShimCleansScope(t *testing.T, mode string, refuse bool, lines int) {
 	err = runBuiltJob(testContext(t), cfg, command, log)
 	if (err != nil) != refuse || (refuse && !strings.Contains(err.Error(), "refused")) {
 		t.Fatalf("runBuiltJob = %v, want refused=%t", err, refuse)
+	}
+	if !fileHas(t, control, "") {
+		t.Error("scope kill written after manager confirmed absence")
 	}
 	checkScopeCleanup(t, dir, string(mustReadLogFile(t, cfg.LogPath)), lines)
 	if rec, ok := readJobRecord(cfg.RecordPath); !ok || rec.Scope != oldScope {
@@ -255,22 +256,41 @@ func TestCleanupFailurePreservesExitCode(t *testing.T) {
 	sup := testSupervisor(t, testJob(cfg.Name, cfg.Command))
 	cfg.EventLogDir, cfg.SigningKey = sup.cfg.EventLog.Dir, sup.cfg.EventLog.SigningKeyPath
 	fakeScopeManager(t, "unreachable")
-	original := procCgroupReadFile
-	t.Cleanup(func() { procCgroupReadFile = original })
-	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::/app.slice/" + oldScope + "\n"), nil }
+	control := fakeKillControl(t, "/app.slice/"+oldScope, false)
 	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer closeLogForShim(log)
-	command := scopedTestCommand(t, "inside", []string{"/bin/sh", "-c", "exit 7"})
+	// Replace the control after launch. Only the pinned descriptor may
+	// receive a write once the guard is gone.
+	const script = `for fd in /proc/self/fd/*; do
+  if test "$fd" -ef "$1"; then exit 8; fi
+done
+mv "$1" "$1.opened" && : > "$1" || exit 9
+exit 7`
+	command := scopedTestCommand(t, "inside", []string{"/bin/sh", "-c", script, "child", control})
 	err = runBuiltJob(testContext(t), cfg, command, log)
 	if err == nil || !strings.Contains(err.Error(), "cannot query user manager") {
 		t.Fatalf("cleanup = %v, want manager error", err)
 	}
+	checkPinnedControl(t, control, cfg.RecordPath)
 	got := eventlogJob(t, sup, cfg.Name)
 	if got.LastEvent != "job.exited" || got.LastExitCode == nil || *got.LastExitCode != 7 {
 		t.Fatalf("last event %q, want job.exited with code 7", got.LastEvent)
+	}
+}
+
+func checkPinnedControl(t *testing.T, control, record string) {
+	t.Helper()
+	if !fileHas(t, control+".opened", "1") || !fileHas(t, control, "") {
+		t.Error("manager unavailable: want one write to the original scope control")
+	}
+	if open, err := processHasOpenPath(os.Getpid(), control+".opened"); err != nil || open {
+		t.Errorf("scope control still open = %t, err = %v", open, err)
+	}
+	if rec, ok := readJobRecord(record); !ok || rec.Scope != oldScope {
+		t.Errorf("cleanup lost scope record: %+v", rec)
 	}
 }
 
@@ -297,7 +317,7 @@ func TestHelperSlowScopeShim(t *testing.T) {
 	defer closeLogForShim(log)
 	withToolLookPath(t, "systemctl", filepath.Join(filepath.Dir(cfg.LogPath), "systemctl"))
 	scopeCollectGrace = 1500 * time.Millisecond
-	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::/app.slice/" + oldScope + "\n"), nil }
+	fakeKillControl(t, "/app.slice/"+oldScope, false)
 	if err = runBuiltJob(testContext(t), cfg, scopedTestCommand(t, "inside", cfg.Command), log); err != nil {
 		t.Fatal(err)
 	}

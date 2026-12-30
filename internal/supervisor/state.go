@@ -268,21 +268,8 @@ func reduceJobTriggered(st eventlog.State, rec eventlog.Record) (eventlog.State,
 }
 
 func (s *Supervisor) statusFor(job config.JobConfig, replayed eventlog.Job) JobStatus {
-	rec, hasRecord := readJobRecord(s.recordPath(job.Name))
-	running := false
-	if hasRecord {
-		held, err := lockHeld(s.lockPath(job.Name))
-		running = err == nil && held
-	}
-	if running {
-		status := JobStatus{Name: job.Name, State: StateRunning, PID: rec.PID, ShimPID: rec.ShimPID, Since: rec.StartedAt, Restarts: replayed.Restarts, Sandbox: runningSandbox(rec, replayed)}
-		s.checkHeartbeat(job, rec, &status)
-		return status
-	}
-	if replayed.State == string(StateStopped) {
-		return JobStatus{Name: job.Name, State: StateStopped, Restarts: replayed.Restarts, Sandbox: sandboxStatus(job.Sandbox)}
-	}
-	return JobStatus{Name: job.Name, State: StateDead, Restarts: replayed.Restarts, Sandbox: sandboxStatus(job.Sandbox)}
+	status, _ := s.statusAndTarget(job, replayed)
+	return status
 }
 
 // checkHeartbeat sets LastBeat and Stale of a running job that has a heartbeat. The last
@@ -420,9 +407,7 @@ func (s *Supervisor) reconcileMarkedJob(ctx context.Context, job config.JobConfi
 }
 
 // recordInterruptedIfUnlocked records the interruption of a marked job that statusFor did
-// not find running. statusFor needs a readable record before it probes the lock, so a held
-// lock behind an unreadable record reads as dead; the lock alone decides here, and a held
-// lock defers the interruption to a later pass.
+// not find running. Recheck the lock before committing the interruption.
 func (s *Supervisor) recordInterruptedIfUnlocked(ctx context.Context, job config.JobConfig, st eventlog.Job) error {
 	held, err := lockHeld(s.lockPath(job.Name))
 	if err != nil {
@@ -459,22 +444,24 @@ func (s *Supervisor) adoptIfFreshStart(ctx context.Context, job config.JobConfig
 	// pid namespace): its adoption clears the marker, so a later end is not read as a
 	// supervisor stop.
 	markedRunning := st.State == string(StateRunning) && st.SupervisorStopped
-	if markedRunning && !s.markedShimMatches(st, status) {
-		return nil
-	}
-	if !markedRunning && (st.LastEvent != "job.started" || !sameShimStart(st, status)) {
+	if markedRunning {
+		if !s.markedShimMatches(st, status) {
+			return nil
+		}
+	} else if st.LastEvent != "job.started" || !sameShimStart(st, status) {
 		return nil
 	}
 	payload := map[string]any{"state": string(StateRunning), "pid": status.PID, "shim_pid": status.ShimPID, "since": status.Since, "sandbox": status.Sandbox}
 	_, err := s.appendJobEventIf(ctx, "job.adopted", job.Name, payload, func(curr eventlog.Job) bool {
-		return curr.LastEvent == st.LastEvent && curr.State == st.State && sameShimStart(curr, status) && curr.SupervisorStopped == st.SupervisorStopped
+		return curr.LastEvent == st.LastEvent && curr.State == st.State && sameShimStart(curr, status) && curr.SupervisorStopped == st.SupervisorStopped &&
+			s.sameLiveStart(job, status)
 	})
 	return err
 }
 
 // A published record can precede the guard acknowledgment and job.started.
 func sameShimStart(st eventlog.Job, status JobStatus) bool {
-	return status.Since == st.Since && status.ShimPID == st.ShimPID
+	return status.ShimPID > 1 && status.Since == st.Since && status.ShimPID == st.ShimPID
 }
 
 func (s *Supervisor) markedShimMatches(st eventlog.Job, status JobStatus) bool {

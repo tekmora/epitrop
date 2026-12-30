@@ -62,7 +62,15 @@ const (
 )
 
 const barePostKillPolls = maxStatusPolls + scopeCleanupPolls
-const shimLockPolls = maxStatusPolls + scopeCleanupPolls
+
+// A stop can hold the job lock through scope cleanup and the event-log lock wait.
+func shimLockPolls(seconds int) int {
+	wait := time.Duration(seconds) * time.Second
+	if seconds == 0 {
+		wait = eventlog.DefaultLockTimeout
+	}
+	return maxStatusPolls + scopeCleanupPolls + int(wait/startPollInterval)
+}
 
 // Keep the existing lock margin for synchronous hosts removal and file
 // closes. The shim drains output and appends the exit before proxy shutdown.

@@ -6,9 +6,12 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -115,6 +118,7 @@ func guardKillFIFO(t *testing.T) string {
 
 func checkForceOrder(t *testing.T, phase string) {
 	t.Helper()
+	fakeScopeManager(t, "gone")
 	path := guardKillFIFO(t)
 	cfg := validShimConfig(t, "forced")
 	cfg.StopSignal = "TERM"
@@ -139,6 +143,11 @@ test "$$" -gt 1 && kill -KILL "$$"`
 	ctx, cancel := context.WithCancel(testContext(t))
 	defer cancel()
 	out, cmd, _, err := startConfirmedJob(ctx, cfg, command, log)
+	defer func() {
+		if err := cmd.finishScope(io.Discard); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,6 +159,9 @@ test "$$" -gt 1 && kill -KILL "$$"`
 		}
 	} else {
 		cancel()
+		if err = cmd.waitUncollected(ctx); err != nil {
+			t.Error(err)
+		}
 		if err = cmd.Wait(); exitCode(err) != -1 {
 			t.Errorf("guard status = %v, want a signal", err)
 		}
@@ -157,4 +169,72 @@ test "$$" -gt 1 && kill -KILL "$$"`
 	if !fileHas(t, path+".seen", "1") {
 		t.Fatalf("%s: guard died before scope kill", phase)
 	}
+}
+
+// A real job can join the shim's group. Its own timer bounds the negative
+// case where the shim never reaches the child after the group refusal.
+func TestForceChildOutsideGroup(t *testing.T) {
+	if args := argsAfterDash(os.Args); len(args) == 1 && args[0] == "join-parent" {
+		runMovedChild(t)
+		return
+	}
+	for _, grace := range []int{0, 1} {
+		t.Run(strconv.Itoa(grace), func(t *testing.T) {
+			job := testJob("moved", []string{os.Args[0], "-test.run=^TestForceChildOutsideGroup$", "--", "join-parent"})
+			job.LogPath = filepath.Join(t.TempDir(), "moved.log")
+			job.MaxRuntimeSeconds, job.Stop.GraceSeconds = 1, grace
+			sup := testSupervisor(t, job)
+			if err := sup.Start(testContext(t), job.Name); err != nil {
+				t.Fatal(err)
+			}
+			exit := waitForExited(t, sup, job.Name)
+			if !jobLogHasLines(job.LogPath, "moved") || exit.LastReason != "deadline" || exit.LastExitCode == nil || *exit.LastExitCode != -1 {
+				t.Fatalf("moved child: want deadline kill, got %+v", exit)
+			}
+			waitForUnlock(t, sup, job)
+		})
+	}
+}
+
+func runMovedChild(t *testing.T) {
+	group, err := unix.Getpgid(os.Getppid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = unix.Setpgid(0, group); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stdout.WriteString("moved\n"); err != nil {
+		t.Fatal(err)
+	}
+	<-time.After(6 * time.Second)
+}
+
+func TestForceRefusesChangedIdentity(t *testing.T) {
+	fakeScopeManager(t, "gone")
+	job := testJob("daemon", longJobCommand(t))
+	sup := testSupervisor(t, job)
+	lock, err := holdLock(sup.lockPath(job.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestHeldLock(t, lock)
+	cfg := shimConfig{Name: job.Name, RecordPath: sup.recordPath(job.Name)}
+	if err = writeRecord(cfg, sleeper(t, true), "now", oldScope); err != nil {
+		t.Fatal(err)
+	}
+	target, err := sup.signalTarget(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withProcCmdline(t, []string{"__job-shim", "--name", job.Name, "--record", target.RecordPath, "--lock", target.LockPath})
+	signals := withRecordingSignaller(t)
+	read := procCgroupReadFile
+	t.Cleanup(func() { procCgroupReadFile = read })
+	procCgroupReadFile = func(string) ([]byte, error) {
+		withProcStatusBody(t, "PPid:\t1\n")
+		return []byte("0::/different.scope\n"), nil
+	}
+	err = killProcess(target)
+	assertRefusedWithoutSignal(t, err, "does not match shim_pid", signals)
 }

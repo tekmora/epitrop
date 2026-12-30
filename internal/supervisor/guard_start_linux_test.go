@@ -8,6 +8,7 @@ package supervisor
 import (
 	"bytes"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -98,7 +99,7 @@ func TestGuardPublication(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			cfg := validShimConfig(t, "publication")
 			fakeScopeManager(t, "gone")
-			fakeKillControl(t, "/app.slice/"+oldScope, true)
+			fakeKillControl(t, "/app.slice/"+oldScope, false)
 			log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
 			if err != nil {
 				t.Fatal(err)
@@ -141,5 +142,35 @@ func TestGuardSandboxArgvOutput(t *testing.T) {
 	out, err := runSandboxArgv(t, command)
 	if err != nil || string(out) != "out\nerr\n" {
 		t.Fatalf("guarded argv = %q, %v, want both streams without handshake", out, err)
+	}
+}
+
+func TestGuardRefusalDrainsReason(t *testing.T) {
+	cfg := validShimConfig(t, "reason")
+	fakeKillControl(t, "/app.slice/"+oldScope, false)
+	fakeScopeManager(t, "gone")
+	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLogForShim(log)
+	// Queue short log lines ahead of the diagnostic so the reader still
+	// has buffered work when the guard closes stdout without acknowledging.
+	backlog := filepath.Join(t.TempDir(), "backlog")
+	writeRT03File(t, backlog, strings.Repeat("x\n", logReadBufferBytes))
+	const script = `read -r -n 1 release || exit 2
+cat "$1" >&2 || exit 3
+echo "guard refused" >&2
+exit 125`
+	command := jobCommand{Argv: []string{"/bin/bash", "-c", script, "guard", backlog}, Scope: oldScope}
+	const runs = 50
+	for i := 0; i < runs; i++ {
+		err = runBuiltJob(testContext(t), cfg, command, log)
+		if err == nil || !strings.Contains(err.Error(), "guard did not confirm") {
+			t.Fatalf("run %d: refusal = %v", i, err)
+		}
+	}
+	if got := bytes.Count(mustReadLogFile(t, cfg.LogPath), []byte("guard refused\n")); got != runs {
+		t.Fatalf("guard diagnostics = %d, want %d", got, runs)
 	}
 }

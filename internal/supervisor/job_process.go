@@ -6,6 +6,7 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
@@ -15,10 +16,12 @@ import (
 // pins the process group. WaitDelay would kill the guard alone.
 type jobProcess struct {
 	*exec.Cmd
-	scope   string
-	mu      sync.Mutex
-	done    chan struct{}
-	killErr error
+	scope       string
+	kill        *os.File
+	scopeKilled bool
+	mu          sync.Mutex
+	done        chan struct{}
+	killErr     error
 }
 
 func watchJob(cmd *exec.Cmd, cfg shimConfig, scope string) *jobProcess {
@@ -63,7 +66,7 @@ func (job *jobProcess) finish(force bool) error {
 		return job.killErr
 	default:
 		if force {
-			job.killErr = forceJob(job.Process.Pid, job.scope)
+			job.killErr = job.force()
 		}
 		close(job.done)
 		return job.killErr
@@ -73,4 +76,42 @@ func (job *jobProcess) finish(force bool) error {
 func (job *jobProcess) waitUncollected(ctx context.Context) error {
 	err := awaitExitUncollected(job.Process.Pid)
 	return errors.Join(err, job.finish(ctx.Err() != nil || err != nil))
+}
+
+// Only this shim owns the uncollected process. A bare child can leave
+// its group during the run, including between getpgid and the signal.
+func (job *jobProcess) force() error {
+	var scopeErr error
+	if job.kill != nil {
+		scopeErr = killScope(job.kill)
+		if scopeErr == nil {
+			job.scopeKilled = true
+			return nil
+		}
+	}
+	groupErr := killStartedProcessGroup(job.Process.Pid)
+	if groupErr == nil {
+		return nil
+	}
+	if job.Process.Pid <= 1 {
+		return errors.Join(scopeErr, groupErr)
+	}
+	if err := job.Process.Kill(); err != nil {
+		return errors.Join(scopeErr, groupErr, err)
+	}
+	return nil
+}
+
+func (job *jobProcess) confirmScope(runner string) error {
+	if job.scope == "" {
+		return nil
+	}
+	if err := confirmJobScope(job.Process.Pid, job.scope, runner); err != nil {
+		return err
+	}
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	var err error
+	job.kill, err = openScopeKill(job.Process.Pid, job.scope)
+	return err
 }

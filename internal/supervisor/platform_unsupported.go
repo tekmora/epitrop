@@ -32,6 +32,8 @@ func validateSignalTarget(target jobSignalTarget) error {
 	return fmt.Errorf("%w: missing process-group signalling for pid %d", ErrNotSupported, target.PID)
 }
 
+func validateSignalShim(jobSignalTarget) error { return platformSupported() }
+
 func recordShimStale(jobSignalTarget) bool { return false }
 
 func killProcess(target jobSignalTarget) error {

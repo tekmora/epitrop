@@ -232,19 +232,18 @@ func runShim(cfg shimConfig) error {
 
 func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rotLog *rotatingLog) error {
 	epitropLog := rotLog.lineWriter()
-	finishScope := func() error { return finishJobScope(command.Scope, epitropLog) }
 	out, cmd, started, err := startConfirmedJob(runCtx, cfg, command, rotLog)
+	finishScope := func() error { return cmd.finishScope(epitropLog) }
 	if err != nil {
 		cleanupErr := finishScope()
 		return errors.Join(refuseJob(cfg, epitropLog, err), cleanupErr)
 	}
-	defer out.abort()
 	writer, err := shimWriter(cfg)
 	if err == nil {
 		err = appendStarted(writer, cfg, cmd.Process.Pid, started)
 	}
 	if err != nil {
-		return errors.Join(killAndCollect(cmd, err), finishScope())
+		return errors.Join(killAndCollect(cmd, err), finishScope(), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
 	}
 	waitErr := cmd.waitUncollected(runCtx)
 	return errors.Join(waitErr, waitAndRecordExit(runCtx, writer, cfg, cmd.Cmd, out, finishScope))
@@ -266,7 +265,8 @@ func holdShimLock(cfg shimConfig) (*heldLock, error) {
 		return lock, err
 	}
 	afterShimLockBusy()
-	for i := 0; i < shimLockPolls; i++ {
+	limit := shimLockPolls(cfg.EventLogLockTimeoutSeconds)
+	for i := 0; i < limit; i++ {
 		shimLockPause(startPollInterval)
 		lock, err = holdLock(cfg.LockPath)
 		if !errors.Is(err, errLockBusy) {
@@ -312,47 +312,45 @@ func jobDeadline(cfg shimConfig) time.Duration {
 	return maxJobRuntime
 }
 
-// startConfirmedJob starts the command with a log pipe, writes its record
-// and confirms its scope. After any error the job is not running: one that had started is
-// killed with its scope or process group.
+// The caller owns scope cleanup even when launch fails.
 func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog) (*jobOutput, *jobProcess, string, error) {
-	out, pipeW, err := startJobOutput(log)
-	if err != nil {
-		return nil, nil, "", err
-	}
 	// #nosec G204 -- job command comes from validated operator config and is
 	// executed as argv without a shell.
 	cmd := exec.CommandContext(ctx, command.Argv[0], command.Argv[1:]...)
 	cmd.Env = command.Env
-	cmd.Stdout, cmd.Stderr = pipeW, pipeW
 	job := watchJob(cmd, cfg, command.Scope)
+	out, pipeW, err := startJobOutput(log)
+	if err != nil {
+		return nil, job, "", err
+	}
+	cmd.Stdout, cmd.Stderr = pipeW, pipeW
 	prepareProcess(cmd, command.Scope != "")
-	started, err := launchJob(cmd, cfg, command)
+	started, err := launchJob(job, cfg, command)
 	err = errors.Join(err, pipeW.Close())
 	if err != nil {
 		if cmd.Process != nil {
-			err = killAndCollect(job, err)
+			err = errors.Join(killAndCollect(job, err), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
 		} else {
+			out.abort()
 			err = fmt.Errorf("job-shim: start %s: %w", cfg.Command[0], err)
 		}
-		out.abort()
-		return nil, nil, "", err
+		return nil, job, "", err
 	}
 	return out, job, started, nil
 }
 
-func launchJob(cmd *exec.Cmd, cfg shimConfig, command jobCommand) (string, error) {
+func launchJob(cmd *jobProcess, cfg shimConfig, command jobCommand) (string, error) {
 	var started string
 	publish := func() error {
 		started = time.Now().UTC().Format(time.RFC3339Nano)
 		if err := writeRecord(cfg, cmd.Process.Pid, started, command.Scope); err != nil {
 			return err
 		}
-		return confirmJobScope(cmd.Process.Pid, command.Scope, command.Argv[0])
+		return cmd.confirmScope(command.Argv[0])
 	}
 	var err error
 	if command.Scope != "" {
-		err = startScopedJob(cmd, publish)
+		err = startScopedJob(cmd.Cmd, publish)
 	} else if err = cmd.Start(); err == nil {
 		err = publish()
 	}

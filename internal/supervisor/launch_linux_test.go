@@ -56,6 +56,7 @@ func checkFreeLockCancellation(t *testing.T, when string) {
 func TestAutomaticShimWaitsForStopCleanup(t *testing.T) {
 	cfg := validShimConfig(t, "daemon")
 	cfg.UnlessStopped = true
+	cfg.EventLogLockTimeoutSeconds = 42
 	lock, err := holdLock(cfg.LockPath)
 	if err != nil {
 		t.Fatal(err)
@@ -71,7 +72,7 @@ func TestAutomaticShimWaitsForStopCleanup(t *testing.T) {
 	var elapsed time.Duration
 	shimLockPause = func(d time.Duration) {
 		elapsed += d
-		if elapsed > maxStatusPolls*startPollInterval && held {
+		if elapsed >= scopeCleanupTimeout+scopeCommandWaitDelay+42*time.Second && held {
 			appendShimTestEvent(t, cfg, "job.stopped", `{"state":"stopped"}`)
 			closeTestHeldLock(t, lock)
 			held = false
@@ -93,6 +94,8 @@ func TestAdoptOnlyAcknowledgedStart(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			job := testJob("daemon", longJobCommand(t))
 			sup := testSupervisor(t, job)
+			withShimProbe(t, nil)
+			withProcCmdline(t, []string{"__job-shim", "--name", job.Name, "--record", sup.recordPath(job.Name), "--lock", sup.lockPath(job.Name)})
 			appendHistory(t, sup, "job.started", job.Name, map[string]any{"state": "running", "since": "old", "shim_pid": 42, "pid": os.Getpid()})
 			lock, err := holdLock(sup.lockPath(job.Name))
 			if err != nil {

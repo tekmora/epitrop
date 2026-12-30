@@ -98,30 +98,34 @@ func killProcess(target jobSignalTarget) error {
 		}
 		return err
 	}
-	return forceJob(target.PID, target.Scope)
-}
-
-// A guard can have descendants outside its process group. Prefer the
-// validated scope, retaining the group as a fallback even during startup.
-func forceJob(pid int, scope string) error {
-	if scope == "" {
-		return killStartedProcessGroup(pid)
+	if target.Scope == "" {
+		return killValidatedGroup(target.PID)
 	}
-	if err := validateStartedProcessGroup(pid); err != nil {
-		if errors.Is(err, errProcessGone) {
-			return nil
-		}
-		return err
-	}
-	kill, err := openScopeKill(pid, scope)
+	kill, err := openScopeKill(target.PID, target.Scope)
 	if err == nil {
 		err = errors.Join(killScope(kill), kill.Close())
 		if err == nil {
 			return nil
 		}
 	}
-	if fallback := killStartedProcessGroup(pid); fallback != nil {
+	// The leader may have been replaced while opening the scope control.
+	if !target.current() {
+		return signalRecordReason(target, "job record changed")
+	}
+	if refusal := validateSignalTarget(target); refusal != nil {
+		return errors.Join(err, refusal)
+	}
+	if fallback := killValidatedGroup(target.PID); fallback != nil {
 		return errors.Join(err, fallback)
+	}
+	return nil
+}
+
+// The supervisor has just validated the full target. A vanished group
+// needs no further action here. Only the shim can safely target a child.
+func killValidatedGroup(pid int) error {
+	if err := processSignaller(-pid, unix.SIGKILL); err != nil && !errors.Is(err, unix.ESRCH) {
+		return fmt.Errorf("supervisor: SIGKILL pid %d: %w", pid, err)
 	}
 	return nil
 }
@@ -189,7 +193,7 @@ func signalStartedGroup(pid int, sig unix.Signal, name string) error {
 		}
 		return err
 	}
-	if err := processSignaller(-pid, sig); err != nil && !errors.Is(err, unix.ESRCH) {
+	if err := processSignaller(-pid, sig); err != nil && (sig == unix.SIGKILL || !errors.Is(err, unix.ESRCH)) {
 		return fmt.Errorf("supervisor: SIG%s pid %d: %w", name, pid, err)
 	}
 	return nil
@@ -260,6 +264,9 @@ func validateSignalParent(target jobSignalTarget) error {
 }
 
 func validateSignalShim(target jobSignalTarget) error {
+	if target.ShimPID <= 1 {
+		return signalRecordReason(target, "unsafe shim_pid")
+	}
 	if err := shimProcessProbe(target.ShimPID, 0); err != nil {
 		if errors.Is(err, unix.ESRCH) {
 			return signalRecordError(target, fmt.Errorf("shim_pid %d is not alive: %w", target.ShimPID, errors.Join(errSignalRefused, errProcessGone)))

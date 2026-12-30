@@ -429,7 +429,7 @@ func TestSignalAndKillReturnUnexpectedSignallerError(t *testing.T) {
 	}
 }
 
-func TestKillAndCollectJoinsKillFailure(t *testing.T) {
+func TestKillAndCollectFallsBackToChild(t *testing.T) {
 	cmd := startSleep(t, true)
 	cause := errors.New("write failed")
 	old := processSignaller
@@ -441,12 +441,10 @@ func TestKillAndCollectJoinsKillFailure(t *testing.T) {
 	}
 	t.Cleanup(func() { processSignaller = old })
 	err := killAndCollect(newJobProcess(cmd, ""), cause)
-	if err == nil || !strings.Contains(err.Error(), "write failed") || !strings.Contains(err.Error(), "operation not permitted") {
-		t.Fatalf("killAndCollect(EPERM) = %v, want joined cause and kill error", err)
+	if !errors.Is(err, cause) {
+		t.Fatalf("killAndCollect(EPERM) = %v, want the original cause", err)
 	}
-	if cmd.ProcessState != nil {
-		t.Fatalf("killAndCollect(EPERM) waited for a job it could not kill, want no wait")
-	}
+	checkKilledJobState(t, cmd)
 }
 
 // TestKillAndCollectLeavesNoZombie: a job the shim started and then gives up is killed with

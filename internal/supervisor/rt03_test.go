@@ -385,7 +385,7 @@ func runSandboxArgv(t *testing.T, built jobCommand) ([]byte, error) {
 		if err == nil {
 			err = errors.Join(job.waitUncollected(ctx), job.Wait(), stream.drain(shimDrainTimeout(0)))
 		}
-		err = errors.Join(err, finishJobScope(built.Scope, log.lineWriter()), log.Close())
+		err = errors.Join(err, job.finishScope(log.lineWriter()), log.Close())
 		out = mustReadLogFile(t, cfg.LogPath)
 	}
 	if ctx.Err() != nil {
