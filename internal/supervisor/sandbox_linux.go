@@ -124,8 +124,8 @@ func sandboxToolchain(sandbox config.SandboxConfig, tools sandboxTools) (sandbox
 	if tools.SystemdRun, err = resolveScopeRunner(); err != nil {
 		return sandboxTools{}, err
 	}
-	if _, err = resolveExecutable("systemctl"); err != nil {
-		return sandboxTools{}, fmt.Errorf("sandbox: systemctl: %w", err)
+	if err = requireScopeTools(); err != nil {
+		return sandboxTools{}, err
 	}
 	tools.Bwrap, err = resolveExecutable("bwrap")
 	if err != nil {
@@ -147,6 +147,16 @@ func sandboxToolchain(sandbox config.SandboxConfig, tools sandboxTools) (sandbox
 		return sandboxTools{}, err
 	}
 	return tools, nil
+}
+
+// The shim uses systemctl for cleanup and the guard uses kill for signal exits.
+func requireScopeTools() error {
+	for _, name := range [...]string{"systemctl", "kill"} {
+		if _, err := resolveExecutable(name); err != nil {
+			return fmt.Errorf("sandbox: %s: %w", name, err)
+		}
+	}
+	return nil
 }
 
 // resolveSignalEnv finds an env that supports --ignore-signal and --default-signal (GNU

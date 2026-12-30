@@ -52,7 +52,15 @@ func (s *Supervisor) shimCmdFor(ctx context.Context, job config.JobConfig, unles
 	return cmd
 }
 
-const maxStopTargetPolls = int((shimReplayTimeout + 2*time.Second) / startPollInterval)
+// Scope cleanup holds the job lock. The last systemctl call can spend its
+// WaitDelay closing pipes after the cleanup context expires.
+const (
+	scopeCleanupTimeout   = 4 * time.Second
+	scopeCommandWaitDelay = 250 * time.Millisecond
+	scopeCleanupPolls     = int((scopeCleanupTimeout + scopeCommandWaitDelay + startPollInterval - 1) / startPollInterval)
+	maxPostKillPolls      = maxStatusPolls + scopeCleanupPolls
+	maxStopTargetPolls    = int((shimReplayTimeout+2*time.Second)/startPollInterval) + scopeCleanupPolls
+)
 
 // waitStopTarget retries the lock while a starting shim publishes its record.
 func (s *Supervisor) waitStopTarget(ctx context.Context, job config.JobConfig) (*heldLock, jobSignalTarget, error) {
@@ -75,7 +83,7 @@ func (s *Supervisor) waitStopTarget(ctx context.Context, job config.JobConfig) (
 		} else if errors.Is(err, errSignalRefused) {
 			last = err
 			refused = stopTargetRefusals(target, refused)
-			if refused >= maxStatusPolls {
+			if refused >= stopRefusalLimit(target) {
 				return nil, jobSignalTarget{}, last
 			}
 		} else {
@@ -93,6 +101,14 @@ func stopTargetIfContextActive(ctx context.Context, target jobSignalTarget, last
 		return nil, jobSignalTarget{}, errors.Join(last, ctx.Err())
 	}
 	return nil, target, nil
+}
+
+// Even a live shim can have a dead target while it clears the scope.
+func stopRefusalLimit(target jobSignalTarget) int {
+	if target.Scoped {
+		return maxPostKillPolls
+	}
+	return maxStatusPolls
 }
 
 func stopTargetRefusals(target jobSignalTarget, refused int) int {
@@ -120,20 +136,20 @@ func (s *Supervisor) waitStopped(ctx context.Context, job config.JobConfig) bool
 		if grace <= 0 {
 			return false
 		}
-		if !sleepContext(ctx, 10*time.Millisecond) {
+		if !sleepContext(ctx, startPollInterval) {
 			return false
 		}
 	}
 	return false
 }
 
-func (s *Supervisor) waitUnlocked(ctx context.Context, job config.JobConfig, limit int) bool {
-	for i := 0; i < limit; i++ {
+func (s *Supervisor) waitUnlocked(ctx context.Context, job config.JobConfig) bool {
+	for i := 0; i < maxPostKillPolls; i++ {
 		running, err := s.isRunning(job)
 		if err == nil && !running {
 			return true
 		}
-		if !sleepContext(ctx, 10*time.Millisecond) {
+		if !sleepContext(ctx, startPollInterval) {
 			return false
 		}
 	}

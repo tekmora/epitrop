@@ -6,16 +6,18 @@ package supervisor
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 )
 
 type jobRecord struct {
-	Name      string `json:"name"`
-	PID       int    `json:"pid"`
-	ShimPID   int    `json:"shim_pid"`
-	StartedAt string `json:"started_at"`
-	LogPath   string `json:"log_path"`
-	Scope     string `json:"scope,omitempty"`
+	Name          string `json:"name"`
+	PID           int    `json:"pid"`
+	ShimPID       int    `json:"shim_pid"`
+	StartedAt     string `json:"started_at"`
+	LogPath       string `json:"log_path"`
+	Scope         string `json:"scope"`
+	scopeRecorded bool
 }
 
 var jobRecordReadFile = os.ReadFile
@@ -31,9 +33,24 @@ func loadJobRecord(path string) (jobRecord, error) {
 	if err != nil {
 		return jobRecord{}, err
 	}
-	var rec jobRecord
-	if err = json.Unmarshal(body, &rec); err != nil {
+	// Only records written before the guard lack a scope key. An explicit
+	// empty string identifies a bare job, even if its pid has been reused.
+	var wire struct {
+		jobRecord
+		Scope json.RawMessage `json:"scope"`
+	}
+	if err = json.Unmarshal(body, &wire); err != nil {
 		return jobRecord{}, err
+	}
+	rec := wire.jobRecord
+	if wire.Scope != nil {
+		rec.scopeRecorded = true
+		if string(wire.Scope) == "null" {
+			return jobRecord{}, errors.New("null job scope")
+		}
+		if err = json.Unmarshal(wire.Scope, &rec.Scope); err != nil {
+			return jobRecord{}, err
+		}
 	}
 	return rec, nil
 }

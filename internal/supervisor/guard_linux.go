@@ -58,7 +58,11 @@ func guardJob(scope string, parent int, argv []string) (int, error) {
 	// Caught signals revert to their default actions on exec. Ignored signals
 	// would stay ignored in the child. A broken log pipe must not stop cleanup.
 	drop := make(chan os.Signal, 1)
-	signal.Notify(drop, unix.SIGTERM, unix.SIGINT, unix.SIGHUP, unix.SIGPIPE)
+	signal.Notify(drop, unix.SIGTERM, unix.SIGINT, unix.SIGHUP)
+	// A broken pipe must never occupy the pending stop's buffer.
+	pipe := make(chan os.Signal, 1)
+	signal.Notify(pipe, unix.SIGPIPE)
+	defer signal.Stop(pipe)
 	defer signal.Stop(drop)
 	death := make(chan os.Signal, 1)
 	signal.Notify(death, unix.SIGUSR1)
@@ -66,12 +70,25 @@ func guardJob(scope string, parent int, argv []string) (int, error) {
 	if err := unix.Prctl(unix.PR_SET_PDEATHSIG, uintptr(unix.SIGUSR1), 0, 0, 0); err != nil {
 		return 0, fmt.Errorf("set parent-death signal: %w", err)
 	}
-	if os.Getppid() != parent {
-		return 0, endGuardScope(scope)
-	}
-	// Even a runner that execs without creating the unit must start no work.
-	if _, err := guardCgroup(scope); err != nil {
+	return guardCommand(scope, parent, argv, drop, death)
+}
+
+var guardCgroupRoot = "/sys/fs/cgroup"
+
+func guardCommand(scope string, parent int, argv []string, drop, death <-chan os.Signal) (code int, err error) {
+	group, err := guardCgroup(scope)
+	if err != nil {
 		return 0, err
+	}
+	// OpenFile sets close-on-exec. Never create a missing kernel control file.
+	path := filepath.Join(guardCgroupRoot, group, "cgroup.kill")
+	kill, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open scope kill control: %w", err)
+	}
+	defer func() { err = errors.Join(err, kill.Close()) }()
+	if os.Getppid() != parent {
+		return 0, endGuardScope(scope, kill)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), egressproxy.MaxRelayLife)
 	defer cancel()
@@ -79,25 +96,32 @@ func guardJob(scope string, parent int, argv []string) (int, error) {
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Env = guardChildEnv(os.Environ())
 	cmd.SysProcAttr = &unix.SysProcAttr{Pdeathsig: unix.SIGKILL}
+	select {
+	case pending := <-drop:
+		if sig, ok := pending.(syscall.Signal); ok && sig != unix.SIGPIPE {
+			return guardSignalExit(sig)
+		}
+	default:
+	}
 	if err := cmd.Start(); err != nil {
 		return 0, fmt.Errorf("start %s: %w", argv[0], err)
 	}
-	return waitGuardChild(cmd, scope, parent, death)
+	return waitGuardChild(cmd, scope, parent, death, kill)
 }
 
-func waitGuardChild(cmd *exec.Cmd, scope string, parent int, death <-chan os.Signal) (int, error) {
+func waitGuardChild(cmd *exec.Cmd, scope string, parent int, death <-chan os.Signal, kill *os.File) (int, error) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	for i := 0; i < maxWaitRetries; i++ {
 		select {
 		case err := <-done:
 			if os.Getppid() != parent {
-				return 0, endGuardScope(scope)
+				return 0, endGuardScope(scope, kill)
 			}
 			return guardExit(cmd, err)
 		case <-death:
 			if os.Getppid() != parent {
-				return 0, endGuardScope(scope)
+				return 0, endGuardScope(scope, kill)
 			}
 		}
 	}
@@ -118,6 +142,10 @@ func guardExit(cmd *exec.Cmd, err error) (int, error) {
 	if !status.Signaled() {
 		return status.ExitStatus(), nil
 	}
+	return guardSignalExit(status.Signal())
+}
+
+func guardSignalExit(sig syscall.Signal) (int, error) {
 	pid := os.Getpid()
 	if pid <= 1 {
 		return 0, fmt.Errorf("unsafe guard pid %d", pid)
@@ -126,7 +154,7 @@ func guardExit(cmd *exec.Cmd, err error) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("resolve kill: %w", err)
 	}
-	return 0, unix.Exec(kill, []string{"kill", "-s", strconv.Itoa(int(status.Signal())), strconv.Itoa(pid)}, nil)
+	return 0, unix.Exec(kill, []string{"kill", "-s", strconv.Itoa(int(sig)), strconv.Itoa(pid)}, nil)
 }
 
 func guardCgroup(scope string) (string, error) {
@@ -140,15 +168,12 @@ func guardCgroup(scope string) (string, error) {
 	return group, nil
 }
 
-var writeGroupKill = os.WriteFile
-
-func endGuardScope(scope string) error {
-	group, err := guardCgroup(scope)
+func endGuardScope(scope string, kill *os.File) error {
+	_, err := guardCgroup(scope)
 	if err != nil {
 		return err
 	}
-	path := filepath.Join("/sys/fs/cgroup", group, "cgroup.kill")
-	if err = writeGroupKill(path, []byte("1"), 0o600); err == nil {
+	if _, err = kill.WriteString("1"); err == nil {
 		return nil
 	}
 	pgid := unix.Getpgrp()

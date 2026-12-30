@@ -8,8 +8,6 @@ package supervisor
 import (
 	"bytes"
 	"errors"
-	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,23 +33,48 @@ func TestHelperProcessGuard(t *testing.T) {
 		group = "/app.slice/session-3.scope"
 	}
 	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::" + group + "\n"), nil }
-	writeGroupKill = func(path string, data []byte, _ fs.FileMode) error {
-		if args[0] == "failed" || args[0] == "orphan" {
-			return fs.ErrPermission
+	guardCgroupRoot = args[1]
+	if name, ok := strings.CutPrefix(args[0], "pending-"); ok {
+		drop := make(chan os.Signal, 1)
+		drop <- unix.SignalNum("SIG" + name)
+		code, err := guardCommand(oldScope, os.Getppid(), argsAfterDash(args[2:]), drop, nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-		_, err := fmt.Fprintf(os.Stdout, "write %s %s\n", path, data)
-		return err
+		os.Exit(code)
 	}
-	os.Exit(RunJobGuard(args[1:]))
+	os.Exit(RunJobGuard(args[2:]))
 }
 
 func testGuard(t *testing.T, mode string, script string, extra ...string) *exec.Cmd {
 	t.Helper()
+	return testGuardIn(t, t.TempDir(), mode, script, extra...)
+}
+
+func guardControl(root string) string {
+	return filepath.Join(root, "app.slice", oldScope, "cgroup.kill")
+}
+
+func testGuardIn(t *testing.T, root, mode, script string, extra ...string) *exec.Cmd {
+	t.Helper()
+	control := guardControl(root)
+	if err := os.MkdirAll(filepath.Dir(control), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	switch mode {
+	case "missing":
+	case "failed", "orphan":
+		if err := os.Symlink("/dev/full", control); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		writeRT03File(t, control, "")
+	}
 	parent := os.Getpid()
 	if mode == "wrong" || mode == "wrong-outside" || mode == "failed" {
 		parent++
 	}
-	args := []string{"-test.run=TestHelperProcessGuard", "--", mode, "--scope", oldScope, "--parent", strconv.Itoa(parent), "--", "/bin/sh", "-c", script, "child"}
+	args := []string{"-test.run=TestHelperProcessGuard", "--", mode, root, "--scope", oldScope, "--parent", strconv.Itoa(parent), "--", "/bin/sh", "-c", script, "child"}
 	cmd := exec.CommandContext(testContext(t), os.Args[0], append(args, extra...)...)
 	cmd.Env = guardEnv([]string{"PATH=/usr/bin:/bin"})
 	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
@@ -60,24 +83,24 @@ func testGuard(t *testing.T, mode string, script string, extra ...string) *exec.
 
 func TestGuardChecksParentAndScope(t *testing.T) {
 	for _, tc := range []struct {
-		mode, want string
-		code       int
+		mode, want, control string
+		code                int
 	}{
-		{"wrong", "write /sys/fs/cgroup/app.slice/" + oldScope + "/cgroup.kill 1", 0},
-		{"outside", "outside scope " + oldScope, 125},
-		{"wrong-outside", "outside scope " + oldScope, 125},
-		{"failed", "cgroup.kill failed: permission denied, killing process group", -1},
+		{"wrong", "", "1", 0},
+		{"outside", "outside scope " + oldScope, "", 125},
+		{"wrong-outside", "outside scope " + oldScope, "", 125},
+		{"failed", "no space left on device, killing process group", "", -1},
 	} {
-		cmd := testGuard(t, tc.mode, "echo unexpected")
+		root := t.TempDir()
+		cmd := testGuardIn(t, root, tc.mode, "echo unexpected")
 		output, err := cmd.CombinedOutput()
 		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.code || !bytes.Contains(output, []byte(tc.want)) || bytes.Contains(output, []byte("unexpected")) {
 			t.Errorf("%s: %v, %q, want %d and %q without child", tc.mode, err, output, tc.code, tc.want)
 		}
-		if tc.code == 125 && bytes.Contains(output, []byte("write ")) {
-			t.Errorf("wrong scope targeted: %s", output)
-		}
 		if tc.mode == "failed" {
 			assertGuardSignal(t, err, unix.SIGKILL)
+		} else if got := string(mustReadLogFile(t, guardControl(root))); got != tc.control {
+			t.Errorf("%s: cgroup.kill = %q, want %q", tc.mode, got, tc.control)
 		}
 	}
 }
@@ -180,7 +203,19 @@ func TestHelperGuardParent(t *testing.T) {
 	if len(args) == 0 {
 		return
 	}
-	cmd := testGuard(t, "orphan", `echo "$$" > "$1"; exec sleep 15`, args[0])
+	root := filepath.Dir(args[0])
+	script := `for fd in /proc/self/fd/*; do
+  if test "$fd" -ef "$2"; then echo leaked; exit 1; fi
+done
+echo "$$" > "$1"; `
+	if args[1] == "pinned" {
+		// A regular file cannot kill a cgroup. End the child on either
+		// write so the test can check which file received it.
+		script += boundedLoop(`if test -s "$2.opened" || test -s "$2"; then exit 0; fi;`, testPollInterval, 1500)
+	} else {
+		script += "exec sleep 15"
+	}
+	cmd := testGuardIn(t, root, args[1], script, args[0], guardControl(root))
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -188,15 +223,22 @@ func TestHelperGuardParent(t *testing.T) {
 	if !waitUntil(func() bool { return fileSize(args[0]) > 0 }) {
 		t.Fatal("guard child never started")
 	}
+	if args[1] == "pinned" {
+		control := guardControl(root)
+		if err := os.Rename(control, control+".opened"); err != nil {
+			t.Fatal(err)
+		}
+		writeRT03File(t, control, "")
+	}
 	os.Exit(0)
 }
 
 func TestGuardKillsGroupAfterParentDeath(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "child")
-	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker)
+	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, "orphan")
 	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.CombinedOutput()
-	if err != nil || bytes.Count(out, []byte("cgroup.kill failed: permission denied, killing process group")) != 1 {
+	if err != nil || bytes.Count(out, []byte("no space left on device, killing process group")) != 1 {
 		t.Fatalf("guard after parent exit = %q, %v, want one group kill and closed pipe", out, err)
 	}
 	body, err := os.ReadFile(marker)
@@ -208,6 +250,51 @@ func TestGuardKillsGroupAfterParentDeath(t *testing.T) {
 		t.Fatalf("invalid child pid %q", body)
 	}
 	waitForProcessGone(t, pid)
+}
+
+func TestGuardUsesOpenedKillFileAfterParentDeath(t *testing.T) {
+	root := t.TempDir()
+	marker := filepath.Join(root, "child")
+	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, "pinned")
+	cmd.WaitDelay = 3 * time.Second
+	out, err := cmd.CombinedOutput()
+	control := guardControl(root)
+	opened := mustReadLogFile(t, control+".opened")
+	replaced := mustReadLogFile(t, control)
+	if err != nil || len(out) != 0 {
+		t.Fatalf("guard after parent exit = %q, %v", out, err)
+	}
+	if string(opened) != "1" || len(replaced) != 0 {
+		t.Fatalf("cgroup.kill opened = %q, replacement = %q", opened, replaced)
+	}
+}
+
+func TestGuardRefusesMissingKillFile(t *testing.T) {
+	root := t.TempDir()
+	cmd := testGuardIn(t, root, "missing", "echo started")
+	out, err := cmd.CombinedOutput()
+	if exitCode(err) != 125 || !bytes.Contains(out, []byte(guardControl(root))) || bytes.Contains(out, []byte("started")) {
+		t.Fatalf("missing cgroup.kill: %v, %q, want path and no child", err, out)
+	}
+}
+
+func TestGuardPendingStopBeforeStart(t *testing.T) {
+	for _, name := range []string{"TERM", "INT", "HUP", "PIPE"} {
+		t.Run(name, func(t *testing.T) {
+			cmd := testGuard(t, "pending-"+name, "echo started")
+			out, err := cmd.CombinedOutput()
+			if name == "PIPE" {
+				if err != nil || string(out) != "started\n" {
+					t.Fatalf("PIPE blocked start: %v, %q", err, out)
+				}
+				return
+			}
+			if len(out) != 0 {
+				t.Errorf("pending %s: unexpected output %q", name, out)
+			}
+			assertGuardSignal(t, err, unix.SignalNum("SIG"+name))
+		})
+	}
 }
 
 func assertGuardArgv(t *testing.T, built jobCommand) {

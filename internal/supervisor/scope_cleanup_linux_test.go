@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/tekmora/epitrop/internal/config"
+	"golang.org/x/sys/unix"
 )
 
 const oldScope = "epitrop-job-0123456789abcdef.scope"
@@ -35,6 +38,7 @@ func TestShimClearsPreviousScopeBeforeStart(t *testing.T) {
 			log := string(mustReadLogFile(t, cfg.LogPath))
 			if tc.refusal != "" {
 				checkScopeRefusal(t, err, log, tc.refusal)
+				checkRecovery(t, err, cfg.RecordPath)
 				return
 			}
 			checkScopeCleanup(t, dir, log, tc.lines)
@@ -116,7 +120,9 @@ func TestShimRefusesInvalidScopeWithoutCallingManager(t *testing.T) {
 		cfg := validShimConfig(t, "bad")
 		body := fmt.Sprintf(`{"scope":%q}`, scope)
 		plantScopeRecord(t, cfg, body)
-		if err := runShim(cfg); err == nil || !strings.Contains(err.Error(), "invalid job scope") || !fileHas(t, cfg.RecordPath, body) {
+		err := runShim(cfg)
+		checkRecovery(t, err, cfg.RecordPath)
+		if err == nil || !strings.Contains(err.Error(), "invalid job scope") || !fileHas(t, cfg.RecordPath, body) {
 			t.Errorf("scope %q: err = %v, want refusal and intact record", scope, err)
 		}
 	}
@@ -133,7 +139,9 @@ func TestShimRefusesLegacyLiveScopeWithoutKilling(t *testing.T) {
 	original := procCgroupReadFile
 	t.Cleanup(func() { procCgroupReadFile = original })
 	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::/app.slice/" + oldScope + "\n"), nil }
-	if err := runShim(cfg); err == nil || !strings.Contains(err.Error(), "systemctl --user kill --signal=KILL "+oldScope) {
+	err := runShim(cfg)
+	checkRecovery(t, err, cfg.RecordPath)
+	if err == nil || !strings.Contains(err.Error(), "systemctl --user kill --signal=KILL "+oldScope) {
 		t.Fatalf("err = %v, want manual cleanup command", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "calls")); !os.IsNotExist(err) || !processExists(pid) {
@@ -182,7 +190,7 @@ func TestShimCleansScopeAfterExitOrRefusal(t *testing.T) {
 
 func TestShimRefusesUnreadableRecord(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
-		{"truncated", `{"scope":`}, {"empty", ""},
+		{"truncated", `{"scope":`}, {"empty", ""}, {"null", `{"scope":null}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validShimConfig(t, "broken")
@@ -190,10 +198,7 @@ func TestShimRefusesUnreadableRecord(t *testing.T) {
 			marker := filepath.Join(t.TempDir(), "started")
 			cfg.Command = []string{"/bin/sh", "-c", `: > "$1"`, "job", marker}
 			err := runShim(cfg)
-			if err == nil || !strings.Contains(err.Error(), cfg.RecordPath) ||
-				!strings.Contains(err.Error(), "Check that no copy of the job is running before removing the file") {
-				t.Errorf("runShim = %v, want refusal naming %s and safe removal instructions", err, cfg.RecordPath)
-			}
+			checkRecovery(t, err, cfg.RecordPath)
 			if !fileHas(t, cfg.RecordPath, tc.body) {
 				t.Error("previous record changed")
 			}
@@ -201,5 +206,132 @@ func TestShimRefusesUnreadableRecord(t *testing.T) {
 				t.Errorf("job marker stat = %v, want no start", err)
 			}
 		})
+	}
+}
+
+func checkRecovery(t *testing.T, err error, path string) {
+	t.Helper()
+	const hint = "Check that no copy of the job is running before removing the file"
+	if err == nil || !strings.Contains(err.Error(), path) || strings.Count(err.Error(), hint) != 1 {
+		t.Errorf("refusal = %v, want %s and one recovery instruction", err, path)
+	}
+}
+
+func TestBareRecordIgnoresReusedPIDInAnotherScope(t *testing.T) {
+	cfg := validShimConfig(t, "bare")
+	pid := sleeper(t, true)
+	if err := writeRecord(cfg, pid, "2026-10-18T21:00:00Z", ""); err != nil {
+		t.Fatal(err)
+	}
+	original := procCgroupReadFile
+	t.Cleanup(func() { procCgroupReadFile = original })
+	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::/app.slice/" + oldScope + "\n"), nil }
+	if err := runShim(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !processExists(pid) || countEvents(t, cfg.EventLogDir, "job.started") != 1 {
+		t.Fatal("expected a start with the other job still alive")
+	}
+}
+
+func TestSandboxPreflightRefusesMissingKill(t *testing.T) {
+	withToolLookPath(t, "systemd-run", "/bin/true")
+	withToolLookPath(t, "systemctl", "/bin/true")
+	withToolLookPath(t, "kill", filepath.Join(t.TempDir(), "kill"))
+	if err := sandboxPreflight(config.SandboxConfig{Network: "none"}); err == nil || !strings.Contains(err.Error(), "sandbox: kill:") {
+		t.Fatalf("preflight = %v, want missing kill refusal", err)
+	}
+}
+
+func TestCleanupFailurePreservesExitCode(t *testing.T) {
+	cfg := validShimConfig(t, "exit")
+	sup := testSupervisor(t, testJob(cfg.Name, cfg.Command))
+	cfg.EventLogDir, cfg.SigningKey = sup.cfg.EventLog.Dir, sup.cfg.EventLog.SigningKeyPath
+	fakeScopeManager(t, "unreachable")
+	original := procCgroupReadFile
+	t.Cleanup(func() { procCgroupReadFile = original })
+	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::/app.slice/" + oldScope + "\n"), nil }
+	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLogForShim(log)
+	command := jobCommand{Argv: []string{"/bin/sh", "-c", "exit 7"}, Scope: oldScope}
+	err = runBuiltJob(testContext(t), cfg, command, log)
+	if err == nil || !strings.Contains(err.Error(), "cannot query user manager") {
+		t.Fatalf("cleanup = %v, want manager error", err)
+	}
+	got := eventlogJob(t, sup, cfg.Name)
+	if got.LastEvent != "job.exited" || got.LastExitCode == nil || *got.LastExitCode != 7 {
+		t.Fatalf("last event %q, want job.exited with code 7", got.LastEvent)
+	}
+}
+
+// Use a real shim lock and process group. Extend the fake manager's collection
+// grace past the old one-second lock wait so the test waits on scope cleanup.
+func TestHelperSlowScopeShim(t *testing.T) {
+	args := argsAfterDash(os.Args)
+	if len(args) == 0 {
+		return
+	}
+	cfg, err := parseShimArgs(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := holdShimLock(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLockForShim(lock)
+	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLogForShim(log)
+	withToolLookPath(t, "systemctl", filepath.Join(filepath.Dir(cfg.LogPath), "systemctl"))
+	scopeCollectGrace = 1500 * time.Millisecond
+	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::/app.slice/" + oldScope + "\n"), nil }
+	if err = runBuiltJob(testContext(t), cfg, jobCommand{Argv: cfg.Command, Scope: oldScope}, log); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStopWaitsForScopeCleanup(t *testing.T) {
+	for _, phase := range []string{"before-kill", "during-cleanup"} {
+		t.Run(phase, func(t *testing.T) {
+			dir := fakeScopeManager(t, "present")
+			job := stopJob("always", 1, 0, []string{"/bin/sh", "-c", `trap '' TERM; echo ready; exec sleep 60`})
+			job.LogPath = filepath.Join(dir, "job.log")
+			job.Stop.GraceSeconds = 0
+			sup := testSupervisor(t, job)
+			sup.shimCommand = []string{os.Args[0], "-test.run=TestHelperSlowScopeShim", "--"}
+			if err := sup.Start(testContext(t), job.Name); err != nil {
+				t.Fatal(err)
+			}
+			if !waitUntil(func() bool { return jobLogHasLines(job.LogPath, "ready") }) {
+				t.Fatal("job never became ready")
+			}
+			if phase == "during-cleanup" {
+				killBeforeStop(t, sup, job.Name, dir)
+			}
+			if err := sup.Stop(testContext(t), job.Name); err != nil {
+				t.Fatal(err)
+			}
+			checkScopeCleanup(t, dir, string(mustReadLogFile(t, job.LogPath)), 1)
+			if got := eventlogJob(t, sup, job.Name); got.LastEvent != "job.stopped" {
+				t.Fatalf("last event = %s, want job.stopped", got.LastEvent)
+			}
+		})
+	}
+}
+
+func killBeforeStop(t *testing.T, sup *Supervisor, name, dir string) {
+	t.Helper()
+	pid := eventlogJob(t, sup, name).PID
+	if err := guardedKill(-pid, unix.SIGKILL, unix.Kill); err != nil {
+		t.Fatal(err)
+	}
+	if !waitUntil(func() bool { return fileSize(filepath.Join(dir, "calls")) > 0 }) {
+		t.Fatal("scope cleanup never began")
 	}
 }

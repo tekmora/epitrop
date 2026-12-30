@@ -91,8 +91,8 @@ func TestWriteRecordReplacesContentAndMode(t *testing.T) {
 		t.Fatalf("record missing pid: %s", string(got))
 	}
 
-	if bytes.Contains(got, []byte(`"scope"`)) {
-		t.Fatalf("unscoped record includes scope: %s", got)
+	if !bytes.Contains(got, []byte(`"scope":""`)) {
+		t.Fatalf("bare record lacks an empty scope: %s", got)
 	}
 	assertRecordMode(t, recordPath)
 }

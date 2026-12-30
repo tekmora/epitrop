@@ -1,2 +1,2 @@
 type: fixed
-title: 'Sandboxed jobs now end with their shim, including pasta processes left behind by egress jobs. A restart waits for the previous scope to disappear before starting another copy in the workspace (#519)'
+title: 'Sandboxed jobs require writable cgroup.kill on cgroup v2 (Linux 5.14 or later). The guard requests a scope kill on shim death, including for egress helpers. Stop waits for cleanup, and a restart checks the recorded scope. If the shim dies after launch but before replacing the old record, the next start relies on the guard alone for that run (#519)'

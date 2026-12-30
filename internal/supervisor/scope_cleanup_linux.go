@@ -23,7 +23,7 @@ import (
 
 var jobScopeName = regexp.MustCompile("^" + scopeNamePrefix + `[0-9a-fA-F]{16}\.scope$`)
 
-var scopeCollectGrace = time.Second
+var scopeCollectGrace = 250 * time.Millisecond
 
 func validateScopeName(scope string) error {
 	if !jobScopeName.MatchString(scope) {
@@ -39,13 +39,20 @@ func clearPreviousScope(record string, log io.Writer) error {
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
+	action := "read"
+	if err == nil {
+		action = "check"
+		switch {
+		case rec.Scope != "":
+			err = clearJobScope(rec.Scope, log)
+		case !rec.scopeRecorded:
+			err = checkLegacyPID(rec.PID)
+		}
+	}
 	if err != nil {
-		return fmt.Errorf("read previous job record %s: %w. Check that no copy of the job is running before removing the file", record, err)
+		return fmt.Errorf("%s previous job record %s: %w. Check that no copy of the job is running before removing the file", action, record, err)
 	}
-	if rec.Scope != "" {
-		return clearJobScope(rec.Scope, log)
-	}
-	return checkLegacyPID(rec.PID)
+	return nil
 }
 
 // Old records identify only a pid. It may now belong to another job.
@@ -93,7 +100,7 @@ func clearJobScope(scope string, log io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("scope %s: systemctl: %w", scope, err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), scopeCleanupTimeout)
 	defer cancel()
 	// The manager can still list an empty scope while collecting it. If the
 	// grace period interrupts a query, confirm presence again before killing.
@@ -150,7 +157,7 @@ func scopeControl(ctx context.Context, ctl string, args ...string) (string, erro
 	defer cancel()
 	// The command is resolved on PATH. Only validated unit names follow fixed switches.
 	cmd := exec.CommandContext(call, ctl, append([]string{"--user"}, args...)...)
-	cmd.WaitDelay = 250 * time.Millisecond
+	cmd.WaitDelay = scopeCommandWaitDelay
 	out, err := cmd.Output()
 	if err != nil {
 		return "", fmt.Errorf("systemctl --user %s for scope %s: %w", args[0], args[len(args)-1], errors.Join(err, call.Err()))

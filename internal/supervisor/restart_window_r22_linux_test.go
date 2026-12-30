@@ -130,6 +130,7 @@ func TestR22StopCommitTimeout(t *testing.T) {
 			boundedGrace = 0
 		}
 		want := maxStopAttempts*(time.Duration(boundedGrace)*time.Second+time.Duration(maxStatusPolls+maxStopTargetPolls+1)*startPollInterval) + supervisorStopMarkTimeout
+		want += maxStopAttempts * (scopeCleanupTimeout + scopeCommandWaitDelay)
 		got := stopCommitTimeout(job)
 		if got != want {
 			t.Errorf("grace %d: timeout = %v, want %v", grace, got, want)
