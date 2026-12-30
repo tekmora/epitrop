@@ -33,6 +33,14 @@ func installGuardLaunch(mode string) {
 		guardReleasePolls = 0
 	case "fork-error":
 		startGuardChild = func(*exec.Cmd) error { return os.ErrPermission }
+	case "ack-after-exit":
+		// Let the child write its marker before a failed start append can kill it.
+		startGuardChild = func(cmd *exec.Cmd) error {
+			if err := cmd.Start(); err != nil {
+				return err
+			}
+			return guardExitReady(cmd.Process.Pid, 5*time.Second)
+		}
 	case "lost-ack":
 		startGuardChild = func(cmd *exec.Cmd) error {
 			if err := cmd.Start(); err != nil {

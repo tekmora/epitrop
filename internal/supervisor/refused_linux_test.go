@@ -226,6 +226,24 @@ func TestRefuseJobReportsWhatItCouldNotRecord(t *testing.T) {
 	checkRefuseJobJobLogUnwritable(t, cause)
 }
 
+func TestGuardRefusalLogAfterCleanupAndAppendFail(t *testing.T) {
+	cfg := validShimConfig(t, "refusal")
+	if err := os.MkdirAll(filepath.Join(cfg.EventLogDir, "events", "HEAD.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cleanup := errors.New("cleanup failed\r\n" + strings.Repeat("x", maxRefusalReasonBytes))
+	var log bytes.Buffer
+	err := refuseLaunch(cfg, &log, nil, noChild{errGuardRefused}, cleanup, "")
+	if !errors.Is(err, errGuardRefused) || !errors.Is(err, cleanup) || !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("want refusal, cleanup and append errors, got %.160v", err)
+	}
+	reason := errGuardRefused.Error() + "; cleanup failed ; "
+	want := "epitrop: job-shim: refusal refused: " + reason + strings.Repeat("x", maxRefusalReasonBytes-len(reason)) + "\n"
+	if log.String() != want {
+		t.Fatalf("want one bounded refusal line with cleanup, got %.180q (%d bytes)", log.String(), log.Len())
+	}
+}
+
 func checkRefuseJobEventLogUnwritable(t *testing.T, cause error) {
 	t.Helper()
 	broken := validShimConfig(t, "broken")

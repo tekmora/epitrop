@@ -41,6 +41,89 @@ func setBeat(t *testing.T, sup *Supervisor, at time.Time) {
 	}
 }
 
+func delayRecordSync(record string) {
+	syncFile := recordSync
+	recordSync = func(f *os.File) error {
+		if f.Name() == filepath.Dir(record) {
+			<-time.After(4 * time.Second)
+		}
+		return syncFile(f)
+	}
+}
+
+func TestGuardReleaseHeartbeatAfterSlowRecordSync(t *testing.T) {
+	job := testJob("hung", []string{"/bin/sleep", "60"})
+	job.LogPath = filepath.Join(fakeScopeManager(t, "gone"), "job.log")
+	job.Heartbeat.MaxAgeSeconds = 3 // less than delayRecordSync
+	sup, clk := stopSupervisor(t, job)
+	sup.shimCommand = []string{os.Args[0], "-test.run=TestHelperSlowScopeShim", "--", "slow-sync"}
+	if err := sup.Start(testContext(t), job.Name); err != nil {
+		t.Fatal(err)
+	}
+	records := collectJobRecords(t, sup)
+	if len(records) != 1 || records[0].Type != "job.started" {
+		t.Fatalf("want one job.started, got %+v", records)
+	}
+	// Reconcile at publication even if the test process was descheduled.
+	at, err := time.Parse(time.RFC3339Nano, records[0].Time)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(at.Sub(clk.Now()))
+	reconcileOnce(t, sup, "guard release")
+	st := statusOne(t, sup, job.Name)
+	if n := countEvents(t, sup.cfg.EventLog.Dir, "job.stale"); n != 0 || st.State != StateRunning || st.Stale {
+		t.Fatalf("after release: %d job.stale, status %+v", n, st)
+	}
+	checkSilentRelease(t, st, at, job.LogPath)
+	clk.Advance(time.Minute)
+	reconcileOnce(t, sup, "silence after release")
+	assertEndedNotStopped(t, sup)
+}
+
+func checkSilentRelease(t *testing.T, st JobStatus, at time.Time, path string) {
+	t.Helper()
+	since, err := time.Parse(time.RFC3339Nano, st.Since)
+	if err != nil || at.Sub(since) <= 3*time.Second || st.LastBeat == st.Since || !fileHas(t, path, "") {
+		t.Fatalf("want delayed start and silent release beat, got %+v at %v (%v)", st, at, err)
+	}
+}
+
+// The copier holds the log during a write. A blocked one must not keep the
+// shim from recording the start.
+func TestGuardReleaseHeartbeatDuringLogWrite(t *testing.T) {
+	log := &rotatingLog{}
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- log.releaseBeat() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("release heartbeat waits for the log write")
+	}
+}
+
+func TestGuardReleaseHeartbeatFailure(t *testing.T) {
+	cfg := validShimConfig(t, "heartbeat")
+	fakeScopeManager(t, "gone")
+	fakeKillControl(t, "/app.slice/"+oldScope, false)
+	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
+	defer closeLogForShim(log)
+	log.path = filepath.Join(t.TempDir(), "missing")
+	command := scopedTestCommand(t, "inside", []string{"/bin/sh", "-c", "exit 7"})
+	if err := runBuiltJob(testContext(t), cfg, command, log, ""); err != nil {
+		t.Fatal(err)
+	}
+	checkGuardExit(t, cfg, 7)
+	if note := eventField(t, cfg, "job.exited", "start"); !strings.Contains(note, "release heartbeat") {
+		t.Fatalf("missing release heartbeat failure in job.exited.start: %q", note)
+	}
+}
+
 // A job that holds its lock and writes nothing for longer than its heartbeat allows is
 // hung: Status says so, and Reconcile records job.stale and ends it through the stop path
 // without a job.stopped record, so its restart policy starts it again.

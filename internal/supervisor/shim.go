@@ -489,12 +489,15 @@ var drainRefused = (*jobOutput).drain
 func refuseLaunch(cfg shimConfig, logFile io.Writer, out *jobOutput, cause, cleanupErr error, cleared string) error {
 	prefix := "job-shim: " + cfg.Name + " refused: "
 	err := fmt.Errorf("%s%w", prefix, cause)
-	appendErr := appendRefused(cfg, errors.Join(cause, cleanupErr), cleared)
+	reason := errors.Join(cause, cleanupErr)
+	appendErr := appendRefused(cfg, reason, cleared)
 	drainErr := drainRefused(out, shimDrainTimeout(cfg.StopGraceSeconds))
 	// The watcher also reads this line on the next failed run. Keep new
 	// pre-launch diagnostics in the event unless this log is the only copy.
 	line := err.Error()
-	if _, beforeChild := errors.AsType[noChild](cause); beforeChild && appendErr == nil {
+	if appendErr != nil && cleanupErr != nil {
+		line = prefix + eventLine(reason)
+	} else if _, beforeChild := errors.AsType[noChild](cause); beforeChild && appendErr == nil {
 		line = prefix + "see the job.refused event"
 	}
 	if _, writeErr := fmt.Fprintf(logFile, "epitrop: %s\n", line); writeErr != nil {

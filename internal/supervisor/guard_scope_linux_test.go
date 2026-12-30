@@ -18,6 +18,40 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// Remove the marker in the first query before returning its deadline error.
+// Only the fresh query needs to start the manager process.
+func delayFirstScopeQuery(t *testing.T, dir string) {
+	t.Helper()
+	control := scopeControl
+	queries := 0
+	var first time.Time
+	t.Cleanup(func() {
+		scopeControl = control
+		if queries != 2 {
+			t.Errorf("manager queries = %d, want 2", queries)
+		}
+	})
+	scopeControl = func(ctx context.Context, ctl string, args ...string) (string, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) > scopeCleanupTimeout || args[0] != "list-units" {
+			t.Fatalf("expected a bounded scope query, got %v", args)
+		}
+		queries++
+		if queries == 1 {
+			first = deadline
+			if err := os.Remove(filepath.Join(dir, "live")); err != nil {
+				t.Fatal(err)
+			}
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		if !deadline.After(first) || ctx.Err() != nil {
+			t.Fatalf("second query reused expired deadline %v: %v", first, ctx.Err())
+		}
+		return control(ctx, ctl, args...)
+	}
+}
+
 func TestSandboxScopeEndsWithShim(t *testing.T) {
 	for _, network := range []string{"none", "egress", "proxy"} {
 		for _, sig := range []unix.Signal{unix.SIGTERM, unix.SIGKILL} {

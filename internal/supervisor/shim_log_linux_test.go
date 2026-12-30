@@ -201,14 +201,17 @@ func TestGuardBlockedRefusalOutput(t *testing.T) {
 func refuseWithBlockedWriter(t *testing.T, cfg shimConfig, log *rotatingLog, entered <-chan struct{}) error {
 	t.Helper()
 	command := scopedTestCommand(t, "fork-error", cfg.Command)
-	out, job, started, err := startConfirmedJob(testContext(t), cfg, command, log)
-	if started != "" || !errors.Is(err, errGuardRefused) {
-		t.Fatalf("want guard refusal, got %q, %v", started, err)
+	// Manager lookup precedes the cleanup deadline. Let the copier enter
+	// Write before that deadline starts, even on a busy host.
+	lookup := sandboxLookPath
+	t.Cleanup(func() { sandboxLookPath = lookup })
+	sandboxLookPath = func(name string) (string, error) {
+		if name == "systemctl" {
+			awaitWriteEntry(t, entered)
+		}
+		return lookup(name)
 	}
-	// Wait for the copier before finishScope starts the cleanup deadline.
-	awaitWriteEntry(t, entered)
-	_, cleanupErr := job.finishScope()
-	return refuseLaunch(cfg, log.lineWriter(), out, err, cleanupErr, "")
+	return runBuiltJob(testContext(t), cfg, command, log, "")
 }
 
 func TestGuardFlushAfterFailedRefusal(t *testing.T) {

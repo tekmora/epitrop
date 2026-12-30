@@ -272,11 +272,10 @@ func (s *Supervisor) statusFor(job config.JobConfig, replayed eventlog.Job) JobS
 	return status
 }
 
-// checkHeartbeat sets LastBeat and Stale of a running job that has a heartbeat. The last
-// beat is the newer of the job's start and the last write to its log. Liveness stays the
-// held lock; the beat only tells a hung job from a working one. A record whose start cannot
-// be read counts the log alone, and a job with neither has its last beat at the zero time,
-// so it is stale.
+// checkHeartbeat uses the latest of the recorded start, confirmed guard release
+// and last log write. The lock establishes liveness. The beat only tells a hung
+// job from a working one. If the start is unreadable, only the log counts.
+// With neither timestamp the last beat is the zero time, so the job is stale.
 func (s *Supervisor) checkHeartbeat(job config.JobConfig, rec jobRecord, status *JobStatus) {
 	if job.Heartbeat.MaxAgeSeconds == 0 {
 		return

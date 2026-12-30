@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -81,6 +82,9 @@ func fakeScopeManager(t *testing.T, mode string) string {
 	if mode != "gone" {
 		writeRT03File(t, filepath.Join(dir, "live"), "1")
 	}
+	if mode == "slow" {
+		delayFirstScopeQuery(t, dir)
+	}
 	script := `#!/bin/sh
 cd "${0%/*}" || exit 1
 echo "$@" >> calls
@@ -91,7 +95,6 @@ case "$2" in
 list-units)
  test "$MODE" != unreachable || exit 4
  if test "$MODE" = unexpected; then echo unrelated.scope; exit 0; fi
- if test "$MODE" = slow && test -e live; then rm live && exec sleep 5; fi
  if test "$MODE" = collecting && test -e live; then
    if test -e seen; then rm live || exit 9; else : > seen || exit 10; fi
  fi
@@ -99,7 +102,11 @@ list-units)
 kill)
  test "$3" = --signal=KILL || exit 5
  if test "$MODE" != stuck; then rm live || exit 6; fi
- if test -e survivor; then /bin/kill -KILL "$(cat survivor)" || exit 11; fi
+ if test -e survivor; then
+   pid=$(cat survivor) && test "$pid" -gt 1 || exit 11
+   readlink "/proc/$pid/fd/1" > held || exit 12
+   /bin/kill -KILL "$pid" || exit 13
+ fi
  test "$MODE" != raced || exit 7 ;;
 *) exit 8 ;;
 esac
@@ -207,7 +214,9 @@ func TestShimEndsSurvivorBeforeDrain(t *testing.T) {
 	cfg := validShimConfig(t, "survivor")
 	cfg.StopGraceSeconds = 15
 	dir := fakeScopeManager(t, "present")
-	cfg.Command = []string{"/bin/sh", "-c", `sleep 60 & echo $! > "$1/survivor"`, "job", dir}
+	const script = `readlink /proc/$PPID/fd/2 > "$1/pipe" || exit 2
+sleep 60 & echo $! > "$1/survivor"`
+	cfg.Command = []string{"/bin/sh", "-c", script, "job", dir}
 	fakeKillControl(t, "/app.slice/"+oldScope, false)
 	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
 	defer closeLogForShim(log)
@@ -219,12 +228,22 @@ func TestShimEndsSurvivorBeforeDrain(t *testing.T) {
 	if took := time.Since(start); took >= shimDrainTimeout(cfg.StopGraceSeconds) {
 		t.Errorf("runBuiltJob took %s, the drain waited for the survivor", took)
 	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(mustReadLogFile(t, filepath.Join(dir, "survivor")))))
+	if err != nil || pid <= 1 {
+		t.Fatalf("invalid survivor pid %d: %v", pid, err)
+	}
+	pipe := string(mustReadLogFile(t, filepath.Join(dir, "pipe")))
+	if !strings.HasPrefix(pipe, "pipe:[") || !fileHas(t, filepath.Join(dir, "held"), pipe) {
+		t.Errorf("survivor %d did not hold the guard's log pipe %q at cleanup", pid, pipe)
+	}
+	checkGuardExit(t, cfg, 0)
 	checkScopeCleanup(t, dir, 1)
 }
 
 func TestShimCleansScopeAfterStartAppendFailure(t *testing.T) {
 	cfg := validShimConfig(t, "append")
-	cfg.Command = []string{"/bin/true"}
+	marker := filepath.Join(t.TempDir(), "started")
+	cfg.Command = []string{"/bin/sh", "-c", `printf started > "$1"`, "job", marker}
 	if err := os.MkdirAll(filepath.Join(cfg.EventLogDir, "events", "HEAD.json"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -232,8 +251,9 @@ func TestShimCleansScopeAfterStartAppendFailure(t *testing.T) {
 	fakeKillControl(t, "/app.slice/"+oldScope, false)
 	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
 	defer closeLogForShim(log)
-	command := scopedTestCommand(t, "inside", cfg.Command)
-	if err := runBuiltJob(testContext(t), cfg, command, log, ""); !errors.Is(err, unix.EISDIR) {
+	command := scopedTestCommand(t, "ack-after-exit", cfg.Command)
+	err := runBuiltJob(testContext(t), cfg, command, log, "")
+	if !errors.Is(err, unix.EISDIR) || strings.Contains(err.Error(), "record refusal") || !fileHas(t, marker, "started") {
 		t.Fatalf("runBuiltJob = %v, want the start append failure", err)
 	}
 	checkScopeCleanup(t, dir, 1)
@@ -424,6 +444,9 @@ func TestHelperSlowScopeShim(t *testing.T) {
 	control := fakeKillControl(t, "/app.slice/"+oldScope, false)
 	if mode == "stop-before-open" {
 		removeControlOnExit(t, control, cfg.LogPath+".ready")
+	}
+	if mode == "slow-sync" {
+		delayRecordSync(cfg.RecordPath)
 	}
 	if err = runBuiltJob(testContext(t), cfg, scopedTestCommand(t, mode, cfg.Command), log, ""); err != nil {
 		t.Fatal(err)
