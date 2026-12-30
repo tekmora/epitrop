@@ -78,8 +78,8 @@ func (job *jobProcess) waitUncollected(ctx context.Context) error {
 	return errors.Join(err, job.finish(ctx.Err() != nil || err != nil))
 }
 
-// Only this shim owns the uncollected process. A bare child can leave
-// its group during the run, including between getpgid and the signal.
+// Only this shim owns the uncollected process. A successful group kill
+// can reach just the descendants if the child moved after getpgid.
 func (job *jobProcess) force() error {
 	var scopeErr error
 	if job.kill != nil {
@@ -90,13 +90,10 @@ func (job *jobProcess) force() error {
 		}
 	}
 	groupErr := killStartedProcessGroup(job.Process.Pid)
-	if groupErr == nil {
-		return nil
-	}
 	if job.Process.Pid <= 1 {
 		return errors.Join(scopeErr, groupErr)
 	}
-	if err := job.Process.Kill(); err != nil {
+	if err := job.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return errors.Join(scopeErr, groupErr, err)
 	}
 	return nil

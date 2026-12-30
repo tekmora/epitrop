@@ -6,7 +6,9 @@ package supervisor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -117,5 +119,154 @@ func TestAdoptRechecksRunUnderLogLock(t *testing.T) {
 	}
 	if n := countEvents(t, sup.cfg.EventLog.Dir, "job.adopted"); n != 0 {
 		t.Fatalf("adopted replaced generation %d times", n)
+	}
+}
+
+func TestStaleRechecksChildAndHeartbeat(t *testing.T) {
+	for _, phase := range []string{"already-collected", "collected-during-append", "write-during-append"} {
+		t.Run(phase, func(t *testing.T) { checkStaleChild(t, phase) })
+	}
+}
+
+func checkStaleChild(t *testing.T, phase string) {
+	t.Helper()
+	fakeScopeManager(t, "gone")
+	job := testJob("daemon", []string{"/bin/true"})
+	job.LogPath = filepath.Join(t.TempDir(), "heartbeat.log")
+	writeRT03File(t, job.LogPath, "")
+	job.Heartbeat.MaxAgeSeconds = 5
+	sup, clk := stopSupervisor(t, job)
+	child, _ := recordedScopeChild(t, sup)
+	start := statusOne(t, sup, job.Name)
+	appendHistory(t, sup, "job.started", job.Name, map[string]any{
+		"state": "running", "pid": start.PID, "shim_pid": start.ShimPID, "since": start.Since,
+	})
+	clk.Advance(time.Minute)
+	if phase == "already-collected" {
+		collectScopeChild(t, child)
+	}
+	pause := postKillPause
+	t.Cleanup(func() { postKillPause = pause })
+	postKillPause = func(context.Context, time.Duration) bool { return false }
+	signals := withStopSignaller(t, unixEPERMOnAnySignal)
+	attempted := false
+	beforeAppendCheck(t, func() {
+		attempted = true
+		switch phase {
+		case "collected-during-append":
+			collectScopeChild(t, child)
+		case "write-during-append":
+			setBeat(t, sup, clk.Now())
+		}
+	})
+	ended, err := sup.endIfStale(testContext(t), job, eventlogJob(t, sup, job.Name))
+	n := countEvents(t, sup.cfg.EventLog.Dir, "job.stale")
+	if err != nil || ended || n != 0 || len(*signals) != 0 || attempted != (phase != "already-collected") {
+		t.Fatalf("append attempted = %t, stale events = %d, signals = %v, err = %v", attempted, n, *signals, err)
+	}
+	if status := statusOne(t, sup, job.Name); status.State != StateRunning {
+		t.Fatalf("lost busy status: %+v", status)
+	}
+}
+
+// Finish a pending change after the writer takes the lock, immediately
+// before it evaluates the condition for the append.
+func beforeAppendCheck(t *testing.T, change func()) {
+	t.Helper()
+	original := appendEvent
+	t.Cleanup(func() { appendEvent = original })
+	appendEvent = func(w *eventlog.Writer, ctx context.Context, check func(context.Context) (eventlog.Event, error)) (eventlog.Record, error) {
+		return original(w, ctx, func(locked context.Context) (eventlog.Event, error) {
+			change()
+			return check(locked)
+		})
+	}
+}
+
+func TestShimStartTicks(t *testing.T) {
+	const prefix = "42 (worker ) two) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 "
+	const ticks = "9007199254740993"
+	if got, err := parseStartTicks(prefix + ticks + " 23"); err != nil || got != ticks {
+		t.Errorf("starttime = %q, %v, want %s", got, err, ticks)
+	}
+	for _, bad := range []string{"", prefix, prefix + "-1", prefix + "18446744073709551616"} {
+		if got, err := parseStartTicks(bad); err == nil {
+			t.Errorf("accepted %q as starttime in %q", got, bad)
+		}
+	}
+}
+
+func TestShimRecordStartIdentity(t *testing.T) {
+	sup, clk := heartbeatSupervisor(t, 5, "always")
+	job := sup.cfg.Jobs[0]
+	rec, err := loadJobRecord(sup.recordPath(job.Name))
+	if err != nil || rec.ShimStartTicks == "" {
+		t.Fatalf("missing shim start ticks: %+v, %v", rec, err)
+	}
+	target := sup.recordTarget(job.Name, rec)
+	if err = validateSignalTarget(target); err != nil {
+		t.Fatal(err)
+	}
+	clk.Advance(time.Minute)
+	rec.ShimStartTicks += "0"
+	replaceRunRecord(t, rec)
+	signals := withStopSignaller(t, unixEPERMOnAnySignal)
+	if target.current() || !recordShimStale(sup.recordTarget(job.Name, rec)) {
+		t.Error("changed shim start ticks matched")
+	}
+	if status := statusOne(t, sup, job.Name); status != (JobStatus{Name: job.Name, State: StateRunning, Sandbox: "unknown"}) {
+		t.Errorf("reused shim reported as live: %+v", status)
+	}
+	reconcileOnce(t, sup, "expired heartbeat from reused shim")
+	sup.cfg.Jobs[0].Heartbeat.MaxAgeSeconds = 0
+	reconcileOnce(t, sup, "adoption of reused shim")
+	for _, typ := range []string{"job.stale", "job.adopted", "job.restarted"} {
+		if n := countEvents(t, sup.cfg.EventLog.Dir, typ); n != 0 {
+			t.Errorf("%s count = %d", typ, n)
+		}
+	}
+	// End the retry wait as soon as stop has read the live identity.
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	read := procStatReadFile
+	t.Cleanup(func() { procStatReadFile = read })
+	procStatReadFile = func(path string) ([]byte, error) {
+		cancel()
+		return read(path)
+	}
+	err = sup.Stop(ctx, job.Name)
+	assertRefusedWithoutSignal(t, err, "shim start time mismatch", signals)
+}
+
+func TestShimStatUnavailableAndLegacyRecord(t *testing.T) {
+	sup, _ := heartbeatSupervisor(t, 0, "never")
+	job := sup.cfg.Jobs[0]
+	rec, err := loadJobRecord(sup.recordPath(job.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := procStatReadFile
+	t.Cleanup(func() { procStatReadFile = read })
+	procStatReadFile = func(string) ([]byte, error) { return nil, os.ErrPermission }
+	signals := withRecordingSignaller(t)
+	err = signalProcessGroup(sup.recordTarget(job.Name, rec), "TERM")
+	if !errors.Is(err, os.ErrPermission) || len(*signals) != 0 || statusOne(t, sup, job.Name).PID != 0 {
+		t.Errorf("unreadable stat: err = %v, signals = %v", err, *signals)
+	}
+	rec.ShimStartTicks = ""
+	replaceRunRecord(t, rec)
+	if err = validateSignalTarget(sup.recordTarget(job.Name, rec)); err != nil || statusOne(t, sup, job.Name).PID != rec.PID {
+		t.Fatalf("legacy record was not identified: %v", err)
+	}
+}
+
+// Only an absent identity gets the legacy command-line check.
+func TestShimRecordRejectsEmptyIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "job.json")
+	for _, value := range []string{`""`, "null"} {
+		writeRT03File(t, path, `{"pid":42,"scope":"","shim_start_ticks":`+value+`}`)
+		if _, ok := readJobRecord(path); ok {
+			t.Errorf("accepted shim_start_ticks = %s as a legacy record", value)
+		}
 	}
 }

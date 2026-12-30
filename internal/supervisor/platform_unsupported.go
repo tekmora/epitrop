@@ -34,6 +34,10 @@ func validateSignalTarget(target jobSignalTarget) error {
 
 func validateSignalShim(jobSignalTarget) error { return platformSupported() }
 
+func validateSignalParent(jobSignalTarget) error { return platformSupported() }
+
+func shimStartTicks(int) (string, error) { return "", nil }
+
 func recordShimStale(jobSignalTarget) bool { return false }
 
 func killProcess(target jobSignalTarget) error {

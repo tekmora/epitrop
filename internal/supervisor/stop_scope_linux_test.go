@@ -9,10 +9,15 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/tekmora/epitrop/internal/config"
 )
@@ -94,4 +99,80 @@ func checkScopeStop(t *testing.T, sup *Supervisor, mode, path, dir string, err e
 	if !strings.Contains(string(mustReadLogFile(t, filepath.Join(dir, "calls"))), "list-units") {
 		t.Error("scope absence not confirmed")
 	}
+}
+
+// The test process stands in for the shim and owns a real lock and child.
+func recordedScopeChild(t *testing.T, sup *Supervisor) (*exec.Cmd, func()) {
+	t.Helper()
+	job := sup.cfg.Jobs[0]
+	cfg := shimConfig{Name: job.Name, RecordPath: sup.recordPath(job.Name), LockPath: sup.lockPath(job.Name), LogPath: job.LogPath}
+	lock, err := holdLock(cfg.LockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(func() { closeTestHeldLock(t, lock) })
+	t.Cleanup(release)
+	child := startSleep(t, true)
+	if err = writeRecord(cfg, child.Process.Pid, time.Now().UTC().Format(time.RFC3339Nano), oldScope); err != nil {
+		t.Fatal(err)
+	}
+	withProcCmdline(t, []string{"__job-shim", "--name", cfg.Name, "--record", cfg.RecordPath, "--lock", cfg.LockPath})
+	return child, release
+}
+
+func collectScopeChild(t *testing.T, child *exec.Cmd) {
+	t.Helper()
+	assertSafeSignalPID(t, child.Process.Pid)
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	assertGuardSignal(t, child.Wait(), unix.SIGKILL)
+}
+
+func TestStopDuringScopeOpen(t *testing.T) {
+	for _, mode := range []string{"collected", "replaced"} {
+		t.Run(mode, func(t *testing.T) { checkStopDuringScopeOpen(t, mode) })
+	}
+}
+
+func checkStopDuringScopeOpen(t *testing.T, mode string) {
+	t.Helper()
+	manager := fakeScopeManager(t, "gone")
+	job := boundedJob("daemon", 1, 0, 0)
+	sup := testSupervisor(t, job)
+	child, release := recordedScopeChild(t, sup)
+	want := []recordedSignal{{-child.Process.Pid, unix.SIGTERM}}
+	read, pause := procCgroupReadFile, postKillPause
+	t.Cleanup(func() { procCgroupReadFile, postKillPause = read, pause })
+	procCgroupReadFile = func(string) ([]byte, error) {
+		if mode == "collected" {
+			collectScopeChild(t, child)
+		} else {
+			next := sleeper(t, true)
+			want = append(want, recordedSignal{-next, unix.SIGTERM})
+			cfg := shimConfig{Name: job.Name, RecordPath: sup.recordPath(job.Name)}
+			if err := writeRecord(cfg, next, "next", oldScope); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return nil, os.ErrNotExist
+	}
+	postKillPause = func(context.Context, time.Duration) bool {
+		if mode == "collected" {
+			release()
+			return true
+		}
+		return false
+	}
+	signals := withStopSignaller(t, func(pid int, sig unix.Signal) error {
+		if pid != -child.Process.Pid && sig == unix.SIGTERM {
+			release()
+		}
+		return nil
+	})
+	err := sup.Stop(testContext(t), job.Name)
+	if !slices.Equal(*signals, want) {
+		t.Errorf("signals = %v, want %v", *signals, want)
+	}
+	checkScopeStop(t, sup, "gone", sup.recordPath(job.Name), manager, err)
 }

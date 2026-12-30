@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -175,7 +176,7 @@ test "$$" -gt 1 && kill -KILL "$$"`
 // case where the shim never reaches the child after the group refusal.
 func TestForceChildOutsideGroup(t *testing.T) {
 	if args := argsAfterDash(os.Args); len(args) == 1 && args[0] == "join-parent" {
-		runMovedChild(t)
+		runMovedChild(t, "moved\n")
 		return
 	}
 	for _, grace := range []int{0, 1} {
@@ -196,7 +197,7 @@ func TestForceChildOutsideGroup(t *testing.T) {
 	}
 }
 
-func runMovedChild(t *testing.T) {
+func runMovedChild(t *testing.T, ready string) {
 	group, err := unix.Getpgid(os.Getppid())
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +205,7 @@ func runMovedChild(t *testing.T) {
 	if err = unix.Setpgid(0, group); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = os.Stdout.WriteString("moved\n"); err != nil {
+	if _, err = os.Stdout.WriteString(ready); err != nil {
 		t.Fatal(err)
 	}
 	<-time.After(6 * time.Second)
@@ -237,4 +238,42 @@ func TestForceRefusesChangedIdentity(t *testing.T) {
 	}
 	err = killProcess(target)
 	assertRefusedWithoutSignal(t, err, "does not match shim_pid", signals)
+}
+
+// Hold the old group open with another process before the leader moves.
+// Return the group observed before the move, then send a real group kill.
+func TestForceMovedLeaderAfterSuccessfulGroupKill(t *testing.T) {
+	if args := argsAfterDash(os.Args); len(args) == 1 && args[0] == "move" {
+		if _, err := waitGuardRelease(nil, scopeConfirmPolls); err != nil {
+			t.Fatal(err)
+		}
+		runMovedChild(t, guardStarted)
+		return
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	leader := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestForceMovedLeaderAfterSuccessfulGroupKill$", "--", "move")
+	leader.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
+	member := exec.CommandContext(ctx, "sleep", "15")
+	err := startScopedJob(leader, func() error {
+		member.SysProcAttr = &unix.SysProcAttr{Setpgid: true, Pgid: leader.Process.Pid}
+		return member.Start()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withProcessGroupID(t, nil)
+	signals := withPassthroughSignaller(t)
+	if err = newJobProcess(leader, "").force(); err != nil {
+		t.Error(err)
+	}
+	memberErr, leaderErr := member.Wait(), leader.Wait()
+	if len(*signals) != 1 || (*signals)[0] != (recordedSignal{-leader.Process.Pid, unix.SIGKILL}) {
+		t.Fatalf("group signals = %v", *signals)
+	}
+	assertGuardSignal(t, memberErr, unix.SIGKILL)
+	if leaderErr == nil || ctx.Err() != nil {
+		t.Fatalf("leader survived group kill, exit = %v, context = %v", leaderErr, ctx.Err())
+	}
+	checkKilledJobState(t, leader)
 }

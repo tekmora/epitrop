@@ -26,6 +26,7 @@ var (
 	processSignaller    = unix.Kill
 	processGroupID      = unix.Getpgid
 	procStatusReadFile  = os.ReadFile
+	procStatReadFile    = os.ReadFile
 	procCmdlineReadFile = os.ReadFile
 	shimProcessProbe    = unix.Kill
 )
@@ -108,15 +109,22 @@ func killProcess(target jobSignalTarget) error {
 			return nil
 		}
 	}
-	// The leader may have been replaced while opening the scope control.
+	return killAfterScopeFailure(target, err)
+}
+
+// Cleanup or a new run may have started while opening the scope control.
+func killAfterScopeFailure(target jobSignalTarget, scopeErr error) error {
 	if !target.current() {
-		return signalRecordReason(target, "job record changed")
+		return nil
 	}
 	if refusal := validateSignalTarget(target); refusal != nil {
-		return errors.Join(err, refusal)
+		if errors.Is(refusal, errProcessGone) {
+			return nil
+		}
+		return errors.Join(scopeErr, refusal)
 	}
 	if fallback := killValidatedGroup(target.PID); fallback != nil {
-		return errors.Join(err, fallback)
+		return errors.Join(scopeErr, fallback)
 	}
 	return nil
 }
@@ -227,7 +235,7 @@ func recordShimStale(target jobSignalTarget) bool {
 	if gone {
 		return true
 	}
-	reason, err := shimCmdlineMismatch(target)
+	reason, err := shimIdentityMismatch(target)
 	return err == nil && reason != ""
 }
 
@@ -280,7 +288,7 @@ func validateSignalShim(target jobSignalTarget) error {
 	if !held {
 		return signalRecordReason(target, "job lock is not held")
 	}
-	reason, err := shimCmdlineMismatch(target)
+	reason, err := shimIdentityMismatch(target)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ESRCH) {
 			return signalRecordError(target, errors.Join(errSignalRefused, errProcessGone, err))
@@ -303,6 +311,44 @@ func linuxProcessParent(pid int) (int, error) {
 		return 0, fmt.Errorf("PPid missing for %d", pid)
 	}
 	return strconv.Atoi(parent)
+}
+
+func shimIdentityMismatch(target jobSignalTarget) (string, error) {
+	reason, err := shimCmdlineMismatch(target)
+	if reason != "" || err != nil || target.ShimStartTicks == "" {
+		return reason, err
+	}
+	ticks, err := shimStartTicks(target.ShimPID)
+	if err != nil {
+		return "", err
+	}
+	if ticks != target.ShimStartTicks {
+		return "shim start time mismatch", nil
+	}
+	return "", nil
+}
+
+func shimStartTicks(pid int) (string, error) {
+	body, err := procStatReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return "", err
+	}
+	return parseStartTicks(string(body))
+}
+
+// proc_pid_stat(5) field 2 can contain spaces and closing parentheses.
+// The first field after its final ')' is field 3, and starttime is field 22.
+func parseStartTicks(stat string) (string, error) {
+	end := strings.LastIndexByte(stat, ')')
+	fields := strings.Fields(stat[end+1:])
+	const start = 22 - 3
+	if end < 0 || len(fields) <= start {
+		return "", errors.New("missing starttime in process stat")
+	}
+	if _, err := strconv.ParseUint(fields[start], 10, 64); err != nil {
+		return "", fmt.Errorf("invalid process starttime: %w", err)
+	}
+	return fields[start], nil
 }
 
 // shimCmdlineMismatch reads the shim's command line once and returns why it is not this

@@ -454,7 +454,7 @@ func (s *Supervisor) adoptIfFreshStart(ctx context.Context, job config.JobConfig
 	payload := map[string]any{"state": string(StateRunning), "pid": status.PID, "shim_pid": status.ShimPID, "since": status.Since, "sandbox": status.Sandbox}
 	_, err := s.appendJobEventIf(ctx, "job.adopted", job.Name, payload, func(curr eventlog.Job) bool {
 		return curr.LastEvent == st.LastEvent && curr.State == st.State && sameShimStart(curr, status) && curr.SupervisorStopped == st.SupervisorStopped &&
-			s.sameLiveStart(job, status)
+			s.sameLiveStart(status, validateSignalShim)
 	})
 	return err
 }
@@ -468,9 +468,7 @@ func (s *Supervisor) markedShimMatches(st eventlog.Job, status JobStatus) bool {
 	if !sameShimStart(st, status) {
 		return false
 	}
-	target := jobSignalTarget{Name: status.Name, PID: status.PID, ShimPID: status.ShimPID,
-		RecordPath: s.recordPath(status.Name), LockPath: s.lockPath(status.Name)}
-	return validateSignalTarget(target) == nil
+	return s.sameLiveStart(status, validateSignalTarget)
 }
 
 // recordInterrupted records the end of a job that was recorded running, holds no lock, and

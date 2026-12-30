@@ -398,7 +398,11 @@ func writeRecord(cfg shimConfig, pid int, started, scope string) error {
 	if err := os.MkdirAll(filepath.Dir(cfg.RecordPath), 0o750); err != nil {
 		return fmt.Errorf("job-shim: mkdir state dir: %w", err)
 	}
-	rec := jobRecord{Name: cfg.Name, PID: pid, ShimPID: os.Getpid(), StartedAt: started, LogPath: cfg.LogPath, Scope: scope}
+	ticks, err := shimStartTicks(os.Getpid())
+	if err != nil {
+		return fmt.Errorf("job-shim: read shim start time: %w", err)
+	}
+	rec := jobRecord{Name: cfg.Name, PID: pid, ShimPID: os.Getpid(), ShimStartTicks: ticks, StartedAt: started, LogPath: cfg.LogPath, Scope: scope}
 	body, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("job-shim: marshal record: %w", err)

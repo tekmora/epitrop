@@ -85,13 +85,14 @@ type JobStatus struct {
 }
 
 type jobSignalTarget struct {
-	Name       string
-	PID        int
-	ShimPID    int
-	Since      string
-	RecordPath string
-	LockPath   string
-	Scope      string
+	Name           string
+	PID            int
+	ShimPID        int
+	ShimStartTicks string
+	Since          string
+	RecordPath     string
+	LockPath       string
+	Scope          string
 }
 
 type Options struct {

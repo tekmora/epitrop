@@ -146,12 +146,17 @@ func (s *Supervisor) refusalStands(job config.JobConfig, refusal error) error {
 // job's restart policy decides on the next reconcile.
 func (s *Supervisor) endIfStale(ctx context.Context, job config.JobConfig, st eventlog.Job) (bool, error) {
 	status, target := s.statusAndTarget(job, st)
-	if status.State != StateRunning || !status.Stale {
+	if !staleChild(status, target) {
 		return false, nil
 	}
-	payload := map[string]any{"pid": status.PID, "shim_pid": status.ShimPID, "last_beat": status.LastBeat, "max_age_seconds": job.Heartbeat.MaxAgeSeconds}
+	payload := map[string]any{"pid": status.PID, "shim_pid": status.ShimPID, "max_age_seconds": job.Heartbeat.MaxAgeSeconds}
 	appended, err := s.appendJobEventIf(ctx, "job.stale", job.Name, payload, func(curr eventlog.Job) bool {
-		return curr.State == string(StateRunning) && sameShimStart(curr, status) && target.current() && validateSignalShim(target) == nil
+		if curr.State != string(StateRunning) || !sameShimStart(curr, status) {
+			return false
+		}
+		latest, live := s.statusAndTarget(job, curr)
+		payload["last_beat"] = latest.LastBeat
+		return live == target && staleChild(latest, live)
 	})
 	if err != nil || !appended {
 		return false, err

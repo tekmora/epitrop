@@ -15,13 +15,14 @@ import (
 )
 
 type jobRecord struct {
-	Name          string `json:"name"`
-	PID           int    `json:"pid"`
-	ShimPID       int    `json:"shim_pid"`
-	StartedAt     string `json:"started_at"`
-	LogPath       string `json:"log_path"`
-	Scope         string `json:"scope"`
-	scopeRecorded bool
+	Name           string `json:"name"`
+	PID            int    `json:"pid"`
+	ShimPID        int    `json:"shim_pid"`
+	ShimStartTicks string `json:"shim_start_ticks,omitempty"`
+	StartedAt      string `json:"started_at"`
+	LogPath        string `json:"log_path"`
+	Scope          string `json:"scope"`
+	scopeRecorded  bool
 }
 
 var jobRecordReadFile = os.ReadFile
@@ -37,13 +38,18 @@ func loadJobRecord(path string) (jobRecord, error) {
 	if err != nil {
 		return jobRecord{}, err
 	}
+	return decodeJobRecord(body)
+}
+
+func decodeJobRecord(body []byte) (jobRecord, error) {
 	// Only records written before the guard lack a scope key. An explicit
 	// empty string identifies a bare job, even if its pid has been reused.
 	var wire struct {
 		jobRecord
-		Scope json.RawMessage `json:"scope"`
+		Scope          json.RawMessage `json:"scope"`
+		ShimStartTicks json.RawMessage `json:"shim_start_ticks"`
 	}
-	if err = json.Unmarshal(body, &wire); err != nil {
+	if err := json.Unmarshal(body, &wire); err != nil {
 		return jobRecord{}, err
 	}
 	rec := wire.jobRecord
@@ -55,8 +61,16 @@ func loadJobRecord(path string) (jobRecord, error) {
 		if string(wire.Scope) == "null" {
 			return jobRecord{}, errors.New("null job scope")
 		}
-		if err = json.Unmarshal(wire.Scope, &rec.Scope); err != nil {
+		if err := json.Unmarshal(wire.Scope, &rec.Scope); err != nil {
 			return jobRecord{}, err
+		}
+	}
+	if wire.ShimStartTicks != nil {
+		if err := json.Unmarshal(wire.ShimStartTicks, &rec.ShimStartTicks); err != nil {
+			return jobRecord{}, err
+		}
+		if rec.ShimStartTicks == "" {
+			return jobRecord{}, errors.New("empty shim start time")
 		}
 	}
 	return rec, nil
@@ -86,9 +100,15 @@ func (s *Supervisor) statusAndTarget(job config.JobConfig, replayed eventlog.Job
 	return status, jobSignalTarget{}
 }
 
+// Cleanup keeps the lock after collection. A bare child can still be
+// running after leaving its group, so check parentage alone here.
+func staleChild(status JobStatus, target jobSignalTarget) bool {
+	return status.Stale && validateSignalParent(target) == nil
+}
+
 func (s *Supervisor) recordTarget(name string, rec jobRecord) jobSignalTarget {
 	return jobSignalTarget{Name: name, PID: rec.PID, ShimPID: rec.ShimPID, Since: rec.StartedAt,
-		RecordPath: s.recordPath(name), LockPath: s.lockPath(name), Scope: rec.Scope}
+		RecordPath: s.recordPath(name), LockPath: s.lockPath(name), Scope: rec.Scope, ShimStartTicks: rec.ShimStartTicks}
 }
 
 func (s *Supervisor) signalTarget(job config.JobConfig) (jobSignalTarget, error) {
@@ -101,13 +121,14 @@ func (s *Supervisor) signalTarget(job config.JobConfig) (jobSignalTarget, error)
 
 func (target jobSignalTarget) current() bool {
 	rec, ok := readJobRecord(target.RecordPath)
-	return ok && rec.PID == target.PID && rec.ShimPID == target.ShimPID && rec.StartedAt == target.Since && rec.Scope == target.Scope
+	return ok && rec.PID == target.PID && rec.ShimPID == target.ShimPID && rec.StartedAt == target.Since &&
+		rec.Scope == target.Scope && rec.ShimStartTicks == target.ShimStartTicks
 }
 
 // The append can wait behind another writer while a shim exits and
 // its successor publishes a new record.
-func (s *Supervisor) sameLiveStart(job config.JobConfig, status JobStatus) bool {
-	target, err := s.signalTarget(job)
-	return err == nil && target.PID == status.PID && target.ShimPID == status.ShimPID &&
-		target.Since == status.Since && validateSignalShim(target) == nil
+func (s *Supervisor) sameLiveStart(status JobStatus, validate func(jobSignalTarget) error) bool {
+	rec, ok := readJobRecord(s.recordPath(status.Name))
+	target := s.recordTarget(status.Name, rec)
+	return ok && target.PID == status.PID && target.ShimPID == status.ShimPID && target.Since == status.Since && validate(target) == nil
 }
