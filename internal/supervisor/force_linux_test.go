@@ -105,6 +105,7 @@ func guardKillFIFO(t *testing.T) string {
 		t.Fatal(err)
 	}
 	// Keep a reader open even if a regression kills the stand-in first.
+	// #nosec G304 -- path is the FIFO this helper made below a test folder
 	reader, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -279,6 +280,7 @@ func TestForceMovedLeaderAfterSuccessfulGroupKill(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
+	// #nosec G204 G702 -- the test binary runs itself with constant arguments
 	leader := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestForceMovedLeaderAfterSuccessfulGroupKill$", "--", "move")
 	leader.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
 	member := exec.CommandContext(ctx, "sleep", "15")

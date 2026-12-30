@@ -33,6 +33,7 @@ const maxJobRecordBytes = eventlog.MaxRecordBytes
 var jobRecordReadFile = readJobRecordFile
 
 func readJobRecordFile(path string) ([]byte, error) {
+	// #nosec G703 -- path is derived from configured state dir plus checked job name.
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -40,7 +41,7 @@ func readJobRecordFile(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("job record is not a regular file")
 	}
-	f, err := os.Open(path) // #nosec G304 -- path is derived from configured state dir plus checked job name.
+	f, err := os.Open(path) // #nosec G304 G703 -- path is derived from configured state dir plus checked job name.
 	if err != nil {
 		return nil, err
 	}

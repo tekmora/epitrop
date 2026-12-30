@@ -110,6 +110,7 @@ func guardCommand(scope string, parent int, argv []string, drop, death <-chan os
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), egressproxy.MaxRelayLife)
 	defer cancel()
+	// #nosec G204 G702 -- the argv is the job command the supervisor built from its config; starting it is the task of the guard
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.Env = guardChildEnv(os.Environ())
@@ -212,6 +213,7 @@ func openScopeKill(pid int, scope string) (*os.File, error) {
 		return nil, err
 	}
 	// Never create a missing kernel control file. OpenFile sets close-on-exec.
+	// #nosec G304 -- the path is a control file below the cgroup mount; guardCgroup checks the group against the scope
 	kill, err := os.OpenFile(filepath.Join(guardCgroupRoot, group, "cgroup.kill"), os.O_WRONLY, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open scope kill control: %w", err)

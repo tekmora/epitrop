@@ -112,6 +112,7 @@ kill)
 esac
 `
 	path := filepath.Join(dir, "systemctl")
+	// #nosec G306 -- the stand-in for systemctl must be executable; it lies in a test folder
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -291,6 +292,7 @@ func plantRecordFIFO(t *testing.T, path string) {
 	}
 	// A regressed reader waits for EOF. Release it on timeout so the test
 	// can report the failure and remove the FIFO before supervisor cleanup.
+	// #nosec G304 -- path is the FIFO this helper just made for the test
 	writer, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
 	if err != nil {
 		t.Fatal(err)

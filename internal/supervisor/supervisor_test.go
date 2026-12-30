@@ -2120,6 +2120,7 @@ func processExists(pid int) bool {
 }
 
 func processParent(pid int) (int, error) {
+	// #nosec G703 -- the path is /proc plus a numeric pid
 	body, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
 	if err != nil {
 		return 0, err

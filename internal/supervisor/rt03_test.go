@@ -371,6 +371,7 @@ func runSandboxArgv(t *testing.T, built jobCommand) ([]byte, error) {
 	var out []byte
 	var err error
 	if built.Scope == "" {
+		// #nosec G204 -- the argv is the sandbox command the test built
 		cmd := exec.CommandContext(ctx, built.Argv[0], built.Argv[1:]...)
 		cmd.Env = built.Env
 		out, err = cmd.CombinedOutput()

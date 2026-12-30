@@ -33,6 +33,7 @@ func TestGuardOrphanWithoutReadyReader(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	// #nosec G204 -- the script is a constant; marker and ready are test paths
 	cmd := exec.CommandContext(ctx, "/bin/bash", "-c", guardGrandchild, "grandchild", marker, "", ready)
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("grandchild without ready reader: %v (context: %v)", err, ctx.Err())

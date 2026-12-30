@@ -118,6 +118,7 @@ func testGuardIn(t *testing.T, root, mode, script string, extra ...string) *exec
 		parent++
 	}
 	args := []string{"-test.run=TestHelperProcessGuard", "--", mode, root, "--scope", oldScope, "--parent", strconv.Itoa(parent), "--", "/bin/sh", "-c", script, "child"}
+	// #nosec G204 G702 -- the test binary runs itself with arguments of the test
 	cmd := exec.CommandContext(testContext(t), os.Args[0], append(args, extra...)...)
 	cmd.Env = guardEnv([]string{"PATH=/usr/bin:/bin"})
 	cmd.Stdin = strings.NewReader(guardRelease)
@@ -303,6 +304,7 @@ wait "$!"`
 func TestGuardKillsGroupAfterParentDeath(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "child")
 	release := guardSyncFIFO(t, marker+".release")
+	// #nosec G204 G702 -- the test binary runs itself; marker lies in t.TempDir
 	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, "orphan")
 	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.CombinedOutput()
@@ -332,6 +334,7 @@ func checkOpenedKillFile(t *testing.T, mode string) {
 	t.Helper()
 	root := t.TempDir()
 	marker := filepath.Join(root, "child")
+	// #nosec G204 G702 -- the test binary runs itself; marker lies in t.TempDir
 	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, mode)
 	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.CombinedOutput()

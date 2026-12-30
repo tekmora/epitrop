@@ -27,7 +27,7 @@ func TestShimBinariesDispatchAllHelpers(t *testing.T) {
 	cli := filepath.Join(t.TempDir(), "epitropctl")
 	ctx, cancel := context.WithTimeout(t.Context(), serverBuildTimeout)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "go", "build", "-o", cli, "../epitropctl").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "go", "build", "-o", cli, "../epitropctl").CombinedOutput(); err != nil { // #nosec G204 -- fixed go build; only the output path in t.TempDir varies
 		t.Fatalf("build CLI: %v, %s", err, out)
 	}
 	for _, bin := range []string{buildServer(t), cli} {
@@ -39,6 +39,7 @@ func TestShimBinariesDispatchAllHelpers(t *testing.T) {
 			{supervisor.GuardCommand, "job guard:", 125},
 			{egressproxy.RelayCommand, "egress relay:", egressproxy.RelayFailed},
 		} {
+			// #nosec G204 -- bin is one of the two binaries this test built; the arguments are constants
 			cmd := exec.CommandContext(testContext(t), bin, tc.arg)
 			out, err := cmd.CombinedOutput()
 			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.code || !bytes.Contains(out, []byte(tc.diagnostic)) {

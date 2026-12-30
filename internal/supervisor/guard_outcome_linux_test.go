@@ -259,6 +259,7 @@ func guardSyncFIFO(t *testing.T, path string) *os.File {
 	if err := unix.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// #nosec G304 G703 -- path is the FIFO this helper just made for the test
 	f, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
 	if err != nil {
 		t.Fatal(err)

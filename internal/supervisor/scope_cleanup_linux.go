@@ -168,6 +168,7 @@ func runScopeControl(ctx context.Context, ctl string, args ...string) (string, e
 	call, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	// The command is resolved on PATH. Only validated unit names follow fixed switches.
+	// #nosec G204 -- ctl is the systemctl command name; only validated unit names follow fixed switches
 	cmd := exec.CommandContext(call, ctl, append([]string{"--user"}, args...)...)
 	cmd.WaitDelay = scopeCommandWaitDelay
 	// Unit descriptions can include the job arguments. Keep stderr out
