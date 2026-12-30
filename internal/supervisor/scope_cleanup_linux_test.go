@@ -27,7 +27,7 @@ func TestShimClearsPreviousScopeBeforeStart(t *testing.T) {
 		mode, refusal string
 		kills         int
 	}{
-		{"present", "", 1}, {"gone", "", 0}, {"collecting", "", 0}, {"raced", "", 1},
+		{"present", "", 1}, {"gone", "", 0}, {"collecting", "", 0}, {"raced", "", 1}, {"slow", "", 0},
 		{"unreachable", "cannot query user manager", 0}, {"stuck", "still present", 0}, {"unexpected", "unexpected systemctl response", 0},
 	} {
 		mode := tc.mode
@@ -91,6 +91,7 @@ case "$2" in
 list-units)
  test "$MODE" != unreachable || exit 4
  if test "$MODE" = unexpected; then echo unrelated.scope; exit 0; fi
+ if test "$MODE" = slow && test -e live; then rm live && exec sleep 5; fi
  if test "$MODE" = collecting && test -e live; then
    if test -e seen; then rm live || exit 9; else : > seen || exit 10; fi
  fi
