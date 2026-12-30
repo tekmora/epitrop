@@ -55,10 +55,10 @@ github.com/golang-jwt/jwt/v5 v5.4.0 h1:jJN4zDEjOuLrf58D7fEGYMrWDiGczMt+IavHmCc8l
 github.com/golang-jwt/jwt/v5 v5.4.0/go.mod h1:fxCRLWMO43lRc8nhHWY6LGqRcf+1gQWArsqaEUEa5bE=
 github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek=
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
-github.com/golusoris/golusoris v0.23.1 h1:xI5XE2m7lEvxxBfvtHo0S9gTD+x2Fi3JALuLDjPJLXw=
-github.com/golusoris/golusoris v0.23.1/go.mod h1:lhs3j7iCYK3SHzVXAdUXOh07VlCr7wEpqGUo1+/+RFk=
-github.com/golusoris/golusoris/core v0.14.1 h1:O7yw3VtfdI+PoUBYp73gZTGQB6orkv/A0KjeNnfRgH0=
-github.com/golusoris/golusoris/core v0.14.1/go.mod h1:28TYLYHXPzqz4vJ3m1K+L4nni+BrX4zMDtkPqAXwo14=
+github.com/golusoris/golusoris v0.23.2 h1:RfmgHlDBu+RAuNC4o+ai3A0SV/eIipMFbJl2ukODqkE=
+github.com/golusoris/golusoris v0.23.2/go.mod h1:Je0kYb8utQbWe2vBxSavjmXW8wpZw9pGQli9uGt3by8=
+github.com/golusoris/golusoris/core v0.14.2 h1:4Ka9mPzWRZ8xIqAxZ6xBh8DGoR3kvtbhmaJs3qyVoYI=
+github.com/golusoris/golusoris/core v0.14.2/go.mod h1:dFeey42MUS/57yhV5IUvT66DOgubv+6pMrGTjU7urqU=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
 github.com/google/jsonschema-go v0.4.3 h1:/DBOLZTfDow7pe2GmaJNhltueGTtDKICi8V8p+DQPd0=
