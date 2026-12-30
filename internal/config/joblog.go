@@ -78,9 +78,10 @@ func validateJobNamesAndLogPaths(jobs []JobConfig, eventLog EventLogConfig) erro
 // existing open target matches an existing entry.1 to entry.101 of any job
 // under (A).
 func validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
+	states, bases, stateErr := buildJobStateRecords(jobs, eventLog)
 	records := make([]jobLogRecord, 0, len(jobs))
 	for i := 0; i < len(jobs); i++ {
-		rec, err := buildJobLogRecord(jobs[i].LogPath, true)
+		rec, err := buildJobLogRecord(jobs[i].LogPath, bases)
 		if err != nil {
 			return fmt.Errorf("config: jobs/%d/log_path: %w", i, err)
 		}
@@ -89,13 +90,19 @@ func validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
 		}
 		records = append(records, rec)
 	}
-	if err := validateJobStatePaths(jobs, records, eventLog); err != nil {
-		return err
+	for _, state := range states {
+		if j, ok := conflictingJobLog(state.record, records); ok {
+			return fmt.Errorf("config: jobs/%d/log_path: job %q log %q or its rotations conflict with job %q %s %q", j, jobs[j].Name, jobs[j].LogPath, state.name, state.kind, state.path)
+		}
+	}
+	// Log errors and conflicts with earlier state files take precedence.
+	if stateErr != nil {
+		return stateErr
 	}
 	return validateJobLogRotatedNames(jobs, records)
 }
 
-func buildJobLogRecord(path string, includeDirs bool) (jobLogRecord, error) {
+func buildJobLogRecord(path string, stateBases []string) (jobLogRecord, error) {
 	open, entry, via, err := jobLogKeys(path)
 	if err != nil {
 		return jobLogRecord{}, err
@@ -105,12 +112,9 @@ func buildJobLogRecord(path string, includeDirs bool) (jobLogRecord, error) {
 	if entry != open {
 		entryFold = foldLogPath(entry)
 	}
-	var dirs []foldedLogPath
-	if includeDirs {
-		dirs, err = jobLogDirs(path, via)
-		if err != nil {
-			return jobLogRecord{}, err
-		}
+	dirs, err := jobLogDirs(path, via, stateBases)
+	if err != nil {
+		return jobLogRecord{}, err
 	}
 	return jobLogRecord{
 		open:      open,
@@ -125,33 +129,33 @@ func buildJobLogRecord(path string, includeDirs bool) (jobLogRecord, error) {
 }
 
 // MkdirAll sees a cleaned directory. Following a link before .. can send
-// the open through different directories, so keep both walks when they differ.
-func jobLogDirs(path string, via []string) ([]foldedLogPath, error) {
+// the open through different directories, so check both walks.
+func jobLogDirs(path string, via, stateBases []string) ([]foldedLogPath, error) {
+	if len(stateBases) == 0 {
+		return nil, nil
+	}
 	dir, err := unresolvedAbs(filepath.Dir(path))
 	if err != nil {
 		return nil, err
 	}
 	_, mkdirVia := walkLogPath(dir)
 	openDirs := via[:max(0, len(via)-1)]
-	dirs := foldLogWalk(openDirs, foldLogPath)
-	if len(mkdirVia) > len(openDirs) || !slices.Equal(mkdirVia, openDirs[:len(mkdirVia)]) {
-		dirs = append(dirs, foldLogWalk(mkdirVia, foldLogPath)...)
-	}
-	return dirs, nil
-}
-
-func foldLogWalk(names []string, fold func(string) foldedLogPath) []foldedLogPath {
-	dirs := make([]foldedLogPath, len(names))
-	for i, name := range names {
-		if i > 0 && name != names[i-1] && filepath.Dir(name) == names[i-1] && statExisting(names[i-1]) == nil {
-			// A missing parent already has the child's deepest existing prefix.
-			dirs[i] = dirs[i-1]
-			dirs[i].tail = append(dirs[i].tail, filepath.Base(name))
-		} else {
-			dirs[i] = fold(name)
+	seen := make(map[string]bool)
+	var dirs []foldedLogPath
+	for _, walk := range [...][]string{openDirs, mkdirVia} {
+		for _, name := range walk {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			// Rule (B) requires an EqualFold match on the last tail component.
+			base := filepath.Base(name)
+			if slices.ContainsFunc(stateBases, func(b string) bool { return strings.EqualFold(base, b) }) {
+				dirs = append(dirs, foldLogPath(name))
+			}
 		}
 	}
-	return dirs
+	return dirs, nil
 }
 
 func foldRotatedCandidates(open, entry string) []foldedLogPath {

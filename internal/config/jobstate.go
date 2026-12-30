@@ -18,22 +18,34 @@ func (log EventLogConfig) JobLockPath(name string) string {
 	return filepath.Join(log.Dir, "jobs", name+".lock")
 }
 
-func validateJobStatePaths(jobs []JobConfig, logs []jobLogRecord, eventLog EventLogConfig) error {
-	for i := 0; i < len(jobs); i++ {
+type jobStateRecord struct {
+	name, kind, path string
+	record           jobLogRecord
+}
+
+func buildJobStateRecords(jobs []JobConfig, eventLog EventLogConfig) ([]jobStateRecord, []string, error) {
+	states := make([]jobStateRecord, 0, 2*len(jobs))
+	bases := make([]string, 0, 2*len(jobs))
+	for i := range jobs {
 		name := jobs[i].Name
-		for _, file := range [...]struct{ kind, path string }{
-			{"record", eventLog.JobRecordPath(name)}, {"lock", eventLog.JobLockPath(name)},
+		for _, file := range [...]jobStateRecord{
+			{name: name, kind: "record", path: eventLog.JobRecordPath(name)},
+			{name: name, kind: "lock", path: eventLog.JobLockPath(name)},
 		} {
-			state, err := buildJobLogRecord(file.path, false)
+			state, err := buildJobLogRecord(file.path, nil)
 			if err != nil {
-				return fmt.Errorf("config: job %q %s: %w", name, file.kind, err)
+				return states, bases, fmt.Errorf("config: job %q %s: %w", name, file.kind, err)
 			}
-			if j, ok := conflictingJobLog(state, logs); ok {
-				return fmt.Errorf("config: jobs/%d/log_path: job %q log %q or its rotations conflict with job %q %s %q", j, jobs[j].Name, jobs[j].LogPath, name, file.kind, file.path)
+			file.record = state
+			states = append(states, file)
+			open, entry := filepath.Base(state.open), filepath.Base(state.entry)
+			bases = append(bases, open)
+			if entry != open {
+				bases = append(bases, entry)
 			}
 		}
 	}
-	return nil
+	return states, bases, nil
 }
 
 func conflictingJobLog(state jobLogRecord, logs []jobLogRecord) (int, bool) {
