@@ -27,7 +27,9 @@ func TestShimBinariesDispatchAllHelpers(t *testing.T) {
 	cli := filepath.Join(t.TempDir(), "epitropctl")
 	ctx, cancel := context.WithTimeout(t.Context(), serverBuildTimeout)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "go", "build", "-o", cli, "../epitropctl").CombinedOutput(); err != nil { // #nosec G204 -- fixed go build; only the output path in t.TempDir varies
+	// #nosec G204 -- fixed go build; only the output path in t.TempDir varies
+	build := exec.CommandContext(ctx, "go", "build", "-o", cli, "../epitropctl")
+	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build CLI: %v, %s", err, out)
 	}
 	for _, bin := range []string{buildServer(t), cli} {

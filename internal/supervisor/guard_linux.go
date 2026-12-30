@@ -110,7 +110,7 @@ func guardCommand(scope string, parent int, argv []string, drop, death <-chan os
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), egressproxy.MaxRelayLife)
 	defer cancel()
-	// #nosec G204 G702 -- the argv is the job command the supervisor built from its config; starting it is the task of the guard
+	// #nosec G204 G702 -- the guard runs the command it is given, as its caller: the shim passes the job command
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.Env = guardChildEnv(os.Environ())

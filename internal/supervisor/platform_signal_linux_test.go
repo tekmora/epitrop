@@ -477,7 +477,8 @@ func checkKilledJobState(t *testing.T, cmd *exec.Cmd) {
 	if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
 		t.Fatalf("job ended as %v, want it killed, not left to finish", cmd.ProcessState)
 	}
-	if _, err := os.Stat(filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid))); !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- the path is /proc plus the pid of the test job
+	_, err := os.Stat(filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid))) // #nosec G703 -- the path is /proc plus the pid of the test job
+	if !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("/proc entry of the killed job: %v, want it gone", err)
 	}
 }

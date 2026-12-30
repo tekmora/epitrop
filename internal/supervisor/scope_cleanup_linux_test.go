@@ -113,7 +113,8 @@ esac
 `
 	path := filepath.Join(dir, "systemctl")
 	// #nosec G306 -- the stand-in for systemctl must be executable; it lies in a test folder
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+	err := os.WriteFile(path, []byte(script), 0o700)
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("MODE", mode)

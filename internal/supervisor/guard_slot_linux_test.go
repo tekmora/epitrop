@@ -28,7 +28,8 @@ func TestGuardLostAckSlotStartOnce(t *testing.T) {
 	if err != nil || !end.Recorded || end.Code == nil || *end.Code != 125 {
 		t.Fatalf("slot end = %+v, %v, want recorded guard failure", end, err)
 	}
-	if marker, err := os.ReadFile(path); err != nil || string(marker) != "done" { // #nosec G304 -- path is the marker file of this test
+	marker, err := os.ReadFile(path) // #nosec G304 -- path is the marker file of this test
+	if err != nil || string(marker) != "done" {
 		t.Fatalf("child work = %q, %v", marker, err)
 	}
 }
