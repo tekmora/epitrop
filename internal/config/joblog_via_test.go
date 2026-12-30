@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -57,6 +59,20 @@ func TestLoadJobLogPathMkdirThroughJobState(t *testing.T) {
 	if err := loadJobStateLog(t, dir, "jobs/link/../ordinary/out"); err != nil {
 		t.Fatalf("log outside reserved names: %v", err)
 	}
+}
+
+func TestLoadJobLogPathOpenThroughJobState(t *testing.T) {
+	dir := newResolvedTempDir(t)
+	jobs := filepath.Join(dir, "jobs")
+	sub := filepath.Join(jobs, "sub")
+	logs := newResolvedTempDir(t)
+	mustMkdirAlias(t, jobs)
+	mustMkdirAlias(t, sub)
+	mustSymlink(t, sub, filepath.Join(logs, "link"))
+
+	// MkdirAll gets a path without the .., so only the open uses the state path.
+	assertStateLogRefused(t, dir, jobs+"/job-b.json/../out", "record")
+	assertStateLogRefused(t, dir, logs+"/link/../job-b.json/out", "record")
 }
 
 func TestLoadSecondJobLogPathThroughJobState(t *testing.T) {
@@ -198,5 +214,78 @@ func mustSymlink(t *testing.T, target, link string) {
 	t.Helper()
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatalf("Symlink(%s -> %s) = %v, want nil", link, target, err)
+	}
+}
+
+func TestJobLogPathDirectoryFolds(t *testing.T) {
+	existing, link := newNestedJobLogAlias(t)
+	root := filepath.Dir(link)
+	for _, tc := range []struct {
+		name, dir string
+		separate  bool
+	}{
+		{"missing", root + "/a/b/c", false},
+		{"part_existing", existing + "/a/b", false},
+		{"link", link + "/a/b", false},
+		{"link_parent", link + "/../a/b", true},
+		{"missing_parent", root + "/a/b/../c", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := tc.dir + "/job.log"
+			rec, err := buildJobLogRecord(path, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, names := walkLogPath(tc.dir)
+			if tc.separate {
+				_, cleaned := walkLogPath(filepath.Dir(path))
+				names = append(names, cleaned...)
+			}
+			assertLogWalkFolds(t, rec.dirs, names)
+		})
+	}
+}
+
+func assertLogWalkFolds(t *testing.T, dirs []foldedLogPath, names []string) {
+	t.Helper()
+	if len(dirs) != len(names) {
+		t.Fatalf("got %d directories, want %d", len(dirs), len(names))
+	}
+	for i, name := range names {
+		got, want := dirs[i], foldLogPath(name)
+		if !sameFoldedLogPrefix(got, want) || got.root != want.root || !slices.Equal(got.tail, want.tail) {
+			t.Fatalf("directory %d %q: got %+v, want %+v", i, name, got, want)
+		}
+	}
+}
+
+func TestLogPathDeepMissingWalk(t *testing.T) {
+	const depth = 1000
+	root := newAliasTempDir(t)
+	_, names := walkLogPath(filepath.Join(root, strings.Repeat("x/", depth)))
+	// Only the first missing name needs a full ancestor search.
+	calls := 0
+	dirs := foldLogWalk(names[len(names)-depth:], func(name string) foldedLogPath {
+		calls++
+		if calls > 1 {
+			t.Fatalf("repeated ancestor search at %q", name)
+		}
+		return foldLogPath(name)
+	})
+	if len(dirs) != depth || len(dirs[depth-1].tail) != depth {
+		t.Fatalf("expected %d missing directories and tail components", depth)
+	}
+}
+
+func TestJobStateRecordSkipsDirs(t *testing.T) {
+	log := EventLogConfig{Dir: t.TempDir()}
+	for _, path := range []string{log.JobRecordPath("job"), log.JobLockPath("job")} {
+		state, err := buildJobLogRecord(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(state.dirs) != 0 {
+			t.Errorf("%s: folded %d unused directories", path, len(state.dirs))
+		}
 	}
 }

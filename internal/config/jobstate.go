@@ -24,7 +24,7 @@ func validateJobStatePaths(jobs []JobConfig, logs []jobLogRecord, eventLog Event
 		for _, file := range [...]struct{ kind, path string }{
 			{"record", eventLog.JobRecordPath(name)}, {"lock", eventLog.JobLockPath(name)},
 		} {
-			state, err := buildJobLogRecord(file.path)
+			state, err := buildJobLogRecord(file.path, false)
 			if err != nil {
 				return fmt.Errorf("config: job %q %s: %w", name, file.kind, err)
 			}

@@ -80,7 +80,7 @@ func validateJobNamesAndLogPaths(jobs []JobConfig, eventLog EventLogConfig) erro
 func validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
 	records := make([]jobLogRecord, 0, len(jobs))
 	for i := 0; i < len(jobs); i++ {
-		rec, err := buildJobLogRecord(jobs[i].LogPath)
+		rec, err := buildJobLogRecord(jobs[i].LogPath, true)
 		if err != nil {
 			return fmt.Errorf("config: jobs/%d/log_path: %w", i, err)
 		}
@@ -95,7 +95,7 @@ func validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
 	return validateJobLogRotatedNames(jobs, records)
 }
 
-func buildJobLogRecord(path string) (jobLogRecord, error) {
+func buildJobLogRecord(path string, includeDirs bool) (jobLogRecord, error) {
 	open, entry, via, err := jobLogKeys(path)
 	if err != nil {
 		return jobLogRecord{}, err
@@ -105,20 +105,12 @@ func buildJobLogRecord(path string) (jobLogRecord, error) {
 	if entry != open {
 		entryFold = foldLogPath(entry)
 	}
-	// Count every name before the open target and the entire walk of the
-	// directory passed to MkdirAll. filepath.Dir cleans .. before following
-	// links, so the two walks can reach different directories.
-	dir, err := unresolvedAbs(filepath.Dir(path))
-	if err != nil {
-		return jobLogRecord{}, err
-	}
-	_, mkdirVia := walkLogPath(dir)
 	var dirs []foldedLogPath
-	for i := 0; i+1 < len(via); i++ {
-		dirs = append(dirs, foldLogPath(via[i]))
-	}
-	for _, name := range mkdirVia {
-		dirs = append(dirs, foldLogPath(name))
+	if includeDirs {
+		dirs, err = jobLogDirs(path, via)
+		if err != nil {
+			return jobLogRecord{}, err
+		}
 	}
 	return jobLogRecord{
 		open:      open,
@@ -130,6 +122,36 @@ func buildJobLogRecord(path string) (jobLogRecord, error) {
 		rotBases:  foldRotatedCandidates(open, entry),
 		rotVia:    foldRotatedVia(via),
 	}, nil
+}
+
+// MkdirAll sees a cleaned directory. Following a link before .. can send
+// the open through different directories, so keep both walks when they differ.
+func jobLogDirs(path string, via []string) ([]foldedLogPath, error) {
+	dir, err := unresolvedAbs(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	_, mkdirVia := walkLogPath(dir)
+	openDirs := via[:max(0, len(via)-1)]
+	dirs := foldLogWalk(openDirs, foldLogPath)
+	if len(mkdirVia) > len(openDirs) || !slices.Equal(mkdirVia, openDirs[:len(mkdirVia)]) {
+		dirs = append(dirs, foldLogWalk(mkdirVia, foldLogPath)...)
+	}
+	return dirs, nil
+}
+
+func foldLogWalk(names []string, fold func(string) foldedLogPath) []foldedLogPath {
+	dirs := make([]foldedLogPath, len(names))
+	for i, name := range names {
+		if i > 0 && name != names[i-1] && filepath.Dir(name) == names[i-1] && statExisting(names[i-1]) == nil {
+			// A missing parent already has the child's deepest existing prefix.
+			dirs[i] = dirs[i-1]
+			dirs[i].tail = append(dirs[i].tail, filepath.Base(name))
+		} else {
+			dirs[i] = fold(name)
+		}
+	}
+	return dirs
 }
 
 func foldRotatedCandidates(open, entry string) []foldedLogPath {

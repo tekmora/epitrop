@@ -8,6 +8,7 @@ package supervisor
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -17,6 +18,26 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+func TestGuardOrphanWithoutReadyReader(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "child")
+	ready := filepath.Join(dir, "ready")
+	if err := unix.Mkfifo(ready, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A queued cleanup byte lets the grandchild exit as soon as it signals readiness.
+	release := guardSyncFIFO(t, marker+".release")
+	if _, err := release.WriteString("1"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/bash", "-c", guardGrandchild, "grandchild", marker, "", ready)
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("grandchild without ready reader: %v (context: %v)", err, ctx.Err())
+	}
+}
 
 // Remove the marker in the first query before returning its deadline error.
 // Only the fresh query needs to start the manager process.

@@ -257,6 +257,12 @@ func TestConfirmJobScopeRefusesGuardImageImmediately(t *testing.T) {
 	}
 }
 
+// The grandchild has no parent-death signal. Open both FIFOs read-write
+// so losing the helper cannot block either open before the timed read.
+const guardGrandchild = `exec 3<>"$1.release" || exit 1
+exec 4<>"$3" || exit 1
+echo "$$" > "$1.grandchild" && printf r >&4 && read -r -t 15 -n 1 <&3`
+
 // Exit with a running child so Linux, not a test double, delivers SIGUSR1.
 // The guard and its descendants inherit the stderr pipe. All must exit for EOF.
 func TestHelperGuardParent(t *testing.T) {
@@ -275,12 +281,7 @@ echo "$$" > "$1" || exit 1
 		// write so the test can check which file received it.
 		script += `printf r > "$3"; ` + boundedLoop(`if test -s "$2.opened" || test -s "$2"; then exit 0; fi;`, testPollInterval, 1500)
 	} else {
-		// The grandchild shares the group but has no parent-death signal.
-		// Announce readiness only once it can accept a cleanup byte.
-		script += `/bin/bash -c '
-exec 3<>"$1.release" || exit 1
-echo "$$" > "$1.grandchild" && printf r > "$3" && read -r -t 15 -n 1 <&3
-' grandchild "$@" &
+		script += `/bin/bash -c '` + guardGrandchild + `' grandchild "$@" &
 wait "$!"`
 	}
 	runtime.LockOSThread()
