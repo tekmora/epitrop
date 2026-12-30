@@ -105,11 +105,20 @@ func buildJobLogRecord(path string) (jobLogRecord, error) {
 	if entry != open {
 		entryFold = foldLogPath(entry)
 	}
-	// The walk includes links and missing directories, then the open target.
-	// Only the preceding names can be used as directories.
+	// Count every name before the open target and the entire walk of the
+	// directory passed to MkdirAll. filepath.Dir cleans .. before following
+	// links, so the two walks can reach different directories.
+	dir, err := unresolvedAbs(filepath.Dir(path))
+	if err != nil {
+		return jobLogRecord{}, err
+	}
+	_, mkdirVia := walkLogPath(dir)
 	var dirs []foldedLogPath
 	for i := 0; i+1 < len(via); i++ {
 		dirs = append(dirs, foldLogPath(via[i]))
+	}
+	for _, name := range mkdirVia {
+		dirs = append(dirs, foldLogPath(name))
 	}
 	return jobLogRecord{
 		open:      open,

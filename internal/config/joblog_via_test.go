@@ -38,6 +38,38 @@ func TestLoadJobLogPathThroughJobState(t *testing.T) {
 	}
 }
 
+func TestLoadJobLogPathMkdirThroughJobState(t *testing.T) {
+	dir := newResolvedTempDir(t)
+	jobs := filepath.Join(dir, "jobs")
+	logs := newResolvedTempDir(t)
+	sub := filepath.Join(logs, "sub")
+	mustMkdirAlias(t, jobs)
+	mustMkdirAlias(t, sub)
+	mustMkdirAlias(t, filepath.Join(logs, "job-b.json"))
+	mustMkdirAlias(t, filepath.Join(logs, "ordinary"))
+	link := filepath.Join(jobs, "link")
+	mustSymlink(t, sub, link)
+
+	// The open climbs out of sub, but MkdirAll starts back in jobs.
+	assertStateLogRefused(t, dir, link+"/../job-b.json/out", "record")
+	t.Chdir(dir)
+	assertStateLogRefused(t, dir, "jobs/link/../job-b.json/sub/out", "record")
+	if err := loadJobStateLog(t, dir, "jobs/link/../ordinary/out"); err != nil {
+		t.Fatalf("log outside reserved names: %v", err)
+	}
+}
+
+func TestLoadSecondJobLogPathThroughJobState(t *testing.T) {
+	dir := newAliasTempDir(t)
+	path := filepath.Join(dir, "jobs", "job-a.lock", "out")
+	body := fmt.Sprintf(`{"event_log":{"dir":%q},`, dir) + twoJobsLogPathConfig(filepath.Join(dir, "a.log"), path)[1:]
+	_, err := Load(testContext(t), writeConfig(t, body))
+	if err == nil {
+		t.Fatalf("accepted %s as log_path of the second job", path)
+	}
+	assertErrorContains(t, err, []string{"jobs/1/log_path", fmt.Sprintf("%q", path), `job "job-a" lock`})
+}
+
 func TestLoadJobLogPathBesideJobState(t *testing.T) {
 	for _, tc := range []struct{ name, path string }{
 		{"beside", "jobs/output.log"},

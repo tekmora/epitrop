@@ -258,7 +258,7 @@ func TestConfirmJobScopeRefusesGuardImageImmediately(t *testing.T) {
 }
 
 // Exit with a running child so Linux, not a test double, delivers SIGUSR1.
-// The guard and its child inherit the stderr pipe. Both must die for EOF.
+// The guard and its descendants inherit the stderr pipe. All must exit for EOF.
 func TestHelperGuardParent(t *testing.T) {
 	args := argsAfterDash(os.Args)
 	if len(args) == 0 {
@@ -268,13 +268,20 @@ func TestHelperGuardParent(t *testing.T) {
 	script := `for fd in /proc/self/fd/*; do
   if test "$fd" -ef "$2"; then echo leaked; exit 1; fi
 done
-echo "$$" > "$1" && printf r > "$3"; `
+echo "$$" > "$1" || exit 1
+`
 	if args[1] != "orphan" {
 		// A regular file cannot kill a cgroup. End the child on either
 		// write so the test can check which file received it.
-		script += boundedLoop(`if test -s "$2.opened" || test -s "$2"; then exit 0; fi;`, testPollInterval, 1500)
+		script += `printf r > "$3"; ` + boundedLoop(`if test -s "$2.opened" || test -s "$2"; then exit 0; fi;`, testPollInterval, 1500)
 	} else {
-		script += "exec sleep 15"
+		// The grandchild shares the group but has no parent-death signal.
+		// Announce readiness only once it can accept a cleanup byte.
+		script += `/bin/bash -c '
+exec 3<>"$1.release" || exit 1
+echo "$$" > "$1.grandchild" && printf r > "$3" && read -r -t 15 -n 1 <&3
+' grandchild "$@" &
+wait "$!"`
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -294,21 +301,24 @@ echo "$$" > "$1" && printf r > "$3"; `
 
 func TestGuardKillsGroupAfterParentDeath(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "child")
+	release := guardSyncFIFO(t, marker+".release")
 	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, "orphan")
 	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil || bytes.Count(out, []byte("no space left on device, killing process group")) != 1 {
-		t.Fatalf("guard after parent exit = %q, %v, want one group kill and closed pipe", out, err)
+		t.Errorf("guard after parent exit = %q, %v, want one group kill and closed pipe", out, err)
+		if _, writeErr := release.WriteString("1"); writeErr != nil {
+			t.Errorf("release grandchild: %v", writeErr)
+		}
 	}
-	body, err := os.ReadFile(marker)
-	if err != nil {
-		t.Fatal(err)
+	for _, path := range []string{marker, marker + ".grandchild"} {
+		body := mustReadLogFile(t, path)
+		pid, parseErr := strconv.Atoi(strings.TrimSpace(string(body)))
+		if parseErr != nil || pid <= 1 {
+			t.Fatalf("invalid pid in %s: %q", path, body)
+		}
+		waitForProcessGone(t, pid)
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(body)))
-	if err != nil || pid <= 1 {
-		t.Fatalf("invalid child pid %q", body)
-	}
-	waitForProcessGone(t, pid)
 }
 
 func TestGuardUsesOpenedKillFileAfterParentDeath(t *testing.T) {
