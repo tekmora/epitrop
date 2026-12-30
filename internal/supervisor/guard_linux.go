@@ -240,14 +240,14 @@ func endGuardScope(kill *os.File) error {
 	return errors.Join(logErr, unix.Kill(-pgid, unix.SIGKILL))
 }
 
-// The lower-case name cannot collide with an env_allow entry. Preserve a
-// job's own GOMAXPROCS without putting its value on argv.
-const savedJobProcs = "epitrop_job_GOMAXPROCS="
+// env_allow accepts only upper-case names. Hide the job's Go settings from
+// the guard runtime so its diagnostics cannot refresh a stale job's log.
+const savedJobPrefix = "epitrop_job_"
 
 func guardEnv(env []string) []string {
 	for i := 0; i < len(env); i++ {
-		if value, ok := strings.CutPrefix(env[i], relayProcsEnv+"="); ok {
-			env[i] = savedJobProcs + value
+		if strings.HasPrefix(env[i], "GO") {
+			env[i] = savedJobPrefix + env[i]
 		}
 	}
 	return append(env, relayProcsEnv+"="+strconv.Itoa(egressproxy.RelayProcs))
@@ -259,10 +259,7 @@ func guardChildEnv(env []string) []string {
 		if strings.HasPrefix(env[i], relayProcsEnv+"=") {
 			continue
 		}
-		if value, ok := strings.CutPrefix(env[i], savedJobProcs); ok {
-			env[i] = relayProcsEnv + "=" + value
-		}
-		out = append(out, env[i])
+		out = append(out, strings.TrimPrefix(env[i], savedJobPrefix))
 	}
 	return out
 }

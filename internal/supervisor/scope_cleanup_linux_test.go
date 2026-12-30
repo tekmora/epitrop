@@ -201,19 +201,23 @@ func checkShimCleansScope(t *testing.T, mode string, refuse bool, kills int) {
 	}
 }
 
-// The survivor holds the log pipe. Draining first would run into the drain
-// timeout and leave its error in the result.
+// The survivor holds the log pipe. Draining first would wait for the whole
+// drain timeout, which ends without an error.
 func TestShimEndsSurvivorBeforeDrain(t *testing.T) {
 	cfg := validShimConfig(t, "survivor")
-	cfg.StopGraceSeconds = 5
+	cfg.StopGraceSeconds = 15
 	dir := fakeScopeManager(t, "present")
-	cfg.Command = []string{"/bin/sh", "-c", `sleep 30 & echo $! > "$1/survivor"`, "job", dir}
+	cfg.Command = []string{"/bin/sh", "-c", `sleep 60 & echo $! > "$1/survivor"`, "job", dir}
 	fakeKillControl(t, "/app.slice/"+oldScope, false)
 	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
 	defer closeLogForShim(log)
 	command := scopedTestCommand(t, "inside", cfg.Command)
+	start := time.Now()
 	if err := runBuiltJob(testContext(t), cfg, command, log, ""); err != nil {
-		t.Fatalf("runBuiltJob = %v, want the survivor gone before the drain", err)
+		t.Fatalf("runBuiltJob = %v, want nil", err)
+	}
+	if took := time.Since(start); took >= shimDrainTimeout(cfg.StopGraceSeconds) {
+		t.Errorf("runBuiltJob took %s, the drain waited for the survivor", took)
 	}
 	checkScopeCleanup(t, dir, 1)
 }

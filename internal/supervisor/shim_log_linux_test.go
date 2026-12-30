@@ -159,23 +159,10 @@ type blockedGuardLog struct{ blockedLineWriter }
 
 func (*blockedGuardLog) Close() error { return nil }
 
-func waitForGuardWriteBeforeCleanup(t *testing.T, entered <-chan struct{}) {
-	t.Helper()
-	// Hold the copier in Write before the first cleanup query.
-	control := scopeControl
-	t.Cleanup(func() { scopeControl = control })
-	wait := sync.OnceFunc(func() { awaitWriteEntry(t, entered) })
-	scopeControl = func(ctx context.Context, ctl string, args ...string) (string, error) {
-		wait()
-		return control(ctx, ctl, args...)
-	}
-}
-
 func TestGuardBlockedRefusalOutput(t *testing.T) {
 	cfg := validShimConfig(t, "refusal")
 	dir := fakeScopeManager(t, "present")
 	fakeKillControl(t, "/app.slice/"+oldScope, false)
-	command := scopedTestCommand(t, "fork-error", cfg.Command)
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
@@ -183,7 +170,6 @@ func TestGuardBlockedRefusalOutput(t *testing.T) {
 	defer guardTimer.Stop()
 	writer := &blockedGuardLog{blockedLineWriter{entered: entered, release: release}}
 	log := &rotatingLog{file: writer, maxBytes: logReadBufferBytes}
-	waitForGuardWriteBeforeCleanup(t, entered)
 	drain := drainRefused
 	t.Cleanup(func() { drainRefused = drain })
 	failed := errors.New("drain failed")
@@ -198,7 +184,7 @@ func TestGuardBlockedRefusalOutput(t *testing.T) {
 		unblock()
 		return errors.Join(drain(out, timeout), failed)
 	}
-	err := runBuiltJob(testContext(t), cfg, command, log, "")
+	err := refuseWithBlockedWriter(t, cfg, log, entered)
 	if !errors.Is(err, errGuardRefused) || !errors.Is(err, failed) {
 		t.Fatalf("want refusal and drain errors, got %v", err)
 	}
@@ -210,6 +196,19 @@ func TestGuardBlockedRefusalOutput(t *testing.T) {
 	if !found || !strings.Contains(before, "start /bin/sh") || after != "see the job.refused event\n" {
 		t.Fatalf("want guard output before refusal pointer, got %q", body)
 	}
+}
+
+func refuseWithBlockedWriter(t *testing.T, cfg shimConfig, log *rotatingLog, entered <-chan struct{}) error {
+	t.Helper()
+	command := scopedTestCommand(t, "fork-error", cfg.Command)
+	out, job, started, err := startConfirmedJob(testContext(t), cfg, command, log)
+	if started != "" || !errors.Is(err, errGuardRefused) {
+		t.Fatalf("want guard refusal, got %q, %v", started, err)
+	}
+	// Wait for the copier before finishScope starts the cleanup deadline.
+	awaitWriteEntry(t, entered)
+	_, cleanupErr := job.finishScope()
+	return refuseLaunch(cfg, log.lineWriter(), out, err, cleanupErr, "")
 }
 
 func TestGuardFlushAfterFailedRefusal(t *testing.T) {
@@ -401,16 +400,21 @@ func TestScopeUnexpectedOutputPrivate(t *testing.T) {
 }
 
 func TestScopeClearedBeforeRefusal(t *testing.T) {
-	for _, phase := range []string{"hosts", "launch"} {
+	for _, phase := range []string{"proxy", "hosts", "launch"} {
 		t.Run(phase, func(t *testing.T) {
 			cfg := previousScopeJob(t, "present")
 			missing := filepath.Join(t.TempDir(), "missing")
 			want := "job-shim: start "
-			if phase == "hosts" {
+			switch phase {
+			case "proxy":
+				cfg.Sandbox = config.SandboxConfig{Mode: "enforce", Network: "proxy", Destinations: proxyTestDestinations(1)}
+				t.Setenv("TMPDIR", missing)
+				want = "egress proxy: "
+			case "hosts":
 				cfg.Sandbox = config.SandboxConfig{Mode: "enforce", Network: "none"}
 				t.Setenv("TMPDIR", missing)
 				want = "job-shim: hosts directory:"
-			} else {
+			default:
 				cfg.Command = []string{missing}
 			}
 			err := runShim(cfg)

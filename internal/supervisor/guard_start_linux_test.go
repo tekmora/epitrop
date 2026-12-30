@@ -11,13 +11,68 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jonboulle/clockwork"
+	"github.com/tekmora/epitrop/internal/config"
 	"github.com/tekmora/epitrop/internal/eventlog"
 	"golang.org/x/sys/unix"
 )
+
+func TestGuardJobEnvironment(t *testing.T) {
+	sandbox := config.SandboxConfig{EnvAllow: []string{savedJobPrefix + "GODEBUG"}}
+	if err := config.ValidateSandbox(sandbox); err == nil || !strings.Contains(err.Error(), "invalid name") {
+		t.Fatalf("private guard name in env_allow: %v, want invalid name", err)
+	}
+	for _, entry := range []string{
+		"GODEBUG=schedtrace=100", "GOTRACEBACK=all", "GOGC=off", "GOMEMLIMIT=64MiB",
+		"GOOGLE_API_KEY=a=b", "GO=", "GODEBUG=",
+	} {
+		env := []string{"GOMAXPROCS=8", "LANG=C", entry, "XGO=GO"}
+		guarded := guardEnv(slices.Clone(env))
+		want := []string{savedJobPrefix + env[0], env[1], savedJobPrefix + entry, env[3], "GOMAXPROCS=2"}
+		if !slices.Equal(guarded, want) {
+			t.Errorf("guard env = %q, want %q", guarded, want)
+		}
+		if got := guardChildEnv(guarded); !slices.Equal(got, env) {
+			t.Errorf("child env = %q, want %q", got, env)
+		}
+	}
+}
+
+func TestGuardSilentJobLog(t *testing.T) {
+	dir := t.TempDir()
+	ready := guardSyncFIFO(t, filepath.Join(dir, "ready"))
+	release := guardSyncFIFO(t, filepath.Join(dir, "release"))
+	const script = `test "$GODEBUG" = schedtrace=100 && printf 1 > "$1" && read -r -t 8 -n 1 < "$2"`
+	cmd := testGuard(t, "inside", `exec "$@"`, "/bin/bash", "-c", script, "child", ready.Name(), release.Name())
+	sandbox := config.SandboxConfig{Workspace: dir, EnvAllow: []string{"GODEBUG"}}
+	cmd.Env = guardEnv(sandboxEnv(sandbox, mapLookup(map[string]string{"GODEBUG": "schedtrace=100"})))
+	written := make(chan struct{}, 1)
+	log := &blockedLineWriter{entered: written}
+	cmd.Stderr = log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := readGuardByte(ready); err != nil || b != "1" {
+		t.Errorf("child did not confirm GODEBUG: %q, %v", b, err)
+	}
+	// Silence has no event. Allow three trace intervals after the child is ready.
+	select {
+	case <-written:
+	case <-time.After(300 * time.Millisecond):
+	}
+	_, err := release.WriteString("1")
+	if err = errors.Join(err, cmd.Wait()); err != nil {
+		t.Errorf("release and wait: %v", err)
+	}
+	if got := log.buf.String(); got != "" {
+		t.Errorf("silent job log = %.120q, want empty", got)
+	}
+}
 
 func TestGuardDeadlineUnknownNamesJobLog(t *testing.T) {
 	var release bytes.Buffer
