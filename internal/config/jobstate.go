@@ -23,29 +23,23 @@ type jobStateRecord struct {
 	record           jobLogRecord
 }
 
-func buildJobStateRecords(jobs []JobConfig, eventLog EventLogConfig) ([]jobStateRecord, []string, error) {
+func (folds *logFoldTable) buildJobStateRecords(jobs []JobConfig, eventLog EventLogConfig) ([]jobStateRecord, error) {
 	states := make([]jobStateRecord, 0, 2*len(jobs))
-	bases := make([]string, 0, 2*len(jobs))
 	for i := range jobs {
 		name := jobs[i].Name
 		for _, file := range [...]jobStateRecord{
 			{name: name, kind: "record", path: eventLog.JobRecordPath(name)},
 			{name: name, kind: "lock", path: eventLog.JobLockPath(name)},
 		} {
-			state, err := buildJobLogRecord(file.path, nil)
+			state, err := folds.buildJobLogRecord(file.path, false)
 			if err != nil {
-				return states, bases, fmt.Errorf("config: job %q %s: %w", name, file.kind, err)
+				return states, fmt.Errorf("config: job %q %s: %w", name, file.kind, err)
 			}
 			file.record = state
 			states = append(states, file)
-			open, entry := filepath.Base(state.open), filepath.Base(state.entry)
-			bases = append(bases, open)
-			if entry != open {
-				bases = append(bases, entry)
-			}
 		}
 	}
-	return states, bases, nil
+	return states, nil
 }
 
 func conflictingJobLog(state jobLogRecord, logs []jobLogRecord) (int, bool) {

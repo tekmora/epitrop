@@ -216,31 +216,52 @@ func mustSymlink(t *testing.T, target, link string) {
 	}
 }
 
-func TestLogPathSkipsUnrelatedDirectories(t *testing.T) {
-	const depth = 1000
-	root := newAliasTempDir(t) + "/" + strings.Repeat("x/", depth)
-	for _, step := range []string{"./", "x/../"} {
-		path := root + strings.Repeat(step, depth) + "out"
-		rec, err := buildJobLogRecord(path, []string{"job.json", "job.lock"})
-		if err != nil {
+func TestLogPathStatsEachDirectoryOnce(t *testing.T) {
+	const depth = 128
+	root := newAliasTempDir(t)
+	dir := filepath.Join(root, strings.Repeat("x.1/", depth))
+	calls := make(map[string]int)
+	folds := newLogFoldTable(func(path string) os.FileInfo {
+		calls[path]++
+		if calls[path] > 1 {
+			t.Fatalf("stat called twice for %q", path)
+		}
+		return statExisting(path)
+	})
+	for _, name := range []string{"a.log", "b.log"} {
+		if _, err := folds.buildJobLogRecord(filepath.Join(dir, name), true); err != nil {
 			t.Fatal(err)
 		}
-		if len(rec.dirs) != 0 {
-			t.Errorf("repeated %q: kept %d unrelated directories", step, len(rec.dirs))
+	}
+	for i := 0; i < 64; i++ {
+		folds.foldLogPath(filepath.Join(dir, fmt.Sprintf("%d.log", i)))
+	}
+	for i := 0; i <= depth; i++ {
+		if calls[dir] != 1 {
+			t.Fatalf("stat(%q) called %d times, want once", dir, calls[dir])
 		}
+		dir = filepath.Dir(dir)
 	}
 }
 
 func TestLogPathKeepsRepeatedDirectoryOnce(t *testing.T) {
 	dir := filepath.Join(newAliasTempDir(t), "job.json")
+	folds := newLogFoldTable(statExisting)
+	want := folds.foldLogPath(dir)
 	for _, step := range []string{"./", "x/../"} {
 		path := dir + "/" + step + step + "job.lock"
-		rec, err := buildJobLogRecord(path, []string{"job.json", "job.lock"})
+		rec, err := folds.buildJobLogRecord(path, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(rec.dirs) != 1 || !sameFoldedLogPath(rec.dirs[0], foldLogPath(dir)) {
-			t.Errorf("%q: got %d directories, want only %q", path, len(rec.dirs), dir)
+		count := 0
+		for _, got := range rec.dirs {
+			if sameFoldedLogPath(got, want) {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Errorf("%q: kept %q %d times, want once", path, dir, count)
 		}
 	}
 }

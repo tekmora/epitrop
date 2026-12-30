@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -19,12 +18,6 @@ const (
 	maxLogPathResolveSteps = 4096
 	maxLogPathLinkHops     = 40
 )
-
-type foldedLogPath struct {
-	prefix os.FileInfo
-	root   string
-	tail   []string
-}
 
 type rotatedLogVia struct {
 	walked   string
@@ -78,10 +71,11 @@ func validateJobNamesAndLogPaths(jobs []JobConfig, eventLog EventLogConfig) erro
 // existing open target matches an existing entry.1 to entry.101 of any job
 // under (A).
 func validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
-	states, bases, stateErr := buildJobStateRecords(jobs, eventLog)
+	folds := newLogFoldTable(statExisting)
+	states, stateErr := folds.buildJobStateRecords(jobs, eventLog)
 	records := make([]jobLogRecord, 0, len(jobs))
 	for i := 0; i < len(jobs); i++ {
-		rec, err := buildJobLogRecord(jobs[i].LogPath, bases)
+		rec, err := folds.buildJobLogRecord(jobs[i].LogPath, len(states) != 0)
 		if err != nil {
 			return fmt.Errorf("config: jobs/%d/log_path: %w", i, err)
 		}
@@ -102,19 +96,22 @@ func validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
 	return validateJobLogRotatedNames(jobs, records)
 }
 
-func buildJobLogRecord(path string, stateBases []string) (jobLogRecord, error) {
+func (folds *logFoldTable) buildJobLogRecord(path string, collectDirs bool) (jobLogRecord, error) {
 	open, entry, via, err := jobLogKeys(path)
 	if err != nil {
 		return jobLogRecord{}, err
 	}
-	openFold := foldLogPath(open)
+	openFold := folds.foldLogPath(open)
 	entryFold := openFold
 	if entry != open {
-		entryFold = foldLogPath(entry)
+		entryFold = folds.foldLogPath(entry)
 	}
-	dirs, err := jobLogDirs(path, via, stateBases)
-	if err != nil {
-		return jobLogRecord{}, err
+	var dirs []foldedLogPath
+	if collectDirs {
+		dirs, err = folds.jobLogDirs(path, via)
+		if err != nil {
+			return jobLogRecord{}, err
+		}
 	}
 	return jobLogRecord{
 		open:      open,
@@ -123,17 +120,14 @@ func buildJobLogRecord(path string, stateBases []string) (jobLogRecord, error) {
 		openFold:  openFold,
 		entryFold: entryFold,
 		dirs:      dirs,
-		rotBases:  foldRotatedCandidates(open, entry),
-		rotVia:    foldRotatedVia(via),
+		rotBases:  folds.foldRotatedCandidates(open, entry),
+		rotVia:    folds.foldRotatedVia(via),
 	}, nil
 }
 
 // MkdirAll sees a cleaned directory. Following a link before .. can send
 // the open through different directories, so check both walks.
-func jobLogDirs(path string, via, stateBases []string) ([]foldedLogPath, error) {
-	if len(stateBases) == 0 {
-		return nil, nil
-	}
+func (folds *logFoldTable) jobLogDirs(path string, via []string) ([]foldedLogPath, error) {
 	dir, err := unresolvedAbs(filepath.Dir(path))
 	if err != nil {
 		return nil, err
@@ -148,37 +142,10 @@ func jobLogDirs(path string, via, stateBases []string) ([]foldedLogPath, error) 
 				continue
 			}
 			seen[name] = true
-			// Rule (B) requires an EqualFold match on the last tail component.
-			base := filepath.Base(name)
-			if slices.ContainsFunc(stateBases, func(b string) bool { return strings.EqualFold(base, b) }) {
-				dirs = append(dirs, foldLogPath(name))
-			}
+			dirs = append(dirs, folds.foldLogPath(name))
 		}
 	}
 	return dirs, nil
-}
-
-func foldRotatedCandidates(open, entry string) []foldedLogPath {
-	var out []foldedLogPath
-	if base, ok := rotatedLogBase(open); ok {
-		out = append(out, foldLogPath(base))
-	}
-	if entry != open {
-		if base, ok := rotatedLogBase(entry); ok {
-			out = append(out, foldLogPath(base))
-		}
-	}
-	return out
-}
-
-func foldRotatedVia(via []string) []rotatedLogVia {
-	var out []rotatedLogVia
-	for i := 0; i < len(via); i++ {
-		if base, ok := rotatedLogBase(via[i]); ok {
-			out = append(out, rotatedLogVia{walked: via[i], baseFold: foldLogPath(base)})
-		}
-	}
-	return out
 }
 
 func duplicateJobLogOpen(rec jobLogRecord, earlier []jobLogRecord) (int, bool) {
@@ -298,56 +265,6 @@ func statExisting(path string) os.FileInfo {
 // sameExistingFile checks rule (A): both paths exist and os.SameFile reports one file.
 func sameExistingFile(first, second os.FileInfo) bool {
 	return first != nil && second != nil && os.SameFile(first, second)
-}
-
-// foldLogPath walks up from filepath.Dir(key) to the deepest existing prefix,
-// or to the volume root when no ancestor exists, and records the remaining
-// missing-directory and base-name components for (B).
-func foldLogPath(key string) foldedLogPath {
-	cur := filepath.Clean(key)
-	if filepath.Dir(cur) == cur {
-		return foldedLogPath{prefix: statExisting(cur), root: cur}
-	}
-	bound := len(splitLogPathComponents(cur[len(filepath.VolumeName(cur)):]))
-	rev := make([]string, 0, bound)
-	for step := 0; step < bound; step++ {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		rev = append(rev, filepath.Base(cur))
-		cur = parent
-		if info := statExisting(cur); info != nil {
-			slices.Reverse(rev)
-			return foldedLogPath{prefix: info, tail: rev}
-		}
-	}
-	slices.Reverse(rev)
-	return foldedLogPath{root: cur, tail: rev}
-}
-
-// sameFoldedLogPrefix compares existing ancestor directories under os.SameFile,
-// or volume roots under strings.EqualFold when neither path has an existing ancestor.
-func sameFoldedLogPrefix(first, second foldedLogPath) bool {
-	if first.prefix == nil && second.prefix == nil {
-		return strings.EqualFold(first.root, second.root)
-	}
-	return sameExistingFile(first.prefix, second.prefix)
-}
-
-// sameFoldedLogPath checks rule (B): matching existing prefixes (or volume
-// roots under strings.EqualFold when no ancestor exists) and case-equal tail
-// components.
-func sameFoldedLogPath(first, second foldedLogPath) bool {
-	if !sameFoldedLogPrefix(first, second) || len(first.tail) != len(second.tail) {
-		return false
-	}
-	for i := 0; i < len(first.tail); i++ {
-		if !strings.EqualFold(first.tail[i], second.tail[i]) {
-			return false
-		}
-	}
-	return true
 }
 
 // jobLogKeys returns open, the file the shim's open writes, entry, the

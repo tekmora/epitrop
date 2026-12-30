@@ -11,27 +11,32 @@ import (
 
 func TestSameFoldedLogPath(t *testing.T) {
 	prefix := statAliasTempDir(t)
-	tail := []string{"probe", "a.log"}
+	withDir := func(parent *logDir, name, base string) foldedLogPath {
+		return foldedLogPath{dir: &logDir{parent: parent, name: name, depth: 1}, base: base}
+	}
+	onRoot := func(root string, info os.FileInfo) foldedLogPath {
+		return withDir(&logDir{name: root, prefix: info}, "probe", "a.log")
+	}
 	t.Run("same_prefix_case_tails_equal", func(t *testing.T) {
-		first := foldedLogPath{prefix: prefix, tail: []string{"New", "a.log"}}
-		second := foldedLogPath{prefix: prefix, tail: []string{"new", "A.LOG"}}
+		first := withDir(&logDir{prefix: prefix}, "New", "a.log")
+		second := withDir(&logDir{prefix: prefix}, "new", "A.LOG")
 		assertSameFoldedLogPath(t, first, second, true)
 	})
 	t.Run("same_prefix_shorter_tail_differs", func(t *testing.T) {
-		first := foldedLogPath{prefix: prefix, tail: []string{"new"}}
-		second := foldedLogPath{prefix: prefix, tail: []string{"new", "a.log"}}
+		first := foldedLogPath{dir: &logDir{prefix: prefix}, base: "new"}
+		second := withDir(&logDir{prefix: prefix}, "new", "a.log")
 		assertSameFoldedLogPathBothOrders(t, first, second, false)
 	})
+	missing := onRoot(`Q:\`, nil)
 	t.Run("no_prefix_same_root_case_variant", func(t *testing.T) {
-		assertSameFoldedLogPath(t, foldedLogPath{root: `Q:\`, tail: tail}, foldedLogPath{root: `q:\`, tail: tail}, true)
+		assertSameFoldedLogPath(t, missing, onRoot(`q:\`, nil), true)
 	})
 	t.Run("no_prefix_other_root", func(t *testing.T) {
-		assertSameFoldedLogPath(t, foldedLogPath{root: `Q:\`, tail: tail}, foldedLogPath{root: `R:\`, tail: tail}, false)
+		assertSameFoldedLogPath(t, missing, onRoot(`R:\`, nil), false)
 	})
 	t.Run("no_prefix_against_existing_prefix", func(t *testing.T) {
-		missing := foldedLogPath{root: `Q:\`, tail: tail}
-		assertSameFoldedLogPathBothOrders(t, missing, foldedLogPath{prefix: prefix, tail: tail}, false)
-		assertSameFoldedLogPathBothOrders(t, missing, foldedLogPath{prefix: prefix, root: `Q:\`, tail: tail}, false)
+		assertSameFoldedLogPathBothOrders(t, missing, onRoot("", prefix), false)
+		assertSameFoldedLogPathBothOrders(t, missing, onRoot(`Q:\`, prefix), false)
 	})
 }
 

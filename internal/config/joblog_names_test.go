@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -244,4 +246,84 @@ func assertRotatedJobLogRefused(t *testing.T, firstPath, secondPath string, rotI
 	if err == nil || err.Error() != want {
 		t.Fatalf("Load(%q vs %q) = %v, want %q", firstPath, secondPath, err, want)
 	}
+}
+
+func TestLogPathFoldMatchesPlainWalk(t *testing.T) {
+	root := newAliasTempDir(t)
+	dir := filepath.Join(root, "exists")
+	mustMkdirAlias(t, dir)
+	mustWriteAliasLogFile(t, filepath.Join(dir, "a.log"))
+	paths := []string{
+		root, dir, dir + "/a.log", dir + "/A.LOG",
+		dir + "/" + strings.Repeat("x.1/", 8) + "a.log",
+		dir + "/" + strings.Repeat("X.1/", 8) + "A.LOG",
+		dir + "/" + strings.Repeat("./", 8) + "a.log",
+		dir + "/" + strings.Repeat("x/../", 8) + "a.log",
+		dir + "/other/x.1/a.log", dir + "/missing/x.1/a.log",
+		filepath.VolumeName(root) + string(filepath.Separator),
+	}
+	t.Run("existing_prefix", func(t *testing.T) {
+		compareLogFolds(t, paths, statExisting)
+	})
+	t.Run("no_existing_ancestor", func(t *testing.T) {
+		compareLogFolds(t, paths, func(string) os.FileInfo { return nil })
+	})
+	t.Run("link_then_parent", func(t *testing.T) {
+		outside, link := newNestedJobLogAlias(t)
+		open, entry, via, err := jobLogKeys(link + "/../x.1/a.log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		compareLogFolds(t, append(via, open, entry, outside+"/X.1/A.LOG"), statExisting)
+	})
+}
+
+func compareLogFolds(t *testing.T, paths []string, stat func(string) os.FileInfo) {
+	t.Helper()
+	folds := newLogFoldTable(stat)
+	got := make([]foldedLogPath, len(paths))
+	want := make([]plainLogFold, len(paths))
+	for i, path := range paths {
+		got[i] = folds.foldLogPath(path)
+		want[i] = plainFoldLogPath(path, stat)
+	}
+	for i := range paths {
+		for j := range paths {
+			if sameFoldedLogPath(got[i], got[j]) != want[i].same(want[j]) {
+				t.Fatalf("fold comparison differs from plain walk for %q and %q", paths[i], paths[j])
+			}
+		}
+	}
+}
+
+type plainLogFold struct {
+	prefix os.FileInfo
+	root   string
+	tail   []string
+}
+
+// Walk each path independently, keeping the names in leaf-first order.
+func plainFoldLogPath(path string, stat func(string) os.FileInfo) plainLogFold {
+	fold := plainLogFold{root: filepath.Clean(path)}
+	for bound := len(fold.root); bound > 0; bound-- {
+		parent := filepath.Dir(fold.root)
+		if parent != fold.root {
+			fold.tail = append(fold.tail, filepath.Base(fold.root))
+		}
+		fold.root, fold.prefix = parent, stat(parent)
+		if fold.prefix != nil || filepath.Dir(parent) == parent {
+			break
+		}
+	}
+	return fold
+}
+
+func (fold plainLogFold) same(other plainLogFold) bool {
+	if !slices.EqualFunc(fold.tail, other.tail, strings.EqualFold) {
+		return false
+	}
+	if fold.prefix == nil && other.prefix == nil {
+		return strings.EqualFold(fold.root, other.root)
+	}
+	return sameExistingFile(fold.prefix, other.prefix)
 }
