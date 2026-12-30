@@ -6,6 +6,7 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -170,6 +171,36 @@ test "$$" -gt 1 && kill -KILL "$$"`
 	if !fileHas(t, path+".seen", "1") {
 		t.Fatalf("%s: guard died before scope kill", phase)
 	}
+}
+
+// A bare job has no scope to clear. Its leader may obey the stop signal
+// within the grace while a child in the same group ignores it.
+func TestDeadlineKillsGroupAfterLeaderExit(t *testing.T) {
+	const script = `trap 'exit 0' TERM
+(trap '' TERM; echo "$BASHPID"; exec sleep 30) &
+wait`
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/bash", "-c", script)
+	cmd.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := watchJob(cmd, shimConfig{StopSignal: "TERM", StopGraceSeconds: 20}, "")
+	if err = job.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var child int
+	_, scanErr := fmt.Fscan(out, &child)
+	cancel()
+	if err = job.waitUncollected(ctx); err != nil {
+		t.Errorf("collect after deadline: %v", err)
+	}
+	if err = job.Wait(); scanErr != nil || !job.ProcessState.Success() {
+		t.Fatalf("leader = %v, child pid read = %v, want a clean exit on TERM", err, scanErr)
+	}
+	waitProcessGone(t, child)
 }
 
 // A real job can join the shim's group. Its own timer bounds the negative
