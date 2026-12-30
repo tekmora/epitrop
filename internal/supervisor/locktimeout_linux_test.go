@@ -224,19 +224,25 @@ func holdStatusLock(t *testing.T, path string) func() {
 	return release
 }
 
+// The first replay comes after the idle check and before the shim starts.
+func onFirstStartReplay(t *testing.T, sup *Supervisor, action func()) {
+	t.Helper()
+	plantStopped(t, sup, "idle")
+	once := sync.OnceFunc(action)
+	reduce := jobReducers["job.stopped"]
+	t.Cleanup(func() { jobReducers["job.stopped"] = reduce })
+	jobReducers["job.stopped"] = func(st eventlog.State, rec eventlog.Record) (eventlog.State, error) {
+		once()
+		return reduce(st, rec)
+	}
+}
+
 func TestStartDuringStatusLock(t *testing.T) {
 	for _, once := range []bool{false, true} {
 		t.Run(fmt.Sprintf("once=%t", once), func(t *testing.T) {
 			sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
-			appendHistory(t, sup, "job.stopped", "idle", map[string]any{"state": "stopped"})
 			release := holdStatusLock(t, sup.lockPath("idle"))
-			// Replay comes after the idle check and before spawning the shim.
-			reduce := jobReducers["job.stopped"]
-			t.Cleanup(func() { jobReducers["job.stopped"] = reduce })
-			jobReducers["job.stopped"] = func(st eventlog.State, rec eventlog.Record) (eventlog.State, error) {
-				release()
-				return reduce(st, rec)
-			}
+			onFirstStartReplay(t, sup, release)
 			start := sup.Start
 			if once {
 				start = sup.StartOnce
@@ -251,42 +257,35 @@ func TestStartDuringStatusLock(t *testing.T) {
 	}
 }
 
-func TestManualShimDuringStatusLock(t *testing.T) {
-	for _, releaseAt := range []int{1, 2, 25, 0} {
-		t.Run(fmt.Sprintf("release=%d", releaseAt), func(t *testing.T) {
-			checkManualShimRetry(t, releaseAt)
+func TestStartRefusesStatusLockAfterIdleCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start func(*Supervisor, context.Context, string) error
+	}{
+		{"Start", (*Supervisor).Start},
+		{"StartOnce", (*Supervisor).StartOnce},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
+			// Hold the shared lock through shim exit and the final replay.
+			onFirstStartReplay(t, sup, func() { holdStatusLock(t, sup.lockPath("idle")) })
+			ctx, cancel := context.WithTimeout(testContext(t), 5*time.Second)
+			defer cancel()
+			err := tc.start(sup, ctx, "idle")
+			if err == nil || !strings.Contains(err.Error(), "shim exited without recording a start") {
+				t.Errorf("start = %v, want shim exit before the polling budget expires", err)
+			}
+			if starts := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); starts != 0 {
+				t.Errorf("job.started = %d, want 0", starts)
+			}
 		})
 	}
 }
 
-func checkManualShimRetry(t *testing.T, releaseAt int) {
-	t.Helper()
+func TestManualShimDuringStatusLock(t *testing.T) {
 	cfg := validShimConfig(t, "idle")
-	release := holdStatusLock(t, cfg.LockPath)
-	old := shimLockPause
-	t.Cleanup(func() { shimLockPause = old })
-	polls := 0
-	shimLockPause = func(d time.Duration) {
-		if d != 10*time.Millisecond {
-			t.Fatalf("lock pause = %s, want 10ms", d)
-		}
-		polls++
-		if polls == releaseAt {
-			release()
-		}
-	}
-	lock, err := holdShimLock(cfg)
-	if lock != nil {
-		defer closeTestHeldLock(t, lock)
-	}
-	wantPolls := releaseAt
-	var wantErr error
-	if releaseAt == 0 {
-		wantPolls, wantErr = 25, errLockBusy
-	}
-	if !errors.Is(err, wantErr) || (lock == nil) != (wantErr != nil) || polls != wantPolls {
-		t.Fatalf("lock = %v, %v after %d pauses, want %v after %d", lock, err, polls, wantErr, wantPolls)
-	}
+	holdStatusLock(t, cfg.LockPath)
+	assertManualShimBusy(t, cfg)
 }
 
 func TestOverlappingStatusLocks(t *testing.T) {
@@ -295,29 +294,6 @@ func TestOverlappingStatusLocks(t *testing.T) {
 	holdStatusLock(t, sup.lockPath("ended"))
 	if got := statusOne(t, sup, "ended"); got.State != StateDead {
 		t.Fatalf("status = %s, want dead during another check", got.State)
-	}
-}
-
-func TestManualShimLockCheckError(t *testing.T) {
-	cfg := validShimConfig(t, "idle")
-	holdStatusLock(t, cfg.LockPath)
-	busy, pause := afterShimLockBusy, shimLockPause
-	t.Cleanup(func() { afterShimLockBusy, shimLockPause = busy, pause })
-	afterShimLockBusy = func() {
-		if err := os.Rename(cfg.LockPath, cfg.LockPath+".held"); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Mkdir(cfg.LockPath, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	shimLockPause = func(time.Duration) { t.Fatal("unexpected pause after lock check error") }
-	lock, err := holdShimLock(cfg)
-	if lock != nil {
-		closeTestHeldLock(t, lock)
-	}
-	if lock != nil || err == nil || !strings.Contains(err.Error(), "open lock") {
-		t.Fatalf("lock = %v, %v, want open error", lock, err)
 	}
 }
 

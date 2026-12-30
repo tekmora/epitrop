@@ -36,7 +36,6 @@ const (
 	// Allow 15 s for shim startup and scope confirmation. startWaitPolls
 	// adds cleanup, acknowledgment and any automatic restart waits.
 	maxStartPolls     = 1500
-	briefLockPolls    = 25
 	startPollInterval = 10 * time.Millisecond
 	// Shims this supervisor started and has not collected yet. A job's lock allows one live
 	// shim per job, so twice the number of jobs a config may hold is never reached in order.
@@ -228,8 +227,8 @@ func (s *Supervisor) Start(ctx context.Context, name string) error {
 // error wrapping ErrRunning. Start leaves a running job alone and reports success, which is
 // what a daemon wants. A caller that needs a run of its own has to learn that it got none.
 //
-// Two callers that start the same idle job at the same moment both spawn a shim; the job's
-// lock lets one of them run, and the other caller gets the shim's refusal (ErrRefused).
+// If the shim finds the job lock busy after the idle check, both Start and StartOnce
+// report that the shim exited without recording a start.
 func (s *Supervisor) StartOnce(ctx context.Context, name string) error {
 	if err := readyContext(ctx, "start"); err != nil {
 		return err

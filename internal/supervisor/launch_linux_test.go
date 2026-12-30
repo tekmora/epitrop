@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -201,8 +200,8 @@ func TestStopForeignRecordBehindLock(t *testing.T) {
 	}
 }
 
-// Both callers see an idle job. The first run ends as soon as the second
-// shim returns or pauses. Waiting for that exit would run the job twice.
+// Both callers see an idle job. The first run ends between the second
+// shim's failed lock attempt and any further check of the lock.
 func TestManualStartDoesNotFollowShortRun(t *testing.T) {
 	job := testJob("short", longJobCommand(t))
 	sup := testSupervisor(t, job)
@@ -213,23 +212,60 @@ func TestManualStartDoesNotFollowShortRun(t *testing.T) {
 	if err := sup.Start(ctx, job.Name); err != nil {
 		t.Fatal(err)
 	}
-	args := sup.shimCmd(ctx, job).Args
+	target, err := sup.signalTarget(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.Command = []string{"/bin/true"}
+	checkManualShimBusy(t, sup, job, func() {
+		if err := sup.terminateTarget(ctx, job, target); err != nil {
+			t.Fatal(err)
+		}
+	}, 1)
+}
+
+func TestManualStartDoesNotUndoStop(t *testing.T) {
+	job := testJob("idle", []string{"/bin/true"})
+	sup := testSupervisor(t, job)
+	lock, err := holdLock(sup.lockPath(job.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if lock != nil {
+			closeTestHeldLock(t, lock)
+		}
+	})
+	checkManualShimBusy(t, sup, job, func() {
+		err := sup.recordStopped(testContext(t), job.Name, lock, "")
+		lock = nil
+		if err != nil {
+			t.Fatal(err)
+		}
+	}, 0)
+	if got := eventlogJob(t, sup, job.Name); got.LastEvent != "job.stopped" || got.State != string(StateStopped) {
+		t.Fatalf("job after competing start = %+v, want stopped", got)
+	}
+}
+
+func checkManualShimBusy(t *testing.T, sup *Supervisor, job config.JobConfig, finish func(), wantStarts int) {
+	t.Helper()
+	args := sup.shimCmd(testContext(t), job).Args
 	cfg, err := parseShimArgs(args[lastArgIndex(args, "__job-shim"):])
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Command = []string{"/bin/true"}
-	finish := sync.OnceFunc(func() {
-		if err := sup.Stop(ctx, job.Name); err != nil {
-			t.Fatal(err)
-		}
-	})
-	pause := shimLockPause
-	t.Cleanup(func() { shimLockPause = pause })
-	shimLockPause = func(time.Duration) { finish() }
+	busy, pause := afterShimLockBusy, shimLockPause
+	t.Cleanup(func() { afterShimLockBusy, shimLockPause = busy, pause })
+	finished, pauses := false, 0
+	afterShimLockBusy = func() {
+		finish()
+		finished = true
+	}
+	shimLockPause = func(time.Duration) { pauses++ }
 	err = runShim(cfg)
-	finish()
-	if starts := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); !errors.Is(err, errLockBusy) || starts != 1 {
-		t.Fatalf("second shim = %v, job.started = %d, want busy and 1", err, starts)
+	starts := countEvents(t, cfg.EventLogDir, "job.started")
+	if !finished || !errors.Is(err, errLockBusy) || starts != wantStarts || pauses != 0 {
+		t.Errorf("shim = %v, job.started = %d, pauses = %d, finished = %t, want busy, %d, 0, true", err, starts, pauses, finished, wantStarts)
 	}
 }

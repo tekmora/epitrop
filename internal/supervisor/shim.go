@@ -256,28 +256,19 @@ var errLockBusy = errors.New("lock is held")
 var shimLockPause = time.Sleep
 var afterShimLockBusy = func() {}
 
-// Manual starts retry only while a shared check could be in the way.
-// Automatic starts also wait for a stop to clear the scope and append job.stopped.
+// Retrying a manual start could repeat a run or undo a stop that finished
+// after the first attempt. Only automatic starts recheck the job under lock.
 func holdShimLock(cfg shimConfig) (*heldLock, error) {
 	lock, err := holdLock(cfg.LockPath)
 	if !errors.Is(err, errLockBusy) {
 		return lock, err
 	}
 	afterShimLockBusy()
-	limit := briefLockPolls
-	if cfg.UnlessStopped {
-		limit = shimLockPolls(cfg.EventLogLockTimeoutSeconds)
+	if !cfg.UnlessStopped {
+		return nil, err
 	}
+	limit := shimLockPolls(cfg.EventLogLockTimeoutSeconds)
 	for i := 0; i < limit; i++ {
-		if !cfg.UnlessStopped {
-			held, checkErr := lockHeld(cfg.LockPath)
-			if checkErr != nil {
-				return nil, checkErr
-			}
-			if held {
-				return nil, err
-			}
-		}
 		shimLockPause(startPollInterval)
 		lock, err = holdLock(cfg.LockPath)
 		if !errors.Is(err, errLockBusy) {
