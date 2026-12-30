@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/tekmora/epitrop/internal/config"
@@ -25,7 +26,31 @@ type jobRecord struct {
 	scopeRecorded  bool
 }
 
-var jobRecordReadFile = os.ReadFile
+const maxJobRecordBytes = eventlog.MaxRecordBytes
+
+var jobRecordReadFile = readJobRecordFile
+
+func readJobRecordFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("job record is not a regular file")
+	}
+	f, err := os.Open(path) // #nosec G304 -- path is derived from configured state dir plus checked job name.
+	if err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(io.LimitReader(f, maxJobRecordBytes+1))
+	if err = errors.Join(err, f.Close()); err != nil {
+		return nil, err
+	}
+	if len(body) > maxJobRecordBytes {
+		return nil, fmt.Errorf("job record exceeds %d bytes", maxJobRecordBytes)
+	}
+	return body, nil
+}
 
 func readJobRecord(path string) (jobRecord, bool) {
 	rec, err := loadJobRecord(path)
@@ -34,7 +59,7 @@ func readJobRecord(path string) (jobRecord, bool) {
 
 // A start must distinguish a missing record from one it cannot check.
 func loadJobRecord(path string) (jobRecord, error) {
-	body, err := jobRecordReadFile(path) // #nosec G304 -- path is derived from configured state dir plus checked job name.
+	body, err := jobRecordReadFile(path)
 	if err != nil {
 		return jobRecord{}, err
 	}

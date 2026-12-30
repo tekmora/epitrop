@@ -35,17 +35,20 @@ func validateScopeName(scope string) error {
 // The lock may have been released before the kernel notified the old guard.
 // Keep the old record until its scope is gone, even when the new job runs bare.
 func clearPreviousScope(record string, log io.Writer) error {
-	return clearRecordedScope(context.Background(), record, log, true)
+	return clearRecordedScope(context.Background(), record, "", log, true)
 }
 
 // Stop only acts on named scopes. A legacy pid may have been reused.
-func clearStoppedScope(ctx context.Context, record string) error {
-	return clearRecordedScope(ctx, record, io.Discard, false)
+func clearStoppedScope(ctx context.Context, record, lastScope string) error {
+	return clearRecordedScope(ctx, record, lastScope, io.Discard, false)
 }
 
-func clearRecordedScope(ctx context.Context, record string, log io.Writer, checkLegacy bool) error {
+func clearRecordedScope(ctx context.Context, record, lastScope string, log io.Writer, checkLegacy bool) error {
 	rec, err := loadJobRecord(record)
 	if errors.Is(err, fs.ErrNotExist) {
+		if lastScope != "" {
+			return clearJobScopeWithin(ctx, lastScope, log)
+		}
 		return nil
 	}
 	action := "read"

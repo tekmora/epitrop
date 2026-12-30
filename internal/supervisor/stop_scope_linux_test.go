@@ -36,9 +36,78 @@ func TestStopChecksScopeWithFreeLock(t *testing.T) {
 	}
 }
 
+// A free lock and a record without a scope leave only a pid, which may now
+// belong to another job. Stop must not fail on it.
+func TestStopIgnoresLegacyPIDInAnotherScope(t *testing.T) {
+	dir := fakeScopeManager(t, "present")
+	job := testJob("legacy", []string{"/bin/true"})
+	sup := testSupervisor(t, job)
+	pid := sleeper(t, true)
+	plantScopeRecord(t, shimConfig{RecordPath: sup.recordPath(job.Name)}, fmt.Sprintf(`{"pid":%d}`, pid))
+	original := procCgroupReadFile
+	t.Cleanup(func() { procCgroupReadFile = original })
+	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::/app.slice/" + oldScope + "\n"), nil }
+	err := sup.Stop(testContext(t), job.Name)
+	if stops := countEvents(t, sup.cfg.EventLog.Dir, "job.stopped"); err != nil || stops != 1 {
+		t.Fatalf("stop = %v, stops=%d, want one recorded stop", err, stops)
+	}
+	if _, err = os.Stat(filepath.Join(dir, "calls")); !os.IsNotExist(err) || !processExists(pid) {
+		t.Fatalf("legacy pid %d or its scope was targeted", pid)
+	}
+}
+
+func TestStopChecksLastScopeAfterRecordLoss(t *testing.T) {
+	for _, mode := range []string{"stuck", "gone", "unpublished", "bare"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := fakeScopeManager(t, mode)
+			job := testJob("scope", []string{"/bin/true"})
+			sup := testSupervisor(t, job)
+			path := sup.recordPath(job.Name)
+			if mode != "unpublished" {
+				_, release := recordedScopeChild(t, sup)
+				withStopSignaller(t, func(_ int, _ unix.Signal) error {
+					if mode == "bare" {
+						writeRT03File(t, path, `{"scope":""}`)
+					} else if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+					release()
+					return nil
+				})
+			}
+			err := sup.Stop(testContext(t), job.Name)
+			if mode == "gone" {
+				checkScopeStop(t, sup, mode, path, dir, err)
+				return
+			}
+			checkLastScopeStop(t, sup, mode, dir, err)
+		})
+	}
+}
+
+func checkLastScopeStop(t *testing.T, sup *Supervisor, mode, dir string, err error) {
+	t.Helper()
+	stops := countEvents(t, sup.cfg.EventLog.Dir, "job.stopped")
+	calls := filepath.Join(dir, "calls")
+	if mode == "stuck" {
+		if err == nil || !strings.Contains(err.Error(), oldScope) || stops != 0 {
+			t.Fatalf("stop = %v, stops=%d, want error naming %s and no stop", err, stops, oldScope)
+		}
+		log := string(mustReadLogFile(t, calls))
+		if !strings.Contains(log, "\n--user kill --signal=KILL "+oldScope+"\n--user list-units ") {
+			t.Error("stop did not kill and recheck the last scope")
+		}
+		return
+	}
+	if _, statErr := os.Stat(calls); !os.IsNotExist(statErr) || err != nil || stops != 1 {
+		t.Fatalf("stop = %v, stops=%d, manager calls stat = %v", err, stops, statErr)
+	}
+}
+
 // Advance the post-kill poll clock without sleeping. Release a real lock
 // only after cleanup and output drain have consumed their full budgets.
 func TestStopWaitsForScopeCleanupAndDrain(t *testing.T) {
+	fakeScopeManager(t, "gone")
 	job := testJob("draining", []string{"/bin/true"})
 	job.Stop.GraceSeconds = 3
 	sup := testSupervisor(t, job)

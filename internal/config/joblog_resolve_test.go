@@ -271,6 +271,18 @@ func newExistingLinkChain(t *testing.T, linkCount int) string {
 	return root
 }
 
+func TestWalkLogPathBoundsAfterMissingDirectory(t *testing.T) {
+	root := newExistingLinkChain(t, maxLogPathLinkHops+1)
+	prefix := root + "/missing/../"
+	last := filepath.Join(root, fmt.Sprintf("l%d", maxLogPathLinkHops+1))
+	assertWalkLogPathTail(t, prefix+"l1", last, []string{last})
+	// Leave exactly one step for the last link, then consume that step too.
+	padding := strings.Repeat("./", maxLogPathResolveSteps-len(splitLogPathComponents(prefix))-1)
+	target := filepath.Join(root, "real.log")
+	assertWalkLogPathTail(t, prefix+padding+filepath.Base(last), target, []string{last, target})
+	assertWalkLogPathTail(t, prefix+padding+"./"+filepath.Base(last), last, []string{last})
+}
+
 func TestWalkLogPathRecordsWalkedEntries(t *testing.T) {
 	t.Run("chained_links_and_missing_target", func(t *testing.T) {
 		root := newResolvedTempDir(t)

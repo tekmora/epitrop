@@ -60,7 +60,7 @@ func (s *Supervisor) stopOne(ctx context.Context, name string) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopCommitTimeout(job))
 	defer cancel()
 	if lock != nil {
-		return s.recordStopped(ctx, name, lock)
+		return s.recordStopped(ctx, name, lock, "")
 	}
 	return s.stopCommitted(ctx, job, target)
 }
@@ -79,7 +79,7 @@ func (s *Supervisor) stopCommitted(ctx context.Context, job config.JobConfig, ta
 			return fmt.Errorf("supervisor: stop %s: %w", name, err)
 		}
 		if lock != nil {
-			return s.recordStopped(ctx, name, lock)
+			return s.recordStopped(ctx, name, lock, target.Scope)
 		}
 		target = next
 	}
@@ -90,13 +90,13 @@ func (s *Supervisor) stopCommitted(ctx context.Context, job config.JobConfig, ta
 	if err != nil {
 		return fmt.Errorf("supervisor: stop %s: %w", name, err)
 	}
-	return s.recordStopped(ctx, name, lock)
+	return s.recordStopped(ctx, name, lock, target.Scope)
 }
 
-// The shim can release the lock after a failed cleanup. Recheck the
-// recorded scope before committing the stop, while a restart is excluded.
-func (s *Supervisor) recordStopped(ctx context.Context, name string, lock *heldLock) error {
-	err := clearStoppedScope(ctx, s.recordPath(name))
+// A shim can die before the guard finishes cleanup. Check the record or,
+// if it disappeared, the last target's scope while a restart is excluded.
+func (s *Supervisor) recordStopped(ctx context.Context, name string, lock *heldLock, lastScope string) error {
+	err := clearStoppedScope(ctx, s.recordPath(name), lastScope)
 	if err == nil {
 		err = s.appendJobEvent(ctx, "job.stopped", name, map[string]any{"state": string(StateStopped)})
 	}

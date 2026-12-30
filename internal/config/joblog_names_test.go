@@ -11,26 +11,20 @@ func TestLoadJobLogPathProtectsJobState(t *testing.T) {
 	dir := newAliasTempDir(t)
 	jobs := filepath.Join(dir, "jobs")
 	normal := filepath.Join(jobs, "job-a.log")
-	load := func(t *testing.T, path string) error {
-		body := fmt.Sprintf(`{"event_log":{"dir":%q},`, dir) + twoJobsLogPathConfig(path, filepath.Join(dir, "b.log"))[1:]
-		_, err := Load(testContext(t), writeConfig(t, body))
-		return err
-	}
 	refuse := func(t *testing.T, path, reason string) {
 		t.Helper()
-		err := load(t, path)
-		if err == nil {
-			t.Fatalf("accepted %s as log_path", path)
-		}
-		assertErrorContains(t, err, []string{"job-a", "log_path", fmt.Sprintf("%q", path), reason})
+		assertStateLogRefused(t, dir, path, reason)
 	}
 	for _, tc := range []struct{ file, reason string }{
 		{"job-a.json", "record"}, {"job-b.json", "record"}, {"job-b.lock", "lock"}, {"JOB-A.LOCK", "lock"},
 	} {
 		t.Run(tc.file, func(t *testing.T) { refuse(t, filepath.Join(jobs, tc.file), tc.reason) })
 	}
+	if err := loadJobStateLog(t, dir, normal); err != nil {
+		t.Fatalf("log in missing directory: %v", err)
+	}
 	mustMkdirAlias(t, jobs)
-	if err := load(t, normal); err != nil {
+	if err := loadJobStateLog(t, dir, normal); err != nil {
 		t.Fatalf("log beside state files: %v", err)
 	}
 	lock := filepath.Join(jobs, "job-b.lock")
@@ -56,6 +50,36 @@ func TestLoadJobLogPathProtectsJobState(t *testing.T) {
 		mustSymlink(t, log+".target", log+".1")
 		t.Run("through_link", func(t *testing.T) { refuse(t, log, "record") })
 	})
+}
+
+func TestLoadJobLogPathAfterMissingDirectory(t *testing.T) {
+	dir := newResolvedTempDir(t)
+	record := filepath.Join("jobs", "job-a.json")
+	for _, tc := range []struct{ link, target string }{
+		{"relative", record}, {"absolute", filepath.Join(dir, record)},
+	} {
+		t.Run(tc.link, func(t *testing.T) {
+			mustSymlink(t, tc.target, filepath.Join(dir, tc.link))
+			path := dir + "/jobs/../" + tc.link
+			assertStateLogRefused(t, dir, path, "record")
+		})
+	}
+}
+
+func loadJobStateLog(t *testing.T, dir, path string) error {
+	t.Helper()
+	body := fmt.Sprintf(`{"event_log":{"dir":%q},`, dir) + twoJobsLogPathConfig(path, filepath.Join(dir, "b.log"))[1:]
+	_, err := Load(testContext(t), writeConfig(t, body))
+	return err
+}
+
+func assertStateLogRefused(t *testing.T, dir, path, reason string) {
+	t.Helper()
+	err := loadJobStateLog(t, dir, path)
+	if err == nil {
+		t.Fatalf("accepted %s as log_path", path)
+	}
+	assertErrorContains(t, err, []string{"job-a", "log_path", fmt.Sprintf("%q", path), reason})
 }
 
 type rotatedNameCase struct {

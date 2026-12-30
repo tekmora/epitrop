@@ -22,6 +22,43 @@ func writeTestRecord(cfg shimConfig, pid int, started, scope string) error {
 	return writeRecord(cfg, pid, started, scope, ticks)
 }
 
+func TestLoadJobRecordFileBounds(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "record")
+	if _, err := loadJobRecord(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing record: %v", err)
+	}
+	if _, err := loadJobRecord(dir); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Errorf("directory: %v, want regular file error", err)
+	}
+	const record = `{"pid":42}`
+	body := record + strings.Repeat(" ", maxJobRecordBytes-len(record))
+	if err := os.WriteFile(path, []byte(body+" "), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadJobRecord(path); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Errorf("oversized record: %v, want size error", err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertJobRecordAtLimit(t, path)
+	if runtime.GOOS != "windows" {
+		link := path + ".link"
+		if err := os.Symlink(path, link); err != nil {
+			t.Fatal(err)
+		}
+		assertJobRecordAtLimit(t, link)
+	}
+}
+
+func assertJobRecordAtLimit(t *testing.T, path string) {
+	t.Helper()
+	if rec, err := loadJobRecord(path); err != nil || rec.PID != 42 {
+		t.Errorf("record at limit %s: pid=%d, err=%v", path, rec.PID, err)
+	}
+}
+
 func TestWriteRecordInterrupted(t *testing.T) {
 	dir := t.TempDir()
 	recordPath := filepath.Join(dir, "job.json")

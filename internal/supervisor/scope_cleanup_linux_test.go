@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -190,6 +191,59 @@ func checkShimCleansScope(t *testing.T, mode string, refuse bool, lines int) {
 	if _, err = os.Stat(filepath.Join(dir, "live")); !os.IsNotExist(err) {
 		t.Fatalf("scope remains after job: %v", err)
 	}
+}
+
+func TestJobRecordFIFO(t *testing.T) {
+	for _, action := range []string{"start", "stop", "status"} {
+		t.Run(action, func(t *testing.T) {
+			job := testJob("fifo", []string{"/bin/true"})
+			job.LogPath = filepath.Join(t.TempDir(), "fifo.log")
+			sup := testSupervisor(t, job)
+			path := sup.recordPath(job.Name)
+			plantRecordFIFO(t, path)
+			switch action {
+			case "start":
+				checkRecovery(t, sup.Start(testContext(t), job.Name), path)
+			case "stop":
+				checkRecovery(t, sup.Stop(testContext(t), job.Name), path)
+			case "status":
+				if st := statusOne(t, sup, job.Name); st.State != StateDead || st.PID != 0 {
+					t.Errorf("status used FIFO: %+v", st)
+				}
+			}
+		})
+	}
+}
+
+func plantRecordFIFO(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A regressed reader waits for EOF. Release it on timeout so the test
+	// can report the failure and remove the FIFO before supervisor cleanup.
+	writer, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeWriter := sync.OnceFunc(func() {
+		if err := writer.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	timeout := time.AfterFunc(2*time.Second, closeWriter)
+	t.Cleanup(func() {
+		if !timeout.Stop() {
+			t.Error("blocked reading record FIFO")
+		}
+		closeWriter()
+		if err := os.Remove(path); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 func TestShimRefusesUnreadableRecord(t *testing.T) {

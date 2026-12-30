@@ -1,7 +1,9 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -58,8 +60,8 @@ func validateJobNamesAndLogPaths(jobs []JobConfig, eventLog EventLogConfig) erro
 // open does (on Windows .. is already gone after normalization). A symlink
 // whose target does not exist yet is followed to its target, because the shim's
 // O_CREATE open creates that target; at most 40 links are followed, the Linux
-// limit for one path, and from the first component that cannot resolve the rest
-// joins on lexically. Two paths name one file when (A) os.Stat succeeds on both
+// limit for one path. A missing component is kept so a later .. can return
+// to an existing directory. Two paths name one file when (A) os.Stat succeeds on both
 // and os.SameFile reports one file (hard links, and existing case aliases on a
 // case-folding volume), or (B) walking up from filepath.Dir reaches deepest
 // existing prefixes that satisfy os.SameFile (or, when neither path has an
@@ -370,16 +372,15 @@ func protectedPathForms(path string) ([]string, error) {
 // the shim's O_CREATE open creates that target; at most 40 such symlinks are
 // followed, the Linux limit for one path. Every link of the walk counts toward
 // the 40-link cap, existing or dangling, as the Linux open counts them. From
-// the first component that still cannot resolve (missing, permission denied,
-// not a directory, unreadable symlink, or past the 40-symlink cap) the rest
-// joins on lexically; a symlink created after load is not seen.
+// the first error other than a missing component, or past the link or step
+// limit, the rest joins on lexically. Links created after load are not seen.
 func resolveExistingAncestor(abs string) string {
 	key, _ := walkLogPath(abs)
 	return key
 }
 
 // walkLogPath resolves abs component by component and records every symlink,
-// existing entry, and missing trailing path the walk steps through.
+// existing entry, and missing component the walk steps through.
 func walkLogPath(abs string) (string, []string) {
 	vol := filepath.VolumeName(abs)
 	resolved := vol + string(filepath.Separator)
@@ -398,7 +399,9 @@ func walkLogPath(abs string) (string, []string) {
 			continue
 		}
 		next, err := filepath.EvalSymlinks(candidate)
-		if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			next = candidate
+		} else if err != nil {
 			break
 		}
 		resolved = next
