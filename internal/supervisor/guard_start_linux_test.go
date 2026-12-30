@@ -52,35 +52,38 @@ func TestGuardRequiresRelease(t *testing.T) {
 
 func TestGuardStopWhileWaiting(t *testing.T) {
 	for _, sig := range []unix.Signal{unix.SIGTERM, unix.SIGINT, unix.SIGHUP} {
-		t.Run(unix.SignalName(sig), func(t *testing.T) {
-			root := t.TempDir()
-			cmd := testGuardIn(t, root, "inside", "echo started")
-			cmd.Stdin = nil
-			if _, err := cmd.StdinPipe(); err != nil {
-				t.Fatal(err)
-			}
-			var out bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &out, &out
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			if !waitUntil(func() bool {
-				open, err := processHasOpenPath(cmd.Process.Pid, guardControl(root))
-				if err != nil {
-					t.Fatal(err)
-				}
-				return open
-			}) {
-				t.Fatal("guard never opened cgroup.kill")
-			}
-			if err := guardedKill(cmd.Process.Pid, sig, unix.Kill); err != nil {
-				t.Fatal(err)
-			}
-			assertGuardSignal(t, cmd.Wait(), sig)
-			if out.Len() != 0 {
-				t.Fatalf("output before release: %q", out.String())
-			}
-		})
+		t.Run(unix.SignalName(sig), func(t *testing.T) { checkStopWhileWaiting(t, sig) })
+	}
+}
+
+func checkStopWhileWaiting(t *testing.T, sig unix.Signal) {
+	t.Helper()
+	root := t.TempDir()
+	cmd := testGuardIn(t, root, "inside", "echo started")
+	cmd.Stdin = nil
+	if _, err := cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if !waitUntil(func() bool {
+		open, err := processHasOpenPath(cmd.Process.Pid, guardControl(root))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return open
+	}) {
+		t.Fatal("guard never opened cgroup.kill")
+	}
+	if err := guardedKill(cmd.Process.Pid, sig, unix.Kill); err != nil {
+		t.Fatal(err)
+	}
+	assertGuardSignal(t, cmd.Wait(), sig)
+	if out.Len() != 0 {
+		t.Fatalf("output before release: %q", out.String())
 	}
 }
 

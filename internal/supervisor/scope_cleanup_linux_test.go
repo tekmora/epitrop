@@ -157,34 +157,37 @@ func TestShimCleansScopeAfterExitOrRefusal(t *testing.T) {
 	}{
 		{"collecting", false, 0}, {"present", false, 1}, {"present", true, 1},
 	} {
-		t.Run(fmt.Sprintf("%s/refuse=%t", tc.mode, tc.refuse), func(t *testing.T) {
-			cfg := validShimConfig(t, "cleanup")
-			dir := fakeScopeManager(t, tc.mode)
-			group := "/app.slice/" + oldScope
-			if tc.refuse {
-				group = "/outside"
-			}
-			original := procCgroupReadFile
-			t.Cleanup(func() { procCgroupReadFile = original })
-			procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::" + group + "\n"), nil }
-			log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer closeLogForShim(log)
-			command := scopedTestCommand(t, "inside", cfg.Command)
-			err = runBuiltJob(testContext(t), cfg, command, log)
-			if (err != nil) != tc.refuse || (tc.refuse && !strings.Contains(err.Error(), "refused")) {
-				t.Fatalf("runBuiltJob = %v, want refused=%t", err, tc.refuse)
-			}
-			checkScopeCleanup(t, dir, string(mustReadLogFile(t, cfg.LogPath)), tc.lines)
-			if rec, ok := readJobRecord(cfg.RecordPath); !ok || rec.Scope != oldScope {
-				t.Errorf("record = %+v, want %s", rec, oldScope)
-			}
-			if _, err = os.Stat(filepath.Join(dir, "live")); !os.IsNotExist(err) {
-				t.Fatalf("scope remains after job: %v", err)
-			}
-		})
+		t.Run(fmt.Sprintf("%s/refuse=%t", tc.mode, tc.refuse), func(t *testing.T) { checkShimCleansScope(t, tc.mode, tc.refuse, tc.lines) })
+	}
+}
+
+func checkShimCleansScope(t *testing.T, mode string, refuse bool, lines int) {
+	t.Helper()
+	cfg := validShimConfig(t, "cleanup")
+	dir := fakeScopeManager(t, mode)
+	group := "/app.slice/" + oldScope
+	if refuse {
+		group = "/outside"
+	}
+	original := procCgroupReadFile
+	t.Cleanup(func() { procCgroupReadFile = original })
+	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::" + group + "\n"), nil }
+	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLogForShim(log)
+	command := scopedTestCommand(t, "inside", cfg.Command)
+	err = runBuiltJob(testContext(t), cfg, command, log)
+	if (err != nil) != refuse || (refuse && !strings.Contains(err.Error(), "refused")) {
+		t.Fatalf("runBuiltJob = %v, want refused=%t", err, refuse)
+	}
+	checkScopeCleanup(t, dir, string(mustReadLogFile(t, cfg.LogPath)), lines)
+	if rec, ok := readJobRecord(cfg.RecordPath); !ok || rec.Scope != oldScope {
+		t.Errorf("record = %+v, want %s", rec, oldScope)
+	}
+	if _, err = os.Stat(filepath.Join(dir, "live")); !os.IsNotExist(err) {
+		t.Fatalf("scope remains after job: %v", err)
 	}
 }
 
@@ -302,30 +305,33 @@ func TestHelperSlowScopeShim(t *testing.T) {
 
 func TestStopWaitsForScopeCleanup(t *testing.T) {
 	for _, phase := range []string{"before-kill", "during-cleanup"} {
-		t.Run(phase, func(t *testing.T) {
-			dir := fakeScopeManager(t, "present")
-			job := stopJob("always", 1, 0, []string{"/bin/sh", "-c", `trap '' TERM; echo ready; exec sleep 60`})
-			job.LogPath = filepath.Join(dir, "job.log")
-			job.Stop.GraceSeconds = 0
-			sup := testSupervisor(t, job)
-			sup.shimCommand = []string{os.Args[0], "-test.run=TestHelperSlowScopeShim", "--"}
-			if err := sup.Start(testContext(t), job.Name); err != nil {
-				t.Fatal(err)
-			}
-			if !waitUntil(func() bool { return jobLogHasLines(job.LogPath, "ready") }) {
-				t.Fatal("job never became ready")
-			}
-			if phase == "during-cleanup" {
-				killBeforeStop(t, sup, job.Name, dir)
-			}
-			if err := sup.Stop(testContext(t), job.Name); err != nil {
-				t.Fatal(err)
-			}
-			checkScopeCleanup(t, dir, string(mustReadLogFile(t, job.LogPath)), 1)
-			if got := eventlogJob(t, sup, job.Name); got.LastEvent != "job.stopped" {
-				t.Fatalf("last event = %s, want job.stopped", got.LastEvent)
-			}
-		})
+		t.Run(phase, func(t *testing.T) { checkStopDuringCleanup(t, phase) })
+	}
+}
+
+func checkStopDuringCleanup(t *testing.T, phase string) {
+	t.Helper()
+	dir := fakeScopeManager(t, "present")
+	job := stopJob("always", 1, 0, []string{"/bin/sh", "-c", `trap '' TERM; echo ready; exec sleep 60`})
+	job.LogPath = filepath.Join(dir, "job.log")
+	job.Stop.GraceSeconds = 0
+	sup := testSupervisor(t, job)
+	sup.shimCommand = []string{os.Args[0], "-test.run=TestHelperSlowScopeShim", "--"}
+	if err := sup.Start(testContext(t), job.Name); err != nil {
+		t.Fatal(err)
+	}
+	if !waitUntil(func() bool { return jobLogHasLines(job.LogPath, "ready") }) {
+		t.Fatal("job never became ready")
+	}
+	if phase == "during-cleanup" {
+		killBeforeStop(t, sup, job.Name, dir)
+	}
+	if err := sup.Stop(testContext(t), job.Name); err != nil {
+		t.Fatal(err)
+	}
+	checkScopeCleanup(t, dir, string(mustReadLogFile(t, job.LogPath)), 1)
+	if got := eventlogJob(t, sup, job.Name); got.LastEvent != "job.stopped" {
+		t.Fatalf("last event = %s, want job.stopped", got.LastEvent)
 	}
 }
 

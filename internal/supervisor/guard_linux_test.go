@@ -168,31 +168,34 @@ func TestGuardRestoresOnlyExplicitJobProcs(t *testing.T) {
 
 func TestGuardDropsGroupStopsAndChecksParentOnUSR1(t *testing.T) {
 	for _, name := range []string{"TERM", "INT", "HUP"} {
-		t.Run(name, func(t *testing.T) {
-			sig, err := signalFromName(name)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ready := filepath.Join(t.TempDir(), "ready")
-			cmd := testGuard(t, "inside", `trap 'exit 7' "$1"; echo ready > "$2"; `+boundedLoop("", 10*time.Millisecond, 500), name, ready)
-			if err = cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			pid := cmd.Process.Pid
-			if !waitUntil(func() bool { return fileSize(ready) > 0 }) {
-				t.Fatal("child did not install its trap")
-			}
-			logGuardThreads(t, pid)
-			if err = guardedKill(pid, unix.SIGUSR1, unix.Kill); err != nil {
-				t.Fatal(err)
-			}
-			if err = guardedKill(-pid, sig, unix.Kill); err != nil {
-				t.Fatal(err)
-			}
-			if err = cmd.Wait(); exitCode(err) != 7 {
-				t.Fatalf("guard exit = %v, want child trap's 7", err)
-			}
-		})
+		t.Run(name, func(t *testing.T) { checkGuardDropsStop(t, name) })
+	}
+}
+
+func checkGuardDropsStop(t *testing.T, name string) {
+	t.Helper()
+	sig, err := signalFromName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready := filepath.Join(t.TempDir(), "ready")
+	cmd := testGuard(t, "inside", `trap 'exit 7' "$1"; echo ready > "$2"; `+boundedLoop("", 10*time.Millisecond, 500), name, ready)
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	if !waitUntil(func() bool { return fileSize(ready) > 0 }) {
+		t.Fatal("child did not install its trap")
+	}
+	logGuardThreads(t, pid)
+	if err = guardedKill(pid, unix.SIGUSR1, unix.Kill); err != nil {
+		t.Fatal(err)
+	}
+	if err = guardedKill(-pid, sig, unix.Kill); err != nil {
+		t.Fatal(err)
+	}
+	if err = cmd.Wait(); exitCode(err) != 7 {
+		t.Fatalf("guard exit = %v, want child trap's 7", err)
 	}
 }
 
