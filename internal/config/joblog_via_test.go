@@ -15,8 +15,6 @@ func TestLoadJobLogPathThroughJobState(t *testing.T) {
 		{"own", "jobs/job-a.json/output.log", "job-a", "record"},
 		{"symlink", "alias/job-b.json/output.log", "job-b", "record"},
 		{"case", "JOBS/JOB-B.JSON/output.log", "job-b", "record"},
-		{"beside", "jobs/output.log", "", ""},
-		{"prefix", "jobs/job-b.json.d/output.log", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := newAliasTempDir(t)
@@ -28,14 +26,6 @@ func TestLoadJobLogPathThroughJobState(t *testing.T) {
 				path = filepath.Join(links, tc.path)
 			}
 			log := EventLogConfig{Dir: dir}
-			if tc.owner == "" {
-				mustMkdirAlias(t, filepath.Join(dir, "jobs"))
-				mustWriteAliasLogFile(t, log.JobRecordPath("job-b"))
-				if err := loadJobStateLog(t, dir, path); err != nil {
-					t.Fatalf("log beside existing record: %v", err)
-				}
-				return
-			}
 			state := log.JobRecordPath(tc.owner)
 			if tc.kind == "lock" {
 				state = log.JobLockPath(tc.owner)
@@ -43,6 +33,22 @@ func TestLoadJobLogPathThroughJobState(t *testing.T) {
 			want := fmt.Sprintf("config: jobs/0/log_path: job %q log %q or its rotations conflict with job %q %s %q", "job-a", path, tc.owner, tc.kind, state)
 			if err := loadJobStateLog(t, dir, path); err == nil || err.Error() != want {
 				t.Fatalf("Load(%q) = %v, want %q", path, err, want)
+			}
+		})
+	}
+}
+
+func TestLoadJobLogPathBesideJobState(t *testing.T) {
+	for _, tc := range []struct{ name, path string }{
+		{"beside", "jobs/output.log"},
+		{"prefix", "jobs/job-b.json.d/output.log"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := newAliasTempDir(t)
+			mustMkdirAlias(t, filepath.Join(dir, "jobs"))
+			mustWriteAliasLogFile(t, (EventLogConfig{Dir: dir}).JobRecordPath("job-b"))
+			if err := loadJobStateLog(t, dir, filepath.Join(dir, tc.path)); err != nil {
+				t.Fatalf("log beside existing record: %v", err)
 			}
 		})
 	}
