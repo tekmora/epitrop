@@ -27,6 +27,33 @@ import (
 // RunJobGuard runs as the scope's first process, before any program that can
 // discard the parent-death signal or leave the job's process group.
 func RunJobGuard(args []string) int {
+	// Keep SIGPIPE separate from pending stops through the final reply.
+	pipe := make(chan os.Signal, 1)
+	signal.Notify(pipe, unix.SIGPIPE)
+	defer signal.Stop(pipe)
+	code, err := runGuard(args)
+	if err == nil {
+		return code
+	}
+	// The shim can kill the guard as soon as it sees the refusal.
+	logErr := logGuardError(err)
+	if _, refused := errors.AsType[noChild](err); refused {
+		if _, writeErr := os.Stdout.WriteString(guardNotStarted); writeErr != nil {
+			logErr = errors.Join(logErr, logGuardError(writeErr))
+		}
+	}
+	if logErr != nil {
+		return 1
+	}
+	return 125
+}
+
+func logGuardError(err error) error {
+	_, writeErr := fmt.Fprintf(os.Stderr, "epitrop: job guard: %s\n", egressproxy.ErrorLine(err))
+	return writeErr
+}
+
+func runGuard(args []string) (int, error) {
 	fs := flag.NewFlagSet(GuardCommand, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	scope := fs.String("scope", "", "")
@@ -38,18 +65,13 @@ func RunJobGuard(args []string) int {
 	if err == nil && (*parent <= 1 || fs.NArg() == 0) {
 		err = errors.New("expected a shim pid above 1 and a command")
 	}
-	if err == nil {
-		var code int
-		code, err = guardJob(*scope, *parent, fs.Args())
-		if err == nil {
-			return code
-		}
+	if err != nil {
+		return 0, noChild{err}
 	}
-	if _, writeErr := fmt.Fprintf(os.Stderr, "epitrop: job guard: %s\n", egressproxy.ErrorLine(err)); writeErr != nil {
-		return 1
-	}
-	return 125
+	return guardJob(*scope, *parent, fs.Args())
 }
+
+var guardPrctl = unix.Prctl
 
 func guardJob(scope string, parent int, argv []string) (int, error) {
 	// The child's Pdeathsig belongs to the thread that starts it.
@@ -59,16 +81,12 @@ func guardJob(scope string, parent int, argv []string) (int, error) {
 	// would stay ignored in the child. A broken log pipe must not stop cleanup.
 	drop := make(chan os.Signal, 1)
 	signal.Notify(drop, unix.SIGTERM, unix.SIGINT, unix.SIGHUP)
-	// A broken pipe must never occupy the pending stop's buffer.
-	pipe := make(chan os.Signal, 1)
-	signal.Notify(pipe, unix.SIGPIPE)
-	defer signal.Stop(pipe)
 	defer signal.Stop(drop)
 	death := make(chan os.Signal, 1)
 	signal.Notify(death, unix.SIGUSR1)
 	defer signal.Stop(death)
-	if err := unix.Prctl(unix.PR_SET_PDEATHSIG, uintptr(unix.SIGUSR1), 0, 0, 0); err != nil {
-		return 0, fmt.Errorf("set parent-death signal: %w", err)
+	if err := guardPrctl(unix.PR_SET_PDEATHSIG, uintptr(unix.SIGUSR1), 0, 0, 0); err != nil {
+		return 0, noChild{fmt.Errorf("set parent-death signal: %w", err)}
 	}
 	return guardCommand(scope, parent, argv, drop, death)
 }
@@ -81,15 +99,10 @@ var acknowledgeGuard = func() error {
 	return err
 }
 
-func refuseGuardStart(cause error) error {
-	_, err := os.Stdout.WriteString(guardNotStarted)
-	return errors.Join(cause, err)
-}
-
 func guardCommand(scope string, parent int, argv []string, drop, death <-chan os.Signal) (code int, err error) {
 	kill, err := openScopeKill(os.Getpid(), scope)
 	if err != nil {
-		return 0, refuseGuardStart(err)
+		return 0, noChild{err}
 	}
 	defer func() { err = errors.Join(err, kill.Close()) }()
 	if os.Getppid() != parent {
@@ -110,7 +123,7 @@ func launchGuardChild(cmd *exec.Cmd, parent int, drop, death <-chan os.Signal, k
 		return guardSignalExit(sig)
 	}
 	if err != nil {
-		return 0, refuseGuardStart(fmt.Errorf("wait for shim: %w", err))
+		return 0, noChild{fmt.Errorf("wait for shim: %w", err)}
 	}
 	if os.Getppid() != parent {
 		return 0, endGuardScope(kill)
@@ -119,7 +132,7 @@ func launchGuardChild(cmd *exec.Cmd, parent int, drop, death <-chan os.Signal, k
 		return guardSignalExit(sig)
 	}
 	if err = startGuardChild(cmd); err != nil {
-		return 0, refuseGuardStart(fmt.Errorf("start %s: %w", cmd.Args[0], err))
+		return 0, noChild{fmt.Errorf("start %s: %w", cmd.Args[0], err)}
 	}
 	if pendingGuardStop(drop) != 0 {
 		return 0, endGuardScope(kill)

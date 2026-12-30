@@ -44,14 +44,32 @@ func startScopedJob(cmd *exec.Cmd, publish func() error) (err error) {
 	if err = cmd.Start(); err != nil {
 		return errors.Join(err, child.Close())
 	}
-	defer func() { err = errors.Join(err, release.Close()) }()
+	defer func() {
+		// Wait already closed stdin if the control open forced collection.
+		if cmd.ProcessState == nil {
+			err = errors.Join(err, release.Close())
+		}
+	}()
 	if err = child.Close(); err != nil {
 		return err
 	}
 	if err = publish(); err != nil {
+		if errors.Is(err, errGuardStartUnknown) {
+			return unreleasedGuardAnswer(ack, err)
+		}
 		return err
 	}
 	return releaseGuard(release, ack)
+}
+
+// Never release a guard without a kill control. It may have already
+// explained a launch failure before the manager removed the scope.
+func unreleasedGuardAnswer(ack *os.File, cause error) error {
+	answer, err := guardAnswer(ack)
+	if err == nil && answer == guardNotStarted {
+		return noChild{errGuardRefused}
+	}
+	return errors.Join(cause, err)
 }
 
 func releaseGuard(release io.Writer, ack *os.File) error {
@@ -63,7 +81,7 @@ func releaseGuard(release io.Writer, ack *os.File) error {
 		case guardStarted:
 			return nil
 		case guardNotStarted:
-			return errors.Join(errGuardRefused, writeErr)
+			return noChild{errors.Join(errGuardRefused, writeErr)}
 		default:
 			err = errors.New("invalid guard handshake")
 		}

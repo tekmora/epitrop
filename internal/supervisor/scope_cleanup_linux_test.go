@@ -375,7 +375,10 @@ func TestHelperSlowScopeShim(t *testing.T) {
 	defer closeLogForShim(log)
 	withToolLookPath(t, "systemctl", filepath.Join(filepath.Dir(cfg.LogPath), "systemctl"))
 	scopeCollectGrace = 1500 * time.Millisecond
-	fakeKillControl(t, "/app.slice/"+oldScope, false)
+	control := fakeKillControl(t, "/app.slice/"+oldScope, false)
+	if mode == "stop-before-open" {
+		removeControlOnExit(t, control, cfg.LogPath+".ready")
+	}
 	if err = runBuiltJob(testContext(t), cfg, scopedTestCommand(t, mode, cfg.Command), log); err != nil {
 		t.Fatal(err)
 	}

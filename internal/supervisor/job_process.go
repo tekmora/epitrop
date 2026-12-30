@@ -6,10 +6,14 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"sync"
+	"syscall"
 	"time"
+
+	"github.com/tekmora/epitrop/internal/egressproxy"
 )
 
 var (
@@ -21,12 +25,13 @@ var (
 // pins the process group. WaitDelay would kill the guard alone.
 type jobProcess struct {
 	*exec.Cmd
-	scope       string
-	kill        *os.File
-	scopeKilled bool
-	mu          sync.Mutex
-	done        chan struct{}
-	killErr     error
+	scope          string
+	scopeConfirmed bool
+	kill           *os.File
+	scopeKilled    bool
+	mu             sync.Mutex
+	done           chan struct{}
+	killErr        error
 }
 
 func watchJob(cmd *exec.Cmd, cfg shimConfig, scope string) *jobProcess {
@@ -79,6 +84,9 @@ func (job *jobProcess) finish(force bool) error {
 }
 
 func (job *jobProcess) waitUncollected(ctx context.Context) error {
+	if job.ProcessState != nil {
+		return nil
+	}
 	err := awaitExitUncollected(job.Process.Pid)
 	return errors.Join(err, job.finish(ctx.Err() != nil || err != nil))
 }
@@ -104,6 +112,8 @@ func (job *jobProcess) force() error {
 	return nil
 }
 
+var openJobScopeKill = openScopeKill
+
 func (job *jobProcess) confirmScope(runner string) error {
 	if job.scope == "" {
 		return nil
@@ -111,9 +121,104 @@ func (job *jobProcess) confirmScope(runner string) error {
 	if err := confirmJobScope(job.Process.Pid, job.scope, runner); err != nil {
 		return err
 	}
+	job.scopeConfirmed = true
 	job.mu.Lock()
-	defer job.mu.Unlock()
 	var err error
-	job.kill, err = openScopeKill(job.Process.Pid, job.scope)
-	return err
+	job.kill, err = openJobScopeKill(job.Process.Pid, job.scope)
+	job.mu.Unlock()
+	if err == nil {
+		return nil
+	}
+	// Check once after the failed open, while the unreaped pid still
+	// identifies the leader. A stop can remove the scope during the open.
+	gone, checkErr := processGone(job.Process.Pid)
+	if gone {
+		return errors.Join(errGuardStartUnknown, err)
+	}
+	// No release was sent. Only a forced end proves the leader did not
+	// exit on its own between the check and the kill.
+	killErr := killAndCollect(job, nil)
+	if checkErr == nil && killErr == nil && job.killed() {
+		return noChild{err}
+	}
+	return errors.Join(errGuardStartUnknown, err, checkErr, killErr)
+}
+
+func (job *jobProcess) killed() bool {
+	if job.ProcessState == nil {
+		return false
+	}
+	status, ok := job.ProcessState.Sys().(syscall.WaitStatus)
+	return ok && status.Signal() == syscall.SIGKILL
+}
+
+// A failed control open may have already collected the leader to tell
+// a forced kill from an independent exit. Never signal that pid again.
+func (job *jobProcess) abortStart(cause error) error {
+	if job.ProcessState != nil {
+		return cause
+	}
+	return killAndCollect(job, cause)
+}
+
+type noChild struct{ error }
+
+func (e noChild) Unwrap() error { return e.error }
+
+// A non-nil output means the caller must record the run, even when a
+// diagnostic or pipe close failed. The caller always owns scope cleanup.
+func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog) (*jobOutput, *jobProcess, string, error) {
+	// #nosec G204 -- job command comes from validated operator config and is
+	// executed as argv without a shell.
+	cmd := exec.CommandContext(ctx, command.Argv[0], command.Argv[1:]...)
+	cmd.Env = command.Env
+	job := watchJob(cmd, cfg, command.Scope)
+	out, pipeW, err := startJobOutput(log)
+	if err != nil {
+		return nil, job, "", err
+	}
+	cmd.Stdout, cmd.Stderr = pipeW, pipeW
+	prepareProcess(cmd, command.Scope != "")
+	started, err := launchJob(job, cfg, command)
+	closeErr := pipeW.Close()
+	_, refused := errors.AsType[noChild](err)
+	if job.scopeConfirmed && !refused {
+		if errors.Is(err, errGuardStartUnknown) {
+			killErr := job.finish(true)
+			_, logErr := fmt.Fprintf(log.lineWriter(), "epitrop: %s. This run counts as started.\n", egressproxy.ErrorLine(err))
+			err = errors.Join(killErr, logErr)
+		}
+		return out, job, started, errors.Join(err, closeErr)
+	}
+	if err = errors.Join(err, closeErr); err != nil {
+		if cmd.Process != nil {
+			err = errors.Join(job.abortStart(err), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
+		} else {
+			out.abort()
+			err = fmt.Errorf("job-shim: start %s: %w", cfg.Command[0], err)
+		}
+		return nil, job, "", err
+	}
+	return out, job, started, nil
+}
+
+func launchJob(cmd *jobProcess, cfg shimConfig, command jobCommand) (string, error) {
+	ticks, err := shimStartTicks(os.Getpid())
+	if err != nil {
+		return "", fmt.Errorf("job-shim: read shim start time: %w", err)
+	}
+	var started string
+	publish := func() error {
+		started = time.Now().UTC().Format(time.RFC3339Nano)
+		if err := writeRecord(cfg, cmd.Process.Pid, started, command.Scope, ticks); err != nil {
+			return err
+		}
+		return cmd.confirmScope(command.Argv[0])
+	}
+	if command.Scope != "" {
+		err = startScopedJob(cmd.Cmd, publish)
+	} else if err = cmd.Start(); err == nil {
+		err = publish()
+	}
+	return started, err
 }

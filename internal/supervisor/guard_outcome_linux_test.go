@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -23,6 +24,8 @@ import (
 
 func installGuardLaunch(mode string) {
 	switch mode {
+	case "prctl-error":
+		guardPrctl = func(int, uintptr, uintptr, uintptr, uintptr) error { return unix.EPERM }
 	case "timeout":
 		guardReleasePolls = 2
 	case "no-release":
@@ -115,6 +118,18 @@ func TestGuardLostAckRestartBound(t *testing.T) {
 
 func TestGuardStopBeforeAckDuringReconcile(t *testing.T) {
 	sup, job := guardSupervisor(t, "stop-before-ack", []string{"/bin/true"})
+	checkGuardStopDuringReconcile(t, sup, job, func() {
+		if !waitUntil(func() bool { return jobLogHasLines(job.LogPath, "ready") }) {
+			t.Fatal("guard never reached acknowledgment")
+		}
+	})
+	if !bytes.Contains(mustReadLogFile(t, job.LogPath), []byte("stopped before acknowledgment")) {
+		t.Fatal("missing guard stop diagnostic")
+	}
+}
+
+func checkGuardStopDuringReconcile(t *testing.T, sup *Supervisor, job config.JobConfig, ready func()) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(testContext(t))
 	defer cancel()
 	done := make(chan error, 1)
@@ -135,16 +150,14 @@ func TestGuardStopBeforeAckDuringReconcile(t *testing.T) {
 		return nil
 	})
 	go func() { done <- sup.Reconcile(ctx) }()
-	if !waitUntil(func() bool { return jobLogHasLines(job.LogPath, "ready") }) {
-		t.Fatal("guard never reached acknowledgment")
-	}
+	ready()
 	if err := sup.Stop(ctx, job.Name); err != nil {
 		t.Fatal(err)
 	}
 	checkGuardRuns(t, sup.cfg.EventLog.Dir, job.LogPath, 1)
 	got := eventlogJob(t, sup, job.Name)
-	if !checked || got.LastEvent != "job.stopped" || !bytes.Contains(mustReadLogFile(t, job.LogPath), []byte("stopped before acknowledgment")) {
-		t.Fatalf("checked=%t, last event=%q, want stop before acknowledgment and final marker", checked, got.LastEvent)
+	if !checked || got.LastEvent != "job.stopped" {
+		t.Fatalf("checked=%t, last event=%q, want final stop marker", checked, got.LastEvent)
 	}
 }
 
@@ -157,12 +170,7 @@ func TestGuardSilentTimeoutKillsScope(t *testing.T) {
 	timeout := guardStartTimeout
 	t.Cleanup(func() { guardStartTimeout = timeout })
 	guardStartTimeout = scopeConfirmInterval
-	// Model cgroup.kill with a FIFO. A guard that never gets a kill exits 4.
-	const script = `exec 3<>"$1" || exit 2
-read -r -t 5 -n 1 release || exit 3
-read -r -t 5 -n 1 request <&3 || exit 4
-test "$request" = 1 && test "$$" -gt 1 && kill -KILL "$$"`
-	command := jobCommand{Argv: []string{"/bin/bash", "-c", script, "guard", path}, Scope: oldScope}
+	command := silentGuard(path)
 	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
 	defer closeLogForShim(log)
 	if err := runBuiltJob(testContext(t), cfg, command, log); err != nil {
@@ -177,4 +185,153 @@ test "$request" = 1 && test "$$" -gt 1 && kill -KILL "$$"`
 	if err != nil || rec.PID <= 1 || processExists(rec.PID) {
 		t.Fatalf("guard pid %d not collected: %v", rec.PID, err)
 	}
+}
+
+func silentGuard(path string) jobCommand {
+	// Model cgroup.kill with a FIFO. A guard that never gets a kill exits 4.
+	const script = `exec 3<>"$1" || exit 2
+read -r -t 5 -n 1 release || exit 3
+read -r -t 5 -n 1 request <&3 || exit 4
+test "$request" = 1 && test "$$" -gt 1 && kill -KILL "$$"`
+	return jobCommand{Argv: []string{"/bin/bash", "-c", script, "guard", path}, Scope: oldScope}
+}
+
+// A pidfd becomes readable on exit and leaves the leader for the shim to collect.
+func guardExitReady(pid int, timeout time.Duration) (err error) {
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, unix.Close(fd)) }()
+	if fd < 0 || fd > math.MaxInt32 {
+		return errors.New("invalid pidfd")
+	}
+	fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	until := time.Now().Add(timeout)
+	for i := 0; i < maxWaitRetries && time.Now().Before(until); i++ {
+		_, err = unix.Poll(fds, max(0, int(time.Until(until).Milliseconds())))
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if fds[0].Revents&unix.POLLIN != 0 {
+			return nil
+		}
+		break
+	}
+	return errors.New("guard still alive")
+}
+
+func removeControlOnExit(t *testing.T, path, ready string) {
+	t.Helper()
+	open := openJobScopeKill
+	t.Cleanup(func() { openJobScopeKill = open })
+	openJobScopeKill = func(pid int, scope string) (*os.File, error) {
+		if ready != "" {
+			if err := os.WriteFile(ready, []byte("1"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := guardExitReady(pid, 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		return open(pid, scope)
+	}
+}
+
+func guardSyncFIFO(t *testing.T, path string) *os.File {
+	t.Helper()
+	if err := unix.Mkfifo(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeJobPipe(f) })
+	if err := f.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func TestGuardStopBeforeScopeOpen(t *testing.T) {
+	sup, job := guardSupervisor(t, "stop-before-open", []string{"/bin/true"})
+	ready := guardSyncFIFO(t, job.LogPath+".ready")
+	checkGuardStopDuringReconcile(t, sup, job, func() {
+		if b, err := readGuardByte(ready); err != nil || b != "1" {
+			t.Fatalf("scope confirmation = %q, %v", b, err)
+		}
+	})
+}
+
+func TestGuardMissingScopeControl(t *testing.T) {
+	for _, mode := range []string{"alive", "refused", "exited-during-kill"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := validShimConfig(t, "missing-control")
+			dir := fakeScopeManager(t, "gone")
+			control := fakeKillControl(t, "/app.slice/"+oldScope, mode != "refused")
+			command := scopedTestCommand(t, "inside", cfg.Command)
+			switch mode {
+			case "refused":
+				removeControlOnExit(t, control, "")
+				command = scopedTestCommand(t, "missing", cfg.Command)
+			case "exited-during-kill":
+				command = exitBeforeGroupKill(t)
+			}
+			log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
+			defer closeLogForShim(log)
+			err := runBuiltJob(testContext(t), cfg, command, log)
+			checkMissingControl(t, cfg, mode, err)
+			checkScopeCleanup(t, dir, string(mustReadLogFile(t, cfg.LogPath)), 0)
+		})
+	}
+}
+
+func checkMissingControl(t *testing.T, cfg shimConfig, mode string, err error) {
+	t.Helper()
+	rec, readErr := loadJobRecord(cfg.RecordPath)
+	if readErr != nil || rec.PID <= 1 || processExists(rec.PID) {
+		t.Fatalf("guard pid %d not collected: %v", rec.PID, readErr)
+	}
+	if mode == "exited-during-kill" {
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkGuardRuns(t, cfg.EventLogDir, cfg.LogPath, 1)
+		return
+	}
+	want := os.ErrNotExist
+	if mode == "refused" {
+		want = errGuardRefused
+	}
+	if !errors.Is(err, want) || countEvents(t, cfg.EventLogDir, "job.refused") != 1 || countEvents(t, cfg.EventLogDir, "job.started") != 0 {
+		t.Fatalf("%s: expected one refusal with %v and no start, got %v", mode, want, err)
+	}
+}
+
+func exitBeforeGroupKill(t *testing.T) jobCommand {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "exit")
+	ready := guardSyncFIFO(t, path)
+	signal := processSignaller
+	t.Cleanup(func() { processSignaller = signal })
+	processSignaller = func(group int, sig unix.Signal) error {
+		if group >= -1 || sig != unix.SIGKILL {
+			return errors.New("expected a group kill")
+		}
+		if _, err := ready.WriteString("1"); err != nil {
+			return err
+		}
+		if err := guardExitReady(-group, 5*time.Second); err != nil {
+			return err
+		}
+		return signal(group, sig)
+	}
+	return jobCommand{Argv: []string{"/bin/bash", "-c", `read -r -t 8 -n 1 < "$1" || exit 2; exit 7`, "guard", path}, Scope: oldScope}
 }

@@ -8,11 +8,13 @@ package supervisor
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -223,5 +225,108 @@ func TestGuardAnswerAfterBrokenRelease(t *testing.T) {
 				t.Fatalf("reply %q after failed release = %v, want %v", tc.reply, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestGuardRefusalOrder(t *testing.T) {
+	for _, tc := range []struct{ mode, reason string }{
+		{"argument", "flag provided but not defined"},
+		{"scope", "invalid job scope"},
+		{"parent", "expected a shim pid"},
+		{"prctl-error", "set parent-death signal"},
+		{"missing", "open scope kill control"},
+		{"no-release", "wait for shim"},
+		{"fork-error", "start /bin/sh"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			// A single pipe preserves the write order across both descriptors.
+			cmd := refusingGuard(t, tc.mode)
+			out, err := cmd.CombinedOutput()
+			if exitCode(err) != 125 || !bytes.HasSuffix(out, []byte("\n-")) || bytes.Count(out, []byte(tc.reason)) != 1 {
+				t.Fatalf("guard = %v, output %q, want one %q before -", err, out, tc.reason)
+			}
+			// Check the descriptors separately too.
+			cmd = refusingGuard(t, tc.mode)
+			var log bytes.Buffer
+			cmd.Stderr = &log
+			out, err = cmd.Output()
+			if exitCode(err) != 125 || string(out) != "-" || bytes.Count(log.Bytes(), []byte(tc.reason)) != 1 {
+				t.Fatalf("guard = %v, reply %q, reason %q", err, out, log.String())
+			}
+		})
+	}
+}
+
+func refusingGuard(t *testing.T, mode string) *exec.Cmd {
+	t.Helper()
+	cmd := testGuard(t, mode, "echo unexpected")
+	args := argsAfterDash(cmd.Args)[2:]
+	switch mode {
+	case "argument":
+		args[0] = "--bad-argument"
+	case "scope":
+		args[1] = "other.scope"
+	case "parent":
+		args[3] = "1"
+	}
+	return cmd
+}
+
+func fullGuardLog(t *testing.T) (*rotatingLog, *os.File, int) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeJobPipe(r); closeJobPipe(w) })
+	size, err := unix.FcntlInt(r.Fd(), unix.F_GETPIPE_SZ, 0)
+	if err != nil || size <= 0 {
+		t.Fatalf("pipe size = %d, %v", size, err)
+	}
+	if err = w.SetWriteDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write(make([]byte, size)); err != nil {
+		t.Fatal(err)
+	}
+	return &rotatingLog{file: w, maxBytes: logReadBufferBytes}, r, size
+}
+
+func TestGuardKillBeforeBlockedLog(t *testing.T) {
+	cfg := validShimConfig(t, "blocked")
+	fakeScopeManager(t, "gone")
+	command := silentGuard(guardKillFIFO(t))
+	log, r, size := fullGuardLog(t)
+	open, timeout := openJobScopeKill, guardStartTimeout
+	t.Cleanup(func() { openJobScopeKill, guardStartTimeout = open, timeout })
+	guardStartTimeout = scopeConfirmInterval
+	leader := make(chan int, 1)
+	openJobScopeKill = func(pid int, scope string) (*os.File, error) {
+		leader <- pid
+		return open(pid, scope)
+	}
+	ctx := testContext(t)
+	done := make(chan error, 1)
+	go func() { done <- runBuiltJob(ctx, cfg, command, log) }()
+	select {
+	case pid := <-leader:
+		if err := guardExitReady(pid, 2*time.Second); err != nil {
+			t.Errorf("before unblocking log: %v", err)
+		}
+	case err := <-done:
+		t.Fatalf("shim ended before scope open: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := io.ReadFull(r, make([]byte, size)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shim did not finish after log drain")
 	}
 }

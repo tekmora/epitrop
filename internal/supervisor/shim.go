@@ -243,7 +243,7 @@ func runBuiltJob(runCtx context.Context, cfg shimConfig, command jobCommand, rot
 		err = appendStarted(writer, cfg, cmd.Process.Pid, started)
 	}
 	if err != nil {
-		return errors.Join(startErr, killAndCollect(cmd, err), finishScope(), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
+		return errors.Join(startErr, cmd.abortStart(err), finishScope(), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
 	}
 	waitErr := cmd.waitUncollected(runCtx)
 	return errors.Join(startErr, waitErr, waitAndRecordExit(runCtx, writer, cfg, cmd.Cmd, out, finishScope))
@@ -312,64 +312,6 @@ func jobDeadline(cfg shimConfig) time.Duration {
 		return time.Duration(cfg.MaxRuntimeSeconds) * time.Second
 	}
 	return maxJobRuntime
-}
-
-// A non-nil output means the caller must record and collect a run, even
-// when a diagnostic or pipe close failed. The caller always owns cleanup.
-func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog) (*jobOutput, *jobProcess, string, error) {
-	// #nosec G204 -- job command comes from validated operator config and is
-	// executed as argv without a shell.
-	cmd := exec.CommandContext(ctx, command.Argv[0], command.Argv[1:]...)
-	cmd.Env = command.Env
-	job := watchJob(cmd, cfg, command.Scope)
-	out, pipeW, err := startJobOutput(log)
-	if err != nil {
-		return nil, job, "", err
-	}
-	cmd.Stdout, cmd.Stderr = pipeW, pipeW
-	prepareProcess(cmd, command.Scope != "")
-	started, err := launchJob(job, cfg, command)
-	closeErr := pipeW.Close()
-	// The pinned control proves publication succeeded. From then on only
-	// the guard can establish that no child ran.
-	if job.kill != nil && !errors.Is(err, errGuardRefused) {
-		if errors.Is(err, errGuardStartUnknown) {
-			_, logErr := fmt.Fprintf(log.lineWriter(), "epitrop: %s. This run counts as started.\n", egressproxy.ErrorLine(err))
-			err = errors.Join(logErr, job.finish(true))
-		}
-		return out, job, started, errors.Join(err, closeErr)
-	}
-	if err = errors.Join(err, closeErr); err != nil {
-		if cmd.Process != nil {
-			err = errors.Join(killAndCollect(job, err), out.drain(shimDrainTimeout(cfg.StopGraceSeconds)))
-		} else {
-			out.abort()
-			err = fmt.Errorf("job-shim: start %s: %w", cfg.Command[0], err)
-		}
-		return nil, job, "", err
-	}
-	return out, job, started, nil
-}
-
-func launchJob(cmd *jobProcess, cfg shimConfig, command jobCommand) (string, error) {
-	ticks, err := shimStartTicks(os.Getpid())
-	if err != nil {
-		return "", fmt.Errorf("job-shim: read shim start time: %w", err)
-	}
-	var started string
-	publish := func() error {
-		started = time.Now().UTC().Format(time.RFC3339Nano)
-		if err := writeRecord(cfg, cmd.Process.Pid, started, command.Scope, ticks); err != nil {
-			return err
-		}
-		return cmd.confirmScope(command.Argv[0])
-	}
-	if command.Scope != "" {
-		err = startScopedJob(cmd.Cmd, publish)
-	} else if err = cmd.Start(); err == nil {
-		err = publish()
-	}
-	return started, err
 }
 
 // shimBuildOptions are the options the shim builds a job's command with, for a start at now.
@@ -490,7 +432,10 @@ func waitAndRecordExit(ctx context.Context, writer *eventlog.Writer, cfg shimCon
 // with, or -1 when a signal ended it. The error of Wait is not the source: for a job that
 // exits by itself after its deadline, Wait returns the context's error, not the job's.
 func collectedExitCode(cmd *exec.Cmd) int {
-	err := cmd.Wait()
+	var err error
+	if cmd.ProcessState == nil {
+		err = cmd.Wait()
+	}
 	if cmd.ProcessState != nil {
 		return cmd.ProcessState.ExitCode()
 	}
@@ -553,7 +498,7 @@ func killAndCollect(cmd *jobProcess, cause error) error {
 	if err := cmd.finish(true); err != nil {
 		return errors.Join(cause, err)
 	}
-	// The exit status of a job that was just killed says nothing; Wait is called to collect.
+	// A nonzero exit is expected. The caller can inspect ProcessState.
 	var exit *exec.ExitError
 	if err := cmd.Wait(); err != nil && !errors.As(err, &exit) {
 		return errors.Join(cause, fmt.Errorf("job-shim: collect the killed job: %w", err))
