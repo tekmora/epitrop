@@ -17,11 +17,7 @@ type unresolvedAbsCase struct {
 }
 
 func TestUnresolvedAbs(t *testing.T) {
-	wd, wdErr := os.Getwd()
-	if wdErr != nil {
-		t.Fatalf("Getwd() = %v, want nil", wdErr)
-	}
-	cases := unresolvedAbsCases(wd)
+	cases := unresolvedAbsCases(t)
 	for i := 0; i < len(cases); i++ {
 		tc := cases[i]
 		t.Run(tc.name, func(t *testing.T) {
@@ -33,8 +29,13 @@ func TestUnresolvedAbs(t *testing.T) {
 	}
 }
 
-func unresolvedAbsCases(wd string) []unresolvedAbsCase {
+func unresolvedAbsCases(t *testing.T) []unresolvedAbsCase {
+	t.Helper()
 	if runtime.GOOS == "windows" {
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("Getwd() = %v, want nil", err)
+		}
 		absWithDotDot := strings.Join([]string{wd, "..", "a.log"}, "\\")
 		return []unresolvedAbsCase{
 			{"absolute_cleaned_on_windows", absWithDotDot, filepath.Join(filepath.Dir(wd), "a.log")},
@@ -42,11 +43,12 @@ func unresolvedAbsCases(wd string) []unresolvedAbsCase {
 			{"drive_root_relative_on_windows", "\\a.log", filepath.VolumeName(wd) + "\\a.log"},
 		}
 	}
-	sep := string(filepath.Separator)
-	absWithDotDot := strings.Join([]string{wd, "..", "a.log"}, sep)
+	_, real, alias := newJobLogAliasDirs(t)
+	chdirJobLogAlias(t, alias)
+	absWithDotDot := alias + "/../a.log"
 	return []unresolvedAbsCase{
 		{"absolute_preserves_dot_dot", absWithDotDot, absWithDotDot},
-		{"relative_prepends_getwd_uncleaned", "x/../a.log", wd + sep + "x/../a.log"},
+		{"relative_preserves_dot_dot", "x/../a.log", real + "/x/../a.log"},
 	}
 }
 

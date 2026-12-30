@@ -1,11 +1,14 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -82,6 +85,66 @@ func TestLoadJobLogPathAfterMissingDirectory(t *testing.T) {
 			path := dir + "/jobs/../" + tc.link
 			assertStateLogRefused(t, dir, path, "record")
 		})
+	}
+}
+
+func chdirJobLogAlias(t *testing.T, alias string) {
+	t.Helper()
+	t.Chdir(alias)
+	if pwd := os.Getenv("PWD"); pwd != alias {
+		t.Fatalf("PWD = %q, want linked path %q", pwd, alias)
+	}
+}
+
+func TestLoadJobLogPathLinkedWorkingDirectory(t *testing.T) {
+	_, dir, alias := newJobLogAliasDirs(t)
+	chdirJobLogAlias(t, alias)
+	mustMkdirAlias(t, "jobs")
+	mustSymlink(t, ".", "p")
+	mustSymlink(t, "jobs/job-a.json", "out")
+	path := strings.Repeat("p/", 39) + "out"
+	checkLoadWant(t, "plain", loadJobStateLog(t, dir, "plain.log"), "")
+	checkLoadWant(t, "41 links", loadJobStateLog(t, dir, "p/"+path), "")
+	assertStateLogRefused(t, dir, path, `job "job-a" record`)
+
+	// Other kernels may set a different limit for one open.
+	if runtime.GOOS == "linux" {
+		if err := os.WriteFile("p/"+path, nil, 0o600); !errors.Is(err, syscall.ELOOP) {
+			t.Fatalf("open through 41 links = %v, want ELOOP", err)
+		}
+		mustWriteAliasLogFile(t, path)
+		if !sameExistingFile(statExisting(path), statExisting("jobs/job-a.json")) {
+			t.Fatal("open through 40 links did not create the record")
+		}
+	}
+}
+
+func TestLoadJobLogPathUnresolvableWorkingDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a directory with mode 0000")
+	}
+	dir := newResolvedTempDir(t)
+	jobs := filepath.Join(dir, "jobs")
+	record := filepath.Join(jobs, "job-a.json")
+	mustMkdirAlias(t, jobs)
+	locked, alias := newNestedJobLogAlias(t)
+	chdirJobLogAlias(t, alias)
+	mustSymlink(t, record, "out")
+	mustSymlink(t, jobs, "via")
+	lockTestDir(t, locked)
+	for _, path := range []string{"out", "via/job-a.json/output.log"} {
+		t.Run(path, func(t *testing.T) {
+			err := loadJobStateLog(t, dir, path)
+			if !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("Load(%q) = %v, want permission error", path, err)
+			}
+			assertErrorContains(t, err, []string{"jobs/0/log_path", "cannot resolve working directory", fmt.Sprintf("%q", path)})
+		})
+	}
+	// Relative lookup still works below the locked parent.
+	mustWriteAliasLogFile(t, "out")
+	if !sameExistingFile(statExisting("via/job-a.json"), statExisting(record)) {
+		t.Fatal("relative paths did not reach the record")
 	}
 }
 

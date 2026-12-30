@@ -305,11 +305,10 @@ func rotatedLogBase(key string) (string, bool) {
 	return key[:dot], true
 }
 
-// unresolvedAbs on Unix returns path unchanged when absolute and otherwise
-// prepends the working directory without cleaning .., because the open follows
-// a symlink before a later ..; on Windows it returns filepath.Abs, because
-// Windows normalizes the path (drive-relative forms, .. lexically) before the
-// open.
+// On Unix a relative open starts in the working directory. Resolve that
+// directory separately so links in PWD cost no hops and an inaccessible
+// ancestor cannot force the walk into lexical mode. Preserve .. in the path
+// for the walk. Windows normalizes the whole path before opening it.
 func unresolvedAbs(path string) (string, error) {
 	if runtime.GOOS == "windows" {
 		abs, err := filepath.Abs(path)
@@ -325,7 +324,11 @@ func unresolvedAbs(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("config: abs %s: %w", path, err)
 	}
-	return wd + string(filepath.Separator) + path, nil
+	resolved, err := filepath.EvalSymlinks(wd)
+	if err != nil {
+		return "", fmt.Errorf("config: cannot resolve working directory %q for %q: %w", wd, path, err)
+	}
+	return resolved + string(filepath.Separator) + path, nil
 }
 
 // protectedPathForms returns the resolved forms of path that the sandbox guard
