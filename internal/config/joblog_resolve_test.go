@@ -327,3 +327,29 @@ func assertWalkLogPathTail(t *testing.T, in, wantKey string, wantTail []string) 
 		t.Fatalf("walkLogPath(%q) walked = %q, want tail %q", in, gotWalked, wantTail)
 	}
 }
+
+func TestLogPathCachedWalkMatchesPlainWalk(t *testing.T) {
+	folds := newLogFoldTable(statExisting)
+	for _, tc := range []struct {
+		name  string
+		paths func(*testing.T) (string, string)
+	}{
+		{"link", ancestorExistingFileThroughLink},
+		{"link_then_parent", ancestorDotDotAfterSymlinkClimbs},
+		{"dangling", ancestorDanglingFileLink},
+		{"past_link_limit", ancestorExistingLinkChainPastHopCap},
+		{"part_missing", ancestorTwoMissingBelowAlias},
+		{"missing_then_parent", ancestorDotDotBelowMissing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, _ := tc.paths(t)
+			key, walked := walkLogPath(path)
+			for pass := 0; pass < 2; pass++ {
+				got := walkAbsoluteLogPath(path, folds.step)
+				if got.key != key || !slices.Equal(got.walked, walked) {
+					t.Fatalf("pass %d: got (%q, %q), want (%q, %q)", pass, got.key, got.walked, key, walked)
+				}
+			}
+		})
+	}
+}

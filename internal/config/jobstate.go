@@ -25,17 +25,29 @@ type jobStateRecord struct {
 
 func (folds *logFoldTable) buildJobStateRecords(jobs []JobConfig, eventLog EventLogConfig) ([]jobStateRecord, error) {
 	states := make([]jobStateRecord, 0, 2*len(jobs))
+	if len(jobs) == 0 {
+		return states, nil
+	}
+	dir, err := unresolvedAbs(filepath.Dir(eventLog.JobRecordPath(jobs[0].Name)))
+	if err != nil {
+		return nil, fmt.Errorf("config: job %q record: %w", jobs[0].Name, err)
+	}
+	parent := walkAbsoluteLogPath(dir, folds.step)
+	// Every state file has this prefix. Check its rotated names with the
+	// first record, then resume at the leaf with the same remaining budgets.
 	for i := range jobs {
 		name := jobs[i].Name
 		for _, file := range [...]jobStateRecord{
 			{name: name, kind: "record", path: eventLog.JobRecordPath(name)},
 			{name: name, kind: "lock", path: eventLog.JobLockPath(name)},
 		} {
-			state, err := folds.buildJobLogRecord(file.path, false)
-			if err != nil {
+			base := filepath.Base(file.path)
+			open := parent.walk([]string{base}, folds.step)
+			if err := open.limitError(); err != nil {
 				return states, fmt.Errorf("config: job %q %s: %w", name, file.kind, err)
 			}
-			file.record = state
+			file.record = folds.logRecord(open.key, filepath.Join(parent.key, base), open.walked)
+			parent.walked = nil
 			states = append(states, file)
 		}
 	}

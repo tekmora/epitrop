@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -276,5 +277,90 @@ func TestLoadJobLogPathThroughRecordSymlink(t *testing.T) {
 		t.Run(filepath.Base(path), func(t *testing.T) {
 			assertStateLogRefused(t, dir, filepath.Join(path, "out"), "record")
 		})
+	}
+}
+
+func TestLogPathResolvesEachCandidateOnce(t *testing.T) {
+	dir := filepath.Join(newAliasTempDir(t), strings.Repeat("x/", 64))
+	if err := os.MkdirAll(filepath.Join(dir, "jobs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	log := EventLogConfig{Dir: dir}
+	jobs := []JobConfig{
+		{Name: "job-a", LogPath: filepath.Join(dir, "a.log")},
+		{Name: "job-b", LogPath: filepath.Join(dir, "b.log")},
+	}
+	calls := make(map[string]int)
+	folds := newLogFoldTable(statExisting)
+	folds.resolve = func(path string) logPathStep {
+		calls[path]++
+		if calls[path] > 1 {
+			t.Fatalf("resolved %q twice", path)
+		}
+		return resolveLogPathStep(path)
+	}
+	if err := folds.validateJobLogPaths(jobs, log); err != nil {
+		t.Fatal(err)
+	}
+	for _, job := range jobs {
+		for _, path := range []string{job.LogPath, log.JobRecordPath(job.Name), log.JobLockPath(job.Name)} {
+			_, walked := walkLogPath(path)
+			for _, candidate := range walked {
+				if calls[candidate] != 1 {
+					t.Fatalf("resolved %q %d times, want once", candidate, calls[candidate])
+				}
+			}
+		}
+	}
+}
+
+func TestLoadJobLogPathStepLimitBeforeRecord(t *testing.T) {
+	_, alias := newNestedJobLogAlias(t)
+	dir := filepath.Dir(alias)
+	mustMkdirAlias(t, filepath.Join(dir, "jobs"))
+	dots, links := 1500, 3
+	if runtime.GOOS != "linux" {
+		// Keep targets short on systems with a smaller symlink size limit.
+		dots, links = 399, 11
+	}
+	mustSymlink(t, strings.Repeat("./", dots)+".", filepath.Join(dir, "p"))
+	mustSymlink(t, "jobs/job-a.json", filepath.Join(dir, "out"))
+	tail := strings.Repeat("p/", links) + "out"
+	const want = "config: jobs/0/log_path: path takes more than 4096 steps to resolve"
+	// Only the cleaned MkdirAll path reaches p in the second case.
+	for _, path := range []string{filepath.Join(dir, tail), alias + "/../" + tail} {
+		if err := loadJobStateLog(t, dir, path); err == nil || err.Error() != want {
+			t.Errorf("Load(%q) = %v, want %q", path, err, want)
+		}
+	}
+}
+
+// Leave exactly one step for the final name. Each p costs one link and 400 dots.
+func logPathWithOneStepLeft(t *testing.T, dir string) string {
+	t.Helper()
+	mustSymlink(t, strings.Repeat("./", 399)+".", filepath.Join(dir, "p"))
+	prefix := filepath.Join(dir, strings.Repeat("p/", 9), "q")
+	dots := maxLogPathResolveSteps - len(splitLogPathComponents(prefix)) - 9*400 - 1
+	mustSymlink(t, strings.Repeat("./", dots-1)+".", filepath.Join(dir, "q"))
+	return prefix
+}
+
+func TestLoadJobLogPathExactlyAtStepLimit(t *testing.T) {
+	dir := newResolvedTempDir(t)
+	path := filepath.Join(logPathWithOneStepLeft(t, dir), "out")
+	if err := loadJobStateLog(t, dir, path); err != nil {
+		t.Fatalf("Load at step limit: %v", err)
+	}
+}
+
+func TestLoadJobStateLogPathPastStepLimit(t *testing.T) {
+	dir := newResolvedTempDir(t)
+	// The jobs directory uses the last step. Its record needs one more.
+	eventDir := logPathWithOneStepLeft(t, dir)
+	body := fmt.Sprintf(`{"event_log":{"dir":%q},`, eventDir) + twoJobsLogPathConfig(dir+"/a.log", dir+"/b.log")[1:]
+	_, err := Load(testContext(t), writeConfig(t, body))
+	const want = `config: job "job-a" record: path takes more than 4096 steps to resolve`
+	if err == nil || err.Error() != want {
+		t.Fatalf("Load = %v, want %q", err, want)
 	}
 }

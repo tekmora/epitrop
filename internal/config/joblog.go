@@ -71,7 +71,10 @@ func validateJobNamesAndLogPaths(jobs []JobConfig, eventLog EventLogConfig) erro
 // existing open target matches an existing entry.1 to entry.101 of any job
 // under (A).
 func validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
-	folds := newLogFoldTable(statExisting)
+	return newLogFoldTable(statExisting).validateJobLogPaths(jobs, eventLog)
+}
+
+func (folds *logFoldTable) validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
 	states, stateErr := folds.buildJobStateRecords(jobs, eventLog)
 	records := make([]jobLogRecord, 0, len(jobs))
 	for i := 0; i < len(jobs); i++ {
@@ -97,21 +100,23 @@ func validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
 }
 
 func (folds *logFoldTable) buildJobLogRecord(path string, collectDirs bool) (jobLogRecord, error) {
-	open, entry, via, err := jobLogKeys(path)
+	open, entry, via, err := folds.jobLogKeys(path)
 	if err != nil {
 		return jobLogRecord{}, err
 	}
+	rec := folds.logRecord(open, entry, via)
+	rec.rotBases = folds.foldRotatedCandidates(open, entry)
+	if collectDirs {
+		rec.dirs, err = folds.jobLogDirs(path, via)
+	}
+	return rec, err
+}
+
+func (folds *logFoldTable) logRecord(open, entry string, via []string) jobLogRecord {
 	openFold := folds.foldLogPath(open)
 	entryFold := openFold
 	if entry != open {
 		entryFold = folds.foldLogPath(entry)
-	}
-	var dirs []foldedLogPath
-	if collectDirs {
-		dirs, err = folds.jobLogDirs(path, via)
-		if err != nil {
-			return jobLogRecord{}, err
-		}
 	}
 	return jobLogRecord{
 		open:      open,
@@ -119,10 +124,8 @@ func (folds *logFoldTable) buildJobLogRecord(path string, collectDirs bool) (job
 		openInfo:  statExisting(open),
 		openFold:  openFold,
 		entryFold: entryFold,
-		dirs:      dirs,
-		rotBases:  folds.foldRotatedCandidates(open, entry),
 		rotVia:    folds.foldRotatedVia(via),
-	}, nil
+	}
 }
 
 // MkdirAll sees a cleaned directory. Following a link before .. can send
@@ -132,11 +135,14 @@ func (folds *logFoldTable) jobLogDirs(path string, via []string) ([]foldedLogPat
 	if err != nil {
 		return nil, err
 	}
-	_, mkdirVia := walkLogPath(dir)
+	mkdir := walkAbsoluteLogPath(dir, folds.step)
+	if err := mkdir.limitError(); err != nil {
+		return nil, err
+	}
 	openDirs := via[:max(0, len(via)-1)]
 	seen := make(map[string]bool)
 	var dirs []foldedLogPath
-	for _, walk := range [...][]string{openDirs, mkdirVia} {
+	for _, walk := range [...][]string{openDirs, mkdir.walked} {
 		for _, name := range walk {
 			if seen[name] {
 				continue
@@ -272,15 +278,16 @@ func sameExistingFile(first, second os.FileInfo) bool {
 // keeps its own name as entry, and via, the paths the open walk steps through.
 // A base of "", "." or ".." needs no special case, because the join cleans it
 // to the key the open resolves.
-func jobLogKeys(path string) (string, string, []string, error) {
+func (folds *logFoldTable) jobLogKeys(path string) (string, string, []string, error) {
 	abs, err := unresolvedAbs(path)
 	if err != nil {
 		return "", "", nil, err
 	}
-	open, via := walkLogPath(abs)
 	dir, base := filepath.Split(abs)
-	entry := filepath.Join(resolveExistingAncestor(dir), base)
-	return open, entry, via, nil
+	parent := walkAbsoluteLogPath(dir, folds.step)
+	entry := filepath.Join(parent.key, base)
+	open := parent.walk(splitLogPathComponents(base), folds.step)
+	return open.key, entry, open.walked, open.limitError()
 }
 
 // rotatedLogBase strips a canonical decimal suffix in 1..MaxLogBackupIndex.
@@ -357,38 +364,85 @@ func resolveExistingAncestor(abs string) string {
 // walkLogPath resolves abs component by component and records every symlink,
 // existing entry, and missing component the walk steps through.
 func walkLogPath(abs string) (string, []string) {
+	w := walkAbsoluteLogPath(abs, resolveLogPathStep)
+	return w.key, w.walked
+}
+
+type logPathStep struct {
+	target, next string
+	err          error
+}
+
+func resolveLogPathStep(candidate string) logPathStep {
+	if target, ok := readLogPathSymlink(candidate); ok {
+		return logPathStep{target: target}
+	}
+	next, err := filepath.EvalSymlinks(candidate)
+	return logPathStep{next: next, err: err}
+}
+
+type logWalk struct {
+	key                string
+	walked             []string
+	steps, hops        int
+	lexical, overLimit bool
+}
+
+func (w logWalk) limitError() error {
+	if w.overLimit {
+		return fmt.Errorf("path takes more than %d steps to resolve", maxLogPathResolveSteps)
+	}
+	return nil
+}
+
+func walkAbsoluteLogPath(abs string, resolve func(string) logPathStep) logWalk {
 	vol := filepath.VolumeName(abs)
-	resolved := vol + string(filepath.Separator)
 	pending := splitLogPathComponents(abs[len(vol):])
-	walked := make([]string, 0, len(pending))
-	hops := 0
-	for step := 0; step < maxLogPathResolveSteps && len(pending) > 0; step++ {
-		candidate := filepath.Join(resolved, pending[0])
-		if target, ok := readLogPathSymlink(candidate); ok {
-			if hops >= maxLogPathLinkHops {
-				break
-			}
-			hops++
-			walked = append(walked, candidate)
-			resolved, pending = spliceLogPathTarget(resolved, target, pending[1:])
-			continue
-		}
-		next, err := filepath.EvalSymlinks(candidate)
-		if errors.Is(err, fs.ErrNotExist) {
-			next = candidate
-		} else if err != nil {
+	w := logWalk{key: vol + string(filepath.Separator), walked: make([]string, 0, len(pending))}
+	return w.walk(pending, resolve)
+}
+
+// A file continues its directory's walk, including any earlier switch to
+// lexical joining. Protected paths keep the lexical tail even at the step cap.
+func (w logWalk) walk(pending []string, resolve func(string) logPathStep) logWalk {
+	for ; w.steps < maxLogPathResolveSteps && len(pending) > 0; w.steps++ {
+		if w.lexical {
 			break
 		}
-		resolved = next
-		walked = append(walked, next)
-		pending = pending[1:]
+		candidate := filepath.Join(w.key, pending[0])
+		pending = w.advance(candidate, resolve(candidate), pending)
 	}
-	key := filepath.Clean(resolved)
+	if !w.lexical && len(pending) > 0 {
+		w.overLimit = true
+	}
+	w.key = filepath.Clean(w.key)
 	for i := 0; i < len(pending); i++ {
-		key = filepath.Join(key, pending[i])
-		walked = append(walked, key)
+		w.key = filepath.Join(w.key, pending[i])
+		w.walked = append(w.walked, w.key)
 	}
-	return key, walked
+	return w
+}
+
+func (w *logWalk) advance(candidate string, step logPathStep, pending []string) []string {
+	switch {
+	case step.target != "" && w.hops >= maxLogPathLinkHops:
+		w.lexical = true
+		return pending
+	case step.target != "":
+		w.hops++
+		w.walked = append(w.walked, candidate)
+		w.key, pending = spliceLogPathTarget(w.key, step.target, pending[1:])
+		return pending
+	case errors.Is(step.err, fs.ErrNotExist):
+		w.key = candidate
+	case step.err != nil:
+		w.lexical = true
+		return pending
+	default:
+		w.key = step.next
+	}
+	w.walked = append(w.walked, w.key)
+	return pending[1:]
 }
 
 // splitLogPathComponents splits path on forward slashes and the host path separator.

@@ -11,8 +11,10 @@ import (
 
 // A validation shares directory lookups across logs, rotations and state files.
 type logFoldTable struct {
-	dirs map[string]*logDir
-	stat func(string) os.FileInfo
+	dirs    map[string]*logDir
+	stat    func(string) os.FileInfo
+	steps   map[string]logPathStep
+	resolve func(string) logPathStep
 }
 
 // A depth-zero node holds an existing prefix or the name of a missing volume root.
@@ -30,7 +32,20 @@ type foldedLogPath struct {
 }
 
 func newLogFoldTable(stat func(string) os.FileInfo) *logFoldTable {
-	return &logFoldTable{dirs: make(map[string]*logDir), stat: stat}
+	return &logFoldTable{
+		dirs: make(map[string]*logDir), stat: stat,
+		steps: make(map[string]logPathStep), resolve: resolveLogPathStep,
+	}
+}
+
+// Cache filesystem results only. Each walk spends its own link and step budgets.
+func (folds *logFoldTable) step(candidate string) logPathStep {
+	if step, ok := folds.steps[candidate]; ok {
+		return step
+	}
+	step := folds.resolve(candidate)
+	folds.steps[candidate] = step
+	return step
 }
 
 // Only ancestors contribute file identity. A volume root has no final name.

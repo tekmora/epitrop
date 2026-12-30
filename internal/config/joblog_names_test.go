@@ -270,7 +270,7 @@ func TestLogPathFoldMatchesPlainWalk(t *testing.T) {
 	})
 	t.Run("link_then_parent", func(t *testing.T) {
 		outside, link := newNestedJobLogAlias(t)
-		open, entry, via, err := jobLogKeys(link + "/../x.1/a.log")
+		open, entry, via, err := newLogFoldTable(statExisting).jobLogKeys(link + "/../x.1/a.log")
 		if err != nil {
 			t.Fatal(err)
 		}
