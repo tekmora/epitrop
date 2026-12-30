@@ -33,7 +33,7 @@ const maxJobRecordBytes = eventlog.MaxRecordBytes
 var jobRecordReadFile = readJobRecordFile
 
 func readJobRecordFile(path string) ([]byte, error) {
-	// #nosec G703 -- the supervisor builds path from its state dir and the job name and passes it to the shim; reading that record is the purpose
+	// #nosec G703 -- the caller names the record: the supervisor its own, a direct shim call the one in --record
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -41,7 +41,7 @@ func readJobRecordFile(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("job record is not a regular file")
 	}
-	f, err := os.Open(path) // #nosec G304 G703 -- same path as above, checked to be a regular file
+	f, err := os.Open(path) // #nosec G304 G703 -- same path as the Lstat above, named by the caller
 	if err != nil {
 		return nil, err
 	}
