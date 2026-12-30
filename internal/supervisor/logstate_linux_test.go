@@ -6,6 +6,7 @@
 package supervisor
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -90,7 +91,11 @@ func TestShimLogPathMissingState(t *testing.T) {
 			cfg := validShimConfig(t, "job")
 			state := filepath.Join(filepath.Dir(cfg.RecordPath), tc.file)
 			cfg.LogPath = missingStateLog(t, cfg, tc.route, state)
-			checkLogRefusal(t, cfg, state)
+			if tc.route == "missing parent" {
+				checkMissingLogParent(t, cfg)
+			} else {
+				checkLogRefusal(t, cfg, state)
+			}
 			assertPathMissing(t, state)
 			assertPathMissing(t, filepath.Join(cfg.EventLogDir, "events"))
 			good := filepath.Join(cfg.EventLogDir, "jobs", "output.log")
@@ -98,6 +103,61 @@ func TestShimLogPathMissingState(t *testing.T) {
 			if state != cfg.RecordPath {
 				assertPathMissing(t, state)
 			}
+		})
+	}
+}
+
+func checkMissingLogParent(t *testing.T, cfg shimConfig) {
+	t.Helper()
+	err := runShim(cfg)
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "open log "+cfg.LogPath) {
+		t.Errorf("runShim = %v, want open log %s: missing parent", err, cfg.LogPath)
+	}
+	assertLockReleased(t, cfg.LockPath)
+}
+
+func TestShimLogPathCleanDirectory(t *testing.T) {
+	t.Run("event record", func(t *testing.T) {
+		cfg := validShimConfig(t, "job")
+		events := filepath.Join(cfg.EventLogDir, "events")
+		cfg.LogPath = events + "/HEAD.json/../../job.log"
+		checkMissingLogParent(t, cfg)
+		assertPathMissing(t, events)
+	})
+	t.Run("dangling link", func(t *testing.T) {
+		cfg := validShimConfig(t, "job")
+		t.Chdir(t.TempDir())
+		linkLog(t, "logs", "current")
+		startWithGoodLog(t, cfg, "current/../logs/out.log", "")
+		assertFileString(t, "logs/out.log", "started\n")
+	})
+	t.Run("sibling log", func(t *testing.T) {
+		cfg := validShimConfig(t, "job")
+		t.Chdir(t.TempDir())
+		cfg.LogPath = "a.log/../b.log"
+		checkMissingLogParent(t, cfg)
+		assertPathMissing(t, "a.log")
+		assertPathMissing(t, "b.log")
+	})
+}
+
+func TestShimLogPathOpenOutsideCleanDirectory(t *testing.T) {
+	for _, before := range []string{"", "before\n"} {
+		t.Run(fmt.Sprintf("existing=%t", before != ""), func(t *testing.T) {
+			cfg := validShimConfig(t, "job")
+			t.Chdir(t.TempDir())
+			if err := os.MkdirAll("real/logs", 0o700); err != nil {
+				t.Fatal(err)
+			}
+			linkLog(t, "real/logs", "current")
+			if before != "" {
+				mustWriteRawFile(t, "real/logs/out.log", before)
+			}
+			startWithGoodLog(t, cfg, "current/../logs/out.log", before)
+			if info, err := os.Stat("logs"); err != nil || !info.IsDir() {
+				t.Fatalf("cleaned directory: %v, %v", info, err)
+			}
+			assertPathMissing(t, "logs/out.log")
 		})
 	}
 }

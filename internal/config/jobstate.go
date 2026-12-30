@@ -69,6 +69,10 @@ func conflictingJobLog(state jobLogRecord, logs []jobLogRecord) (int, bool) {
 		return j, true
 	}
 	for j := 0; j < len(logs); j++ {
+		// A state symlink reserves its own name as well as its target.
+		if state.entry != state.open && sameFoldedLogPath(logs[j].openFold, state.entryFold) {
+			return j, true
+		}
 		for _, dir := range logs[j].dirs {
 			if sameFoldedLogPath(dir, state.entryFold) || sameFoldedLogPath(dir, state.openFold) {
 				return j, true
@@ -79,4 +83,24 @@ func conflictingJobLog(state jobLogRecord, logs []jobLogRecord) (int, bool) {
 	// Rotation renames or removes backup entries without opening their targets.
 	_, j, ok := rotatedLogViaOwner(state.rotVia, logs)
 	return j, ok
+}
+
+func validateReservedLogNames(jobs []JobConfig, records []jobLogRecord, dir *logDir) error {
+	for i := range records {
+		if name := records[i].reservedName(dir); name != "" {
+			return fmt.Errorf("config: jobs/%d/log_path: job %q log %q uses reserved job state name %q", i, jobs[i].Name, jobs[i].LogPath, name)
+		}
+	}
+	return nil
+}
+
+func (rec *jobLogRecord) reservedName(dir *logDir) string {
+	for _, paths := range [...][]foldedLogPath{{rec.openFold, rec.entryFold}, rec.dirs} {
+		for _, path := range paths {
+			if IsJobStateName(path.base) && sameLogDir(path.dir, dir) {
+				return path.base
+			}
+		}
+	}
+	return ""
 }

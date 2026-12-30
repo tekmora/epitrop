@@ -39,9 +39,10 @@ func TestLoadJobLogPathTooLongToResolve(t *testing.T) {
 	t.Run("log", func(t *testing.T) {
 		checkLoadWant(t, "log", loadJobStateLog(t, dir, path), "jobs/0/log_path: "+reason)
 	})
-	t.Run("shorter through link", func(t *testing.T) {
+	t.Run("mkdir", func(t *testing.T) {
+		// Only the cleaned directory stays under the long working directory.
 		mustSymlink(t, "/", "up")
-		checkLoadWant(t, "outside", loadJobStateLog(t, dir, "up/../"+path), "")
+		checkLoadWant(t, "mkdir", loadJobStateLog(t, dir, "up/../"+path), "jobs/0/log_path: "+reason)
 	})
 	t.Run("state", func(t *testing.T) {
 		body := fmt.Sprintf(`{"event_log":{"dir":%q},`, deep) + twoJobsLogPathConfig("a.log", "b.log")[1:]

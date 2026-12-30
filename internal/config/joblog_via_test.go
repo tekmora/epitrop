@@ -47,17 +47,17 @@ func TestLoadJobLogPathMkdirThroughJobState(t *testing.T) {
 	sub := filepath.Join(logs, "sub")
 	mustMkdirAlias(t, jobs)
 	mustMkdirAlias(t, sub)
+	mustMkdirAlias(t, filepath.Join(logs, "job-b.json"))
+	mustMkdirAlias(t, filepath.Join(logs, "ordinary"))
 	link := filepath.Join(jobs, "link")
 	mustSymlink(t, sub, link)
 
+	// The open climbs out of sub, but the cleaned directory starts back in jobs.
+	assertStateLogRefused(t, dir, link+"/../job-b.json/out", "record")
 	t.Chdir(dir)
-	for _, path := range []string{link + "/../job-b.json/out", "jobs/link/../job-b.json/out"} {
-		checkLoadWant(t, path, loadJobStateLog(t, dir, path), "")
-		want := filepath.Join(logs, "job-b.json", "out")
-		open, _, _, err := newLogFoldTable(statExisting).jobLogKeys(path)
-		if err != nil || open != want {
-			t.Fatalf("open %q = %q, %v, want %q", path, open, err, want)
-		}
+	assertStateLogRefused(t, dir, "jobs/link/../job-b.json/sub/out", "record")
+	if err := loadJobStateLog(t, dir, "jobs/link/../ordinary/out"); err != nil {
+		t.Fatalf("log outside reserved names: %v", err)
 	}
 }
 
@@ -70,9 +70,45 @@ func TestLoadJobLogPathOpenThroughJobState(t *testing.T) {
 	mustMkdirAlias(t, sub)
 	mustSymlink(t, sub, filepath.Join(logs, "link"))
 
+	// Only the open follows the link before climbing out of sub.
 	assertStateLogRefused(t, dir, jobs+"/job-b.json/../out", "record")
 	assertStateLogRefused(t, dir, logs+"/link/../job-b.json/out", "record")
 	assertStateLogRefused(t, dir, logs+"/missing/../link/../job-b.json/out", "record")
+}
+
+func TestLoadJobLogPathReservedName(t *testing.T) {
+	dir := newAliasTempDir(t)
+	for _, tc := range []struct{ path, name string }{
+		{"jobs/output.json", "output.json"},
+		{"JOBS/Other.LOCK", "Other.LOCK"},
+		{"jobs/output.json/out.log", "output.json"},
+		{"jobs/" + strings.Repeat("x", 63) + ".lock", strings.Repeat("x", 63) + ".lock"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			assertStateLogRefused(t, dir, filepath.Join(dir, tc.path), fmt.Sprintf("reserved job state name %q", tc.name))
+		})
+	}
+}
+
+func TestLoadJobLogPathReservedLink(t *testing.T) {
+	dir := newResolvedTempDir(t)
+	jobs := filepath.Join(dir, "jobs")
+	mustMkdirAlias(t, jobs)
+	mustSymlink(t, "jobs/output.json", filepath.Join(dir, "out"))
+	mustSymlink(t, "../out.log", filepath.Join(jobs, "entry.lock"))
+	mustSymlink(t, "../sub", filepath.Join(jobs, "link"))
+	mustSymlink(t, "jobs", filepath.Join(dir, "alias"))
+	for _, tc := range []struct{ path, name string }{
+		{"out", "output.json"},
+		{"jobs/entry.lock", "entry.lock"},
+		{"alias/other.lock", "other.lock"},
+		{"jobs/output.json/../out.log", "output.json"},
+		{"jobs/link/../other.lock/out.log", "other.lock"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			assertStateLogRefused(t, dir, dir+"/"+tc.path, fmt.Sprintf("reserved job state name %q", tc.name))
+		})
+	}
 }
 
 func TestLoadSecondJobLogPathThroughJobState(t *testing.T) {
@@ -90,6 +126,10 @@ func TestLoadJobLogPathBesideJobState(t *testing.T) {
 	for _, tc := range []struct{ name, path string }{
 		{"beside", "jobs/output.log"},
 		{"prefix", "jobs/job-b.json.d/output.log"},
+		{"extra dot", "jobs/build.output.json"},
+		{"too long", "jobs/" + strings.Repeat("a", 64) + ".json"},
+		{"rotation", "jobs/x.json.1"},
+		{"nested", "jobs/logs/output.json"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := newAliasTempDir(t)
@@ -273,8 +313,12 @@ func TestLoadJobLogPathThroughRecordSymlink(t *testing.T) {
 	target := filepath.Join(dir, "run.state")
 	mustMkdirAlias(t, filepath.Dir(record))
 	mustSymlink(t, target, record)
-	for _, path := range []string{target, record, filepath.Join(dir, "jobs", "JOB-B.JSON")} {
+	upper := filepath.Join(dir, "jobs", "JOB-B.JSON")
+	alias := filepath.Join(dir, "alias")
+	mustSymlink(t, upper, alias)
+	for _, path := range []string{target, record, upper, alias} {
 		t.Run(filepath.Base(path), func(t *testing.T) {
+			assertStateLogRefused(t, dir, path, `job "job-b" record`)
 			assertStateLogRefused(t, dir, filepath.Join(path, "out"), "record")
 		})
 	}
@@ -327,11 +371,12 @@ func TestLoadJobLogPathStepLimitBeforeRecord(t *testing.T) {
 	mustSymlink(t, "jobs/job-a.json", filepath.Join(dir, "out"))
 	tail := strings.Repeat("p/", links) + "out"
 	const want = "config: jobs/0/log_path: path takes more than 4096 steps to resolve"
-	path := filepath.Join(dir, tail)
-	if err := loadJobStateLog(t, dir, path); err == nil || err.Error() != want {
-		t.Errorf("Load(%q) = %v, want %q", path, err, want)
+	// Only the cleaned directory reaches p in the second case.
+	for _, path := range []string{filepath.Join(dir, tail), alias + "/../" + tail} {
+		if err := loadJobStateLog(t, dir, path); err == nil || err.Error() != want {
+			t.Errorf("Load(%q) = %v, want %q", path, err, want)
+		}
 	}
-	checkLoadWant(t, "outside", loadJobStateLog(t, dir, alias+"/../"+tail), "")
 }
 
 // Leave exactly one step for the final name. Each p costs one link and 400 dots.

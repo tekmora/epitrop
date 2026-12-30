@@ -97,6 +97,11 @@ func (folds *logFoldTable) validateJobLogPaths(jobs []JobConfig, eventLog EventL
 	if stateErr != nil {
 		return stateErr
 	}
+	if len(states) != 0 {
+		if err := validateReservedLogNames(jobs, records, states[0].record.entryFold.dir); err != nil {
+			return err
+		}
+	}
 	return validateJobLogRotatedNames(jobs, records)
 }
 
@@ -108,9 +113,9 @@ func (folds *logFoldTable) buildJobLogRecord(path string, collectDirs bool) (job
 	rec := folds.logRecord(open, entry, via)
 	rec.rotBases = folds.foldRotatedCandidates(open, entry)
 	if collectDirs {
-		rec.dirs = folds.jobLogDirs(via)
+		rec.dirs, err = folds.jobLogDirs(path, via)
 	}
-	return rec, nil
+	return rec, err
 }
 
 func (folds *logFoldTable) logRecord(open, entry string, via []string) jobLogRecord {
@@ -129,16 +134,29 @@ func (folds *logFoldTable) logRecord(open, entry string, via []string) jobLogRec
 	}
 }
 
-func (folds *logFoldTable) jobLogDirs(via []string) []foldedLogPath {
+// A link before .. can send the open outside the cleaned directory.
+func (folds *logFoldTable) jobLogDirs(path string, via []string) ([]foldedLogPath, error) {
+	dir, err := unresolvedAbs(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	mkdir := walkAbsoluteLogPath(dir, folds.step)
+	if err := mkdir.limitError(); err != nil {
+		return nil, err
+	}
+	openDirs := via[:max(0, len(via)-1)]
 	seen := make(map[string]bool)
 	var dirs []foldedLogPath
-	for _, name := range via[:max(0, len(via)-1)] {
-		if !seen[name] {
+	for _, walk := range [...][]string{openDirs, mkdir.walked} {
+		for _, name := range walk {
+			if seen[name] {
+				continue
+			}
 			seen[name] = true
 			dirs = append(dirs, folds.foldLogPath(name))
 		}
 	}
-	return dirs
+	return dirs, nil
 }
 
 func duplicateJobLogOpen(rec jobLogRecord, earlier []jobLogRecord) (int, bool) {

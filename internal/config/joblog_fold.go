@@ -89,8 +89,11 @@ func (folds *logFoldTable) directory(path string) *logDir {
 
 // Rule (B) compares missing names from the leaf up to the shared or existing prefix.
 func sameFoldedLogPath(first, second foldedLogPath) bool {
-	a, b := first.dir, second.dir
-	if a.depth != b.depth || !strings.EqualFold(first.base, second.base) {
+	return strings.EqualFold(first.base, second.base) && sameLogDir(first.dir, second.dir)
+}
+
+func sameLogDir(a, b *logDir) bool {
+	if a.depth != b.depth {
 		return false
 	}
 	for depth := a.depth; depth > 0 && a != b; depth-- {

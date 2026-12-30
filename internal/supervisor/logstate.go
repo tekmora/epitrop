@@ -52,21 +52,19 @@ func (l *rotatingLog) checkLogFile(log os.FileInfo) error {
 }
 
 func (l *rotatingLog) openLogFile() (*os.File, error) {
-	// #nosec G304 -- the configured log is checked by descriptor before use.
-	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_WRONLY, 0)
-	if err == nil {
-		return f, nil
-	}
-	if errors.Is(err, syscall.ENOTDIR) {
-		return nil, fmt.Errorf("cannot mkdir log dir: %w", err)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
 	if err := l.prepareLogCreation(); err != nil {
 		return nil, err
 	}
-	return openAppendLog(l.path)
+	// Creating a directory can expose an existing file through a link or ..
+	// #nosec G304 -- the configured log is checked by descriptor before use.
+	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_WRONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return openAppendLog(l.path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open log %s: %w", l.path, err)
+	}
+	return f, nil
 }
 
 func (l *rotatingLog) prepareLogCreation() error {
@@ -75,24 +73,30 @@ func (l *rotatingLog) prepareLogCreation() error {
 		return fmt.Errorf("read previous job record directory %s: %w", l.stateDir, err)
 	}
 	err = l.checkLogDestination(state)
-	if !errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, syscall.ENOTDIR) {
+		return fmt.Errorf("cannot mkdir log dir: %w", err)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := l.createLogDirs(state); err != nil {
 		return err
 	}
-	// Creating a missing component can make a later .. reach the state directory.
-	return l.checkLogDestination(state)
+	// The written path can still have a missing parent after cleaning.
+	if err := l.checkLogDestination(state); err != nil {
+		return fmt.Errorf("open log %s: %w", l.path, err)
+	}
+	return nil
 }
 
-// Create one directory at a time. A path with a missing part can lead back
-// into the state directory, where a directory must not take a record's name.
+// Only the open follows links before .. in the written path.
 func (l *rotatingLog) createLogDirs(state os.FileInfo) error {
-	for i := len(filepath.VolumeName(l.path)) + 1; i < len(l.path); i++ {
-		if !os.IsPathSeparator(l.path[i]) {
+	dir := filepath.Dir(l.path)
+	for i := len(filepath.VolumeName(dir)) + 1; i <= len(dir); i++ {
+		if i < len(dir) && !os.IsPathSeparator(dir[i]) {
 			continue
 		}
-		if err := l.createLogDir(l.path[:i], state); err != nil {
+		if err := l.createLogDir(dir[:i], state); err != nil {
 			return err
 		}
 	}
@@ -100,8 +104,11 @@ func (l *rotatingLog) createLogDirs(state os.FileInfo) error {
 }
 
 func (l *rotatingLog) createLogDir(path string, state os.FileInfo) error {
-	_, err := os.Stat(path)
+	info, err := os.Stat(path)
 	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("mkdir log dir %s: %w", path, syscall.ENOTDIR)
+		}
 		return nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -115,7 +122,10 @@ func (l *rotatingLog) createLogDir(path string, state os.FileInfo) error {
 	if os.SameFile(parent, state) && config.IsJobStateName(name) {
 		return l.stateConflict(name)
 	}
-	if err := os.Mkdir(path, 0o750); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := os.Mkdir(path, 0o750); err != nil {
+		if info, statErr := os.Lstat(path); statErr == nil && info.IsDir() {
+			return nil
+		}
 		return fmt.Errorf("mkdir log dir: %w", err)
 	}
 	return nil
