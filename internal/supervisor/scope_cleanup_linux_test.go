@@ -99,6 +99,7 @@ list-units)
 kill)
  test "$3" = --signal=KILL || exit 5
  if test "$MODE" != stuck; then rm live || exit 6; fi
+ if test -e survivor; then /bin/kill -KILL "$(cat survivor)" || exit 11; fi
  test "$MODE" != raced || exit 7 ;;
 *) exit 8 ;;
 esac
@@ -198,6 +199,23 @@ func checkShimCleansScope(t *testing.T, mode string, refuse bool, kills int) {
 	if _, err = os.Stat(filepath.Join(dir, "live")); !os.IsNotExist(err) {
 		t.Fatalf("scope remains after job: %v", err)
 	}
+}
+
+// The survivor holds the log pipe. Draining first would run into the drain
+// timeout and leave its error in the result.
+func TestShimEndsSurvivorBeforeDrain(t *testing.T) {
+	cfg := validShimConfig(t, "survivor")
+	cfg.StopGraceSeconds = 5
+	dir := fakeScopeManager(t, "present")
+	cfg.Command = []string{"/bin/sh", "-c", `sleep 30 & echo $! > "$1/survivor"`, "job", dir}
+	fakeKillControl(t, "/app.slice/"+oldScope, false)
+	log := mustOpenRotatingLog(t, cfg.LogPath, cfg.LogRotation)
+	defer closeLogForShim(log)
+	command := scopedTestCommand(t, "inside", cfg.Command)
+	if err := runBuiltJob(testContext(t), cfg, command, log, ""); err != nil {
+		t.Fatalf("runBuiltJob = %v, want the survivor gone before the drain", err)
+	}
+	checkScopeCleanup(t, dir, 1)
 }
 
 func TestShimCleansScopeAfterStartAppendFailure(t *testing.T) {
