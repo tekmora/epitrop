@@ -18,7 +18,7 @@ func holdLock(path string) (*heldLock, error) {
 }
 
 func lockHeld(path string) (bool, error) {
-	return false, fmt.Errorf("%w: missing flock for %s", ErrNotSupported, path)
+	return lockBusy(holdLock(path))
 }
 
 func prepareProcess(cmd *exec.Cmd, scoped bool) {

@@ -33,7 +33,7 @@ func TestShimClearsPreviousScopeBeforeStart(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			cfg := validShimConfig(t, "leftover")
 			dir := fakeScopeManager(t, mode)
-			plantScopeRecord(t, cfg, fmt.Sprintf(`{"scope":%q,"pid":42}`, oldScope))
+			plantScopeRecord(t, cfg, fmt.Sprintf(`{"name":%q,"scope":%q,"pid":42}`, cfg.Name, oldScope))
 			cfg.Command = []string{"/bin/sh", "-c", `test ! -e "$1/live" && echo started`, "job", dir}
 			err := runShim(cfg)
 			log := string(mustReadLogFile(t, cfg.LogPath))
@@ -119,7 +119,7 @@ func TestShimRefusesInvalidScopeWithoutCallingManager(t *testing.T) {
 	dir := fakeScopeManager(t, "gone")
 	for _, scope := range []string{"other.scope", oldScope + ".slice", oldScope + "\n", "epitrop-job-0123456789abcdeg.scope", "epitrop-job-0123456789abcde.scope", "epitrop-job-0123456789abcdef0.scope", "--all", "*/" + oldScope} {
 		cfg := validShimConfig(t, "bad")
-		body := fmt.Sprintf(`{"scope":%q}`, scope)
+		body := fmt.Sprintf(`{"name":%q,"scope":%q}`, cfg.Name, scope)
 		plantScopeRecord(t, cfg, body)
 		err := runShim(cfg)
 		checkRecovery(t, err, cfg.RecordPath)
@@ -135,7 +135,7 @@ func TestShimRefusesInvalidScopeWithoutCallingManager(t *testing.T) {
 func TestShimRefusesLegacyLiveScopeWithoutKilling(t *testing.T) {
 	cfg := validShimConfig(t, "legacy")
 	pid := sleeper(t, true)
-	plantScopeRecord(t, cfg, fmt.Sprintf(`{"pid":%d}`, pid))
+	plantScopeRecord(t, cfg, fmt.Sprintf(`{"name":%q,"pid":%d}`, cfg.Name, pid))
 	dir := fakeScopeManager(t, "present")
 	original := procCgroupReadFile
 	t.Cleanup(func() { procCgroupReadFile = original })
@@ -248,8 +248,8 @@ func plantRecordFIFO(t *testing.T, path string) {
 
 func TestShimRefusesUnreadableRecord(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
-		{"truncated", `{"scope":`}, {"empty", ""}, {"null", `{"scope":null}`},
-		{"object", "{}"}, {"null-record", "null"}, {"unsafe-pid", `{"pid":1}`},
+		{"truncated", `{"scope":`}, {"empty", ""}, {"null", `{"name":"broken","scope":null}`},
+		{"object", "{}"}, {"null-record", "null"}, {"unsafe-pid", `{"name":"broken","pid":1}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validShimConfig(t, "broken")

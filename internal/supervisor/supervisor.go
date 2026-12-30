@@ -304,7 +304,7 @@ func (s *Supervisor) startJob(ctx context.Context, name string, before eventlog.
 		telemetry.Default().JobRun(ctx, "failed")
 		return err
 	}
-	running, err := s.isRunning(job)
+	running, err := lockBusy(holdLock(s.lockPath(job.Name)))
 	if err != nil || running {
 		if err != nil {
 			telemetry.Default().JobRun(ctx, "failed")

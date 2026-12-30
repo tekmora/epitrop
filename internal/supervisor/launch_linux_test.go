@@ -27,7 +27,7 @@ func checkFreeLockCancellation(t *testing.T, when string) {
 	job := testJob("scope", []string{"/bin/true"})
 	sup := testSupervisor(t, job)
 	path := sup.recordPath(job.Name)
-	plantScopeRecord(t, shimConfig{RecordPath: path}, fmt.Sprintf(`{"scope":%q,"pid":42}`, oldScope))
+	plantScopeRecord(t, shimConfig{RecordPath: path}, fmt.Sprintf(`{"name":%q,"scope":%q,"pid":42}`, job.Name, oldScope))
 	ctx, cancel := context.WithCancel(testContext(t))
 	defer cancel()
 	wait, read := waitStopTargetForStop, jobRecordReadFile
@@ -102,7 +102,7 @@ func TestAdoptOnlyAcknowledgedStart(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer closeTestHeldLock(t, lock)
-			record := fmt.Sprintf(`{"scope":%q,"pid":%d,"shim_pid":%d,"started_at":%q}`, oldScope, os.Getpid(), tc.shim, tc.since)
+			record := fmt.Sprintf(`{"name":%q,"scope":%q,"pid":%d,"shim_pid":%d,"started_at":%q}`, job.Name, oldScope, os.Getpid(), tc.shim, tc.since)
 			plantScopeRecord(t, shimConfig{RecordPath: sup.recordPath(job.Name)}, record)
 			reconcileOnce(t, sup, "published record")
 			if got := countEvents(t, sup.cfg.EventLog.Dir, "job.adopted"); got != tc.want {

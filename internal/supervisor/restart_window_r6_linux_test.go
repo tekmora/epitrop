@@ -63,7 +63,7 @@ func writeStaleRecord(t *testing.T, sup *Supervisor, name string, pid, shimPID i
 	if err := os.MkdirAll(filepath.Dir(sup.recordPath(name)), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	data := fmt.Appendf(nil, `{"pid":%d,"shim_pid":%d}`, pid, shimPID)
+	data := fmt.Appendf(nil, `{"name":%q,"pid":%d,"shim_pid":%d}`, name, pid, shimPID)
 	if err := os.WriteFile(sup.recordPath(name), data, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -95,12 +95,7 @@ func TestStopRunningRecordsUnderJobLock(t *testing.T) {
 
 func TestStopStaleRecordDuringStart(t *testing.T) {
 	sup, _ := stopSupervisor(t, stopJob("always", 1, 0, longJobCommand(t)))
-	if err := os.MkdirAll(filepath.Dir(sup.recordPath("daemon")), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(sup.recordPath("daemon"), []byte(`{"pid":99999999,"shim_pid":99999998}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeStaleRecord(t, sup, "daemon", 99999999, 99999998)
 	assertStopAfterRecordlessRelease(t, sup)
 }
 

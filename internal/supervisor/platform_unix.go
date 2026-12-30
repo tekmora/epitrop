@@ -39,7 +39,11 @@ func holdLock(path string) (*heldLock, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil { // #nosec G703 -- path is the caller-selected shim or supervisor lock path
 		return nil, fmt.Errorf("supervisor: mkdir lock dir: %w", err)
 	}
-	lock := flock.New(path, flock.SetFlag(os.O_CREATE|os.O_RDWR), flock.SetPermissions(0o600))
+	return tryJobLock(path, os.O_CREATE|os.O_RDWR)
+}
+
+func tryJobLock(path string, flags int) (*heldLock, error) {
+	lock := flock.New(path, flock.SetFlag(flags), flock.SetPermissions(0o600))
 	locked, err := lock.TryLock()
 	if err != nil {
 		return nil, fmt.Errorf("supervisor: open lock %s: %w", path, err)
@@ -52,17 +56,11 @@ func holdLock(path string) (*heldLock, error) {
 
 func lockHeld(path string) (bool, error) {
 	// Checking an absent lock must not create it and briefly block a start.
-	lock := flock.New(path, flock.SetFlag(os.O_RDWR))
-	locked, err := lock.TryLock()
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	lock, err := tryJobLock(path, os.O_RDWR)
+	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
-	case err != nil:
-		return false, fmt.Errorf("supervisor: open lock %s: %w", path, err)
-	case !locked:
-		return true, nil
 	}
-	return false, (&heldLock{lock: lock}).Close()
+	return lockBusy(lock, err)
 }
 
 func prepareProcess(cmd *exec.Cmd, scoped bool) {

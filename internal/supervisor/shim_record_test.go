@@ -24,12 +24,12 @@ func writeTestRecord(cfg shimConfig, pid int, started, scope string) error {
 
 func TestLoadJobRecordFileBounds(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "record")
+	path := filepath.Join(dir, "record.json")
 	if _, err := loadJobRecord(path); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing record: %v", err)
 	}
 	assertRecordNotRegular(t, dir)
-	const record = `{"pid":42}`
+	const record = `{"name":"record","pid":42}`
 	body := record + strings.Repeat(" ", maxJobRecordBytes-len(record))
 	if err := os.WriteFile(path, []byte(body+" "), 0o600); err != nil {
 		t.Fatal(err)
@@ -78,7 +78,7 @@ func TestWriteRecordInterrupted(t *testing.T) {
 	recordSync = func(*os.File) error { return simErr }
 
 	cfg := shimConfig{
-		Name:       "test-job",
+		Name:       "job",
 		RecordPath: recordPath,
 		LogPath:    filepath.Join(dir, "job.log"),
 	}
@@ -121,7 +121,7 @@ func TestWriteRecordReplacesContentAndMode(t *testing.T) {
 	}
 
 	cfg := shimConfig{
-		Name:       "test-job",
+		Name:       "job",
 		RecordPath: recordPath,
 		LogPath:    filepath.Join(dir, "job.log"),
 	}
@@ -166,7 +166,7 @@ func TestWriteRecordRejectsFileAsStateDir(t *testing.T) {
 	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := shimConfig{RecordPath: filepath.Join(blocker, "job.json")}
+	cfg := shimConfig{Name: "job", RecordPath: filepath.Join(blocker, "job.json")}
 	if err := writeTestRecord(cfg, 42, "2026-10-18T22:00:00Z", ""); err == nil || !strings.Contains(err.Error(), "mkdir state dir") {
 		t.Fatalf("writeRecord = %v, want mkdir state dir error", err)
 	}
@@ -177,7 +177,7 @@ func TestWriteRecordCreatesMissingDir(t *testing.T) {
 	recordPath := filepath.Join(dir, "missing", "nested", "job.json")
 
 	cfg := shimConfig{
-		Name:       "nested-job",
+		Name:       "job",
 		RecordPath: recordPath,
 		LogPath:    filepath.Join(dir, "job.log"),
 	}
@@ -192,5 +192,24 @@ func TestWriteRecordCreatesMissingDir(t *testing.T) {
 	}
 	if !strings.Contains(string(got), `"pid":5678`) {
 		t.Fatalf("record missing pid: %s", string(got))
+	}
+}
+
+func TestLoadJobRecordRequiresMatchingName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "worker.one.json")
+	for _, tc := range []struct{ name, body, owner string }{
+		{"missing", `{"pid":42,"scope":""}`, `""`},
+		{"legacy", `{"name":"Worker.one","pid":42}`, `"Worker.one"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := loadJobRecord(path)
+			if err == nil || !strings.Contains(err.Error(), "belongs to another job") ||
+				!strings.Contains(err.Error(), tc.owner) || !strings.Contains(err.Error(), `"worker.one"`) {
+				t.Errorf("loadJobRecord = %v, want refusal naming %s and worker.one", err, tc.owner)
+			}
+		})
 	}
 }

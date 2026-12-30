@@ -1381,7 +1381,7 @@ func TestStartReturnsLockErrorBeforeShimStart(t *testing.T) {
 		t.Fatalf("WriteFile(jobs file) = %v, want nil", err)
 	}
 	err := sup.Start(testContext(t), "probe")
-	if err == nil || !strings.Contains(err.Error(), "open lock") {
+	if err == nil || !strings.Contains(err.Error(), "mkdir lock dir") {
 		t.Fatalf("Start(lock dir blocked) = %v, want lock error", err)
 	}
 }

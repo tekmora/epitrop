@@ -23,27 +23,44 @@ import (
 )
 
 func TestStartAndStopRefuseAnotherJobsRecord(t *testing.T) {
-	for _, action := range []string{"start", "stop"} {
-		t.Run(action, func(t *testing.T) {
-			dir := fakeScopeManager(t, "present")
-			// Start checks the record in a separate shim process.
-			t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-			a := testJob("a", []string{"/bin/true"})
-			a.LogPath = filepath.Join(t.TempDir(), "a.log")
-			sup := testSupervisor(t, testJob("b", []string{"/bin/true"}), a)
-			recordedScopeChild(t, sup)
-			path := sup.recordPath(a.Name)
-			if err := os.Symlink(sup.recordPath("b"), path); err != nil {
-				t.Fatal(err)
-			}
-			run := sup.Start
-			if action == "stop" {
-				run = sup.Stop
-			}
-			checkRecovery(t, run(testContext(t), a.Name), path)
-			assertPathMissing(t, filepath.Join(dir, "calls"))
-		})
+	for _, kind := range []string{"symlink", "copy", "hardlink"} {
+		for _, action := range []string{"start", "stop"} {
+			t.Run(kind+"/"+action, func(t *testing.T) { checkForeignRecord(t, kind, action) })
+		}
 	}
+}
+
+func checkForeignRecord(t *testing.T, kind, action string) {
+	t.Helper()
+	dir := fakeScopeManager(t, "present")
+	// Start checks the record in a separate shim process.
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	a := testJob("a", []string{"/bin/true"})
+	a.LogPath = filepath.Join(t.TempDir(), "a.log")
+	sup := testSupervisor(t, testJob("b", []string{"/bin/true"}), a)
+	child, _ := recordedScopeChild(t, sup)
+	src, path := sup.recordPath("b"), sup.recordPath(a.Name)
+	switch kind {
+	case "symlink":
+		if err := os.Symlink(src, path); err != nil {
+			t.Fatal(err)
+		}
+	case "hardlink":
+		if err := os.Link(src, path); err != nil {
+			t.Fatal(err)
+		}
+	case "copy":
+		writeRT03File(t, path, string(mustReadLogFile(t, src)))
+	}
+	if status := statusOne(t, sup, a.Name); status.PID == child.Process.Pid {
+		t.Errorf("status of a shows b's pid: %+v", status)
+	}
+	run := sup.Start
+	if action == "stop" {
+		run = sup.Stop
+	}
+	checkRecovery(t, run(testContext(t), a.Name), path)
+	assertPathMissing(t, filepath.Join(dir, "calls"))
 }
 
 func TestStopChecksScopeWithFreeLock(t *testing.T) {
@@ -53,7 +70,7 @@ func TestStopChecksScopeWithFreeLock(t *testing.T) {
 			job := testJob("scope", []string{"/bin/true"})
 			sup := testSupervisor(t, job)
 			path := sup.recordPath(job.Name)
-			plantScopeRecord(t, shimConfig{RecordPath: path}, fmt.Sprintf(`{"scope":%q,"pid":42}`, oldScope))
+			plantScopeRecord(t, shimConfig{RecordPath: path}, fmt.Sprintf(`{"name":%q,"scope":%q,"pid":42}`, job.Name, oldScope))
 			err := sup.Stop(testContext(t), job.Name)
 			checkScopeStop(t, sup, mode, path, dir, err)
 		})
@@ -67,7 +84,7 @@ func TestStopIgnoresLegacyPIDInAnotherScope(t *testing.T) {
 	job := testJob("legacy", []string{"/bin/true"})
 	sup := testSupervisor(t, job)
 	pid := sleeper(t, true)
-	plantScopeRecord(t, shimConfig{RecordPath: sup.recordPath(job.Name)}, fmt.Sprintf(`{"pid":%d}`, pid))
+	plantScopeRecord(t, shimConfig{RecordPath: sup.recordPath(job.Name)}, fmt.Sprintf(`{"name":%q,"pid":%d}`, job.Name, pid))
 	original := procCgroupReadFile
 	t.Cleanup(func() { procCgroupReadFile = original })
 	procCgroupReadFile = func(string) ([]byte, error) { return []byte("0::/app.slice/" + oldScope + "\n"), nil }
@@ -91,7 +108,7 @@ func TestStopChecksLastScopeAfterRecordLoss(t *testing.T) {
 				_, release := recordedScopeChild(t, sup)
 				withStopSignaller(t, func(_ int, _ unix.Signal) error {
 					if mode == "bare" {
-						writeRT03File(t, path, `{"scope":""}`)
+						writeRT03File(t, path, fmt.Sprintf(`{"name":%q,"scope":""}`, job.Name))
 					} else if err := os.Remove(path); err != nil {
 						t.Fatal(err)
 					}

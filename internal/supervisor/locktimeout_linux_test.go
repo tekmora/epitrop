@@ -3,8 +3,12 @@
 package supervisor
 
 import (
+	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -142,5 +146,66 @@ func TestShimLockTimeoutDefaultAndRefusal(t *testing.T) {
 	_, err = shimWriter(shimConfig{EventLogDir: rt.EventLogDir, SigningKey: rt.KeyPath, EventLogLockTimeoutSeconds: -1})
 	if err == nil || !strings.Contains(err.Error(), "lock timeout must be non-negative") {
 		t.Fatalf("shimWriter(lock timeout -1) = %v, want the log's refusal of a negative lock timeout", err)
+	}
+}
+
+func TestStartUnwritableLockDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("uid 0 can write to a read-only directory")
+	}
+	sup, _, starts := countingShimSupervisor(t, "idle")
+	dir := filepath.Dir(sup.lockPath("idle"))
+	if err := os.Mkdir(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(testContext(t), "idle"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Start = %v, want permission error for %s", err, dir)
+	}
+	assertPathMissing(t, starts)
+}
+
+func TestStopLastPause(t *testing.T) {
+	for _, change := range []string{"grace-replacement", "post-kill-replacement", "unlock", "cancel"} {
+		t.Run(change, func(t *testing.T) { checkLastPause(t, change) })
+	}
+}
+
+func checkLastPause(t *testing.T, change string) {
+	t.Helper()
+	job := testJob("daemon", []string{"/bin/true"})
+	sup := testSupervisor(t, job)
+	lock := holdRunningRecordForShim(t, sup, job.Name, os.Getpid(), "old")
+	release := sync.OnceFunc(func() { closeTestHeldLock(t, lock) })
+	t.Cleanup(release)
+	target, err := sup.signalTarget(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, last := sup.waitStopped, job.Stop.GraceSeconds*100+1
+	if change == "post-kill-replacement" {
+		wait, last = sup.waitUnlocked, barePostKillPolls
+	}
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	pause := stopPollPause
+	t.Cleanup(func() { stopPollPause = pause })
+	pauses := 0
+	stopPollPause = func(context.Context, time.Duration) bool {
+		pauses++
+		if pauses == last {
+			switch change {
+			case "cancel":
+				cancel()
+				release()
+			case "unlock":
+				release()
+			default:
+				replaceRunRecord(t, jobRecord{Name: job.Name, StartedAt: "new"})
+			}
+		}
+		return true
+	}
+	if got := wait(ctx, job, target); got != (change != "cancel") || pauses != last {
+		t.Fatalf("wait = %t after %d pauses, want %t after %d", got, pauses, change != "cancel", last)
 	}
 }

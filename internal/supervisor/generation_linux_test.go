@@ -31,7 +31,7 @@ func checkPendingShim(t *testing.T, mode string) {
 	sup, clk := heartbeatSupervisor(t, 5, "always")
 	current := statusOne(t, sup, "hung")
 	withRecordingSignaller(t)
-	old := jobRecord{PID: exitedShimPID(t), ShimPID: exitedShimPID(t), StartedAt: current.Since}
+	old := jobRecord{Name: current.Name, PID: exitedShimPID(t), ShimPID: exitedShimPID(t), StartedAt: current.Since}
 	if mode == "reused" {
 		old.ShimPID = os.Getpid()
 	}
@@ -78,7 +78,7 @@ func checkStaleReplacement(t *testing.T, phase string) {
 	stale := staleAfterSilence(t, sup, clk)
 	job := sup.cfg.Jobs[0]
 	job.Stop.GraceSeconds = 0
-	next := jobRecord{PID: stale.PID, ShimPID: stale.ShimPID, StartedAt: "new"}
+	next := jobRecord{Name: job.Name, PID: stale.PID, ShimPID: stale.ShimPID, StartedAt: "new"}
 	signals := withRecordingSignaller(t)
 	wantEvents, wantSignals := 1, 0
 	switch phase {
@@ -113,7 +113,7 @@ func TestAdoptRechecksRunUnderLogLock(t *testing.T) {
 	sup, _ := heartbeatSupervisor(t, 0, "never")
 	status := statusOne(t, sup, "hung")
 	snapshot := eventlogJob(t, sup, "hung")
-	replaceRunRecord(t, jobRecord{PID: status.PID, ShimPID: status.ShimPID, StartedAt: "new"})
+	replaceRunRecord(t, jobRecord{Name: status.Name, PID: status.PID, ShimPID: status.ShimPID, StartedAt: "new"})
 	if err := sup.adoptIfFreshStart(testContext(t), sup.cfg.Jobs[0], snapshot, status); err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +264,7 @@ func TestShimStatUnavailableAndLegacyRecord(t *testing.T) {
 func TestShimRecordRejectsEmptyIdentity(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "job.json")
 	for _, value := range []string{`""`, "null"} {
-		writeRT03File(t, path, `{"pid":42,"scope":"","shim_start_ticks":`+value+`}`)
+		writeRT03File(t, path, `{"name":"job","pid":42,"scope":"","shim_start_ticks":`+value+`}`)
 		if _, ok := readJobRecord(path); ok {
 			t.Errorf("accepted shim_start_ticks = %s as a legacy record", value)
 		}

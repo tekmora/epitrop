@@ -297,7 +297,7 @@ func assertCheckedAdoptedSkipsAfterExit(t *testing.T) {
 	defer closeTestHeldLock(t, lock)
 	withShimProbe(t, nil)
 	withProcCmdline(t, []string{"__job-shim", "--name", job.Name, "--record", sup.recordPath(job.Name), "--lock", sup.lockPath(job.Name)})
-	replaceRunRecord(t, jobRecord{PID: 4, ShimPID: 3, StartedAt: "t1"})
+	replaceRunRecord(t, jobRecord{Name: job.Name, PID: 4, ShimPID: 3, StartedAt: "t1"})
 	appendHistory(t, sup, "job.started", "daemon", map[string]any{"state": "running", "pid": 4, "shim_pid": 3, "since": "t1"})
 	snap := eventlogJob(t, sup, "daemon")
 	status := JobStatus{Name: "daemon", State: StateRunning, PID: 4, ShimPID: 3, Since: "t1"}

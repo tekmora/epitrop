@@ -142,6 +142,17 @@ func (s *Supervisor) isRunning(job config.JobConfig) (bool, error) {
 	return lockHeld(s.lockPath(job.Name))
 }
 
+// A successful check must release the lock before the shim can take it.
+func lockBusy(lock *heldLock, err error) (bool, error) {
+	if errors.Is(err, errLockBusy) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, lock.Close()
+}
+
 var stopPollPause = sleepContext
 
 func (s *Supervisor) waitStopped(ctx context.Context, job config.JobConfig, target jobSignalTarget) bool {
@@ -160,12 +171,15 @@ func (s *Supervisor) waitUnlocked(ctx context.Context, job config.JobConfig, tar
 // A successor can hold the same lock. Only a readable replacement record
 // ends the wait early. With zero grace, check once without sleeping.
 func (s *Supervisor) waitForTarget(ctx context.Context, job config.JobConfig, target jobSignalTarget, limit int) bool {
-	for i := 0; i < limit; i++ {
+	for i := 0; i <= limit; i++ {
 		running, err := s.isRunning(job)
 		if (err == nil && !running) || target.replaced() {
 			return true
 		}
-		if limit == 1 || !stopPollPause(ctx, startPollInterval) {
+		if limit == 1 || i == limit {
+			break
+		}
+		if !stopPollPause(ctx, startPollInterval) || ctx.Err() != nil {
 			return false
 		}
 	}

@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/tekmora/epitrop/internal/config"
 	"github.com/tekmora/epitrop/internal/eventlog"
@@ -63,7 +65,15 @@ func loadJobRecord(path string) (jobRecord, error) {
 	if err != nil {
 		return jobRecord{}, err
 	}
-	return decodeJobRecord(body)
+	rec, err := decodeJobRecord(body)
+	if err != nil {
+		return jobRecord{}, err
+	}
+	name := strings.TrimSuffix(filepath.Base(path), ".json")
+	if rec.Name == "" || rec.Name != name {
+		return jobRecord{}, fmt.Errorf("record belongs to another job %q, expected %q", rec.Name, name)
+	}
+	return rec, nil
 }
 
 func decodeJobRecord(body []byte) (jobRecord, error) {
