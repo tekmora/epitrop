@@ -17,7 +17,9 @@ export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4317"
 
 Signal-specific endpoints such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` are also honored. Export uses OTLP over gRPC; epitropctl opens no metrics listener or scrape endpoint.
 
-`epitropctl` sets up the exporters once per command and flushes them when the command exits, waiting at most five seconds. The internal job shim and the egress relay are child processes and export nothing. Once an endpoint is set, the catalog sync's HTTP client spans (golusoris `httpx/client`, otelhttp) are exported as well.
+`epitropctl` sets up the exporters once per command and flushes them when the command exits, waiting at most five seconds. The internal job shim and the egress relay are child processes and export nothing. Once an endpoint is set, the HTTP client spans and `http.client.*` metrics of the catalog sync and the release watch (golusoris `httpx/client`, otelhttp) are exported as well, and their traced requests carry a W3C `traceparent` header.
+
+The release watch sends its ntfy messages without a span and without starting a trace: the request path holds the topic, and the topic alone gives access to its notifications. The metrics of these requests name only the server, never the path.
 
 ## Spans and Traces
 
