@@ -168,7 +168,8 @@ func runScopeControl(ctx context.Context, ctl string, args ...string) (string, e
 	call, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	// #nosec G204 -- ctl is the systemctl path resolved on PATH; only validated unit names follow fixed switches
-	cmd := exec.CommandContext(call, ctl, append([]string{"--user"}, args...)...)
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- systemctl runs with fixed switches and a checked unit name, without a shell
+	cmd := exec.CommandContext(call, ctl, append([]string{"--user"}, args...)...) // nosemgrep: go_subproc_rule-subproc -- systemctl runs with fixed switches and a checked unit name, without a shell
 	cmd.WaitDelay = scopeCommandWaitDelay
 	// Unit descriptions can include the job arguments. Keep stderr out
 	// of exec.ExitError as well as stdout out of diagnostics.

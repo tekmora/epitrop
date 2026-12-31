@@ -111,7 +111,8 @@ func guardCommand(scope string, parent int, argv []string, drop, death <-chan os
 	ctx, cancel := context.WithTimeout(context.Background(), egressproxy.MaxRelayLife)
 	defer cancel()
 	// #nosec G204 G702 -- the guard runs the command it is given, as its caller: the shim passes the job command
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- the guard runs the job command its shim passes on, without a shell
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) // nosemgrep: go_subproc_rule-subproc -- the guard runs the job command its shim passes on, without a shell
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	cmd.Env = guardChildEnv(os.Environ())
 	cmd.SysProcAttr = &unix.SysProcAttr{Pdeathsig: unix.SIGKILL}
@@ -214,6 +215,7 @@ func openScopeKill(pid int, scope string) (*os.File, error) {
 	}
 	// Never create a missing kernel control file. OpenFile sets close-on-exec.
 	// #nosec G304 -- the path is a control file below the cgroup mount; guardCgroup checks the group against the scope
+	// nosemgrep: go_filesystem_rule-fileread -- the group is read from the kernel and checked against the scope; the file is never created
 	kill, err := os.OpenFile(filepath.Join(guardCgroupRoot, group, "cgroup.kill"), os.O_WRONLY, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open scope kill control: %w", err)

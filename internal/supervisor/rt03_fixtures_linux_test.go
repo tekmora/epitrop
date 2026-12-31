@@ -109,6 +109,7 @@ func loadRT03Fixtures(t *testing.T) []rt03Fixture {
 
 func readRT03Fixture(t *testing.T, path string) rt03Fixture {
 	t.Helper()
+	// nosemgrep: go_filesystem_rule-fileread -- the path comes from the glob over testdata/rt03
 	body, err := os.ReadFile(path) // #nosec G304 -- path comes from the testdata/rt03 JSON glob
 	if err != nil {
 		t.Fatalf("ReadFile(%s) = %v, want nil", path, err)
@@ -445,6 +446,7 @@ func writeRT03File(t *testing.T, path string, body string) {
 
 func fileHas(t *testing.T, path string, want string) bool {
 	t.Helper()
+	// nosemgrep: go_filesystem_rule-fileread -- the test chooses the path
 	body, err := os.ReadFile(path) // #nosec G304 -- test-controlled path.
 	if err != nil {
 		return false

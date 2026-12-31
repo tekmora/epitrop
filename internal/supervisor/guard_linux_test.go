@@ -119,7 +119,8 @@ func testGuardIn(t *testing.T, root, mode, script string, extra ...string) *exec
 	}
 	args := []string{"-test.run=TestHelperProcessGuard", "--", mode, root, "--scope", oldScope, "--parent", strconv.Itoa(parent), "--", "/bin/sh", "-c", script, "child"}
 	// #nosec G204 G702 -- the test binary runs itself with arguments of the test
-	cmd := exec.CommandContext(testContext(t), os.Args[0], append(args, extra...)...)
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- the test binary runs itself with arguments the test chose
+	cmd := exec.CommandContext(testContext(t), os.Args[0], append(args, extra...)...) // nosemgrep: go_subproc_rule-subproc -- the test binary runs itself with arguments the test chose
 	cmd.Env = guardEnv([]string{"PATH=/usr/bin:/bin"})
 	cmd.Stdin = strings.NewReader(guardRelease)
 	prepareProcess(cmd, true)
@@ -237,6 +238,7 @@ func startReadyGuard(t *testing.T, cmd *exec.Cmd, ready *os.File) {
 
 func logGuardThreads(t *testing.T, pid int) {
 	t.Helper()
+	// nosemgrep: go_filesystem_rule-fileread -- the path is the proc status file of a process this test started
 	status, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
 	if err != nil {
 		t.Fatal(err)
@@ -305,7 +307,8 @@ func TestGuardKillsGroupAfterParentDeath(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "child")
 	release := guardSyncFIFO(t, marker+".release")
 	// #nosec G204 G702 -- the test binary runs itself; marker lies in t.TempDir
-	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, "orphan")
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- the test binary runs itself with arguments the test chose
+	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, "orphan") // nosemgrep: go_subproc_rule-subproc -- the test binary runs itself with arguments the test chose
 	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil || bytes.Count(out, []byte("no space left on device, killing process group")) != 1 {
@@ -335,7 +338,8 @@ func checkOpenedKillFile(t *testing.T, mode string) {
 	root := t.TempDir()
 	marker := filepath.Join(root, "child")
 	// #nosec G204 G702 -- the test binary runs itself; marker lies in t.TempDir
-	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, mode)
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- the test binary runs itself with arguments the test chose
+	cmd := exec.CommandContext(testContext(t), os.Args[0], "-test.run=TestHelperGuardParent", "--", marker, mode) // nosemgrep: go_subproc_rule-subproc -- the test binary runs itself with arguments the test chose
 	cmd.WaitDelay = 3 * time.Second
 	out, err := cmd.CombinedOutput()
 	control := guardControl(root)

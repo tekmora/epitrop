@@ -42,7 +42,8 @@ func TestShimBinariesDispatchAllHelpers(t *testing.T) {
 			{egressproxy.RelayCommand, "egress relay:", egressproxy.RelayFailed},
 		} {
 			// #nosec G204 -- bin is one of the two binaries this test built; the arguments are constants
-			cmd := exec.CommandContext(testContext(t), bin, tc.arg)
+			// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- bin is a program this test built; the argument is a constant
+			cmd := exec.CommandContext(testContext(t), bin, tc.arg) // nosemgrep: go_subproc_rule-subproc -- bin is a program this test built; the argument is a constant
 			out, err := cmd.CombinedOutput()
 			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.code || !bytes.Contains(out, []byte(tc.diagnostic)) {
 				t.Errorf("%s %s: %v, %q, want %d reporting %q", bin, tc.arg, err, out, tc.code, tc.diagnostic)

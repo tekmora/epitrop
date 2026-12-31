@@ -48,6 +48,7 @@ func checkZombieChildState(t *testing.T, pid int) {
 	t.Helper()
 	zombie := false
 	for i := 0; i < 200 && !zombie; i++ {
+		// nosemgrep: go_filesystem_rule-fileread -- the path is the proc status file of a process this test started
 		body, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
 		zombie = err == nil && strings.HasPrefix(procStatusField(string(body), "State:"), "Z")
 		time.Sleep(5 * time.Millisecond)
@@ -149,7 +150,9 @@ func TestProcessGoneIsNotFooledByAnExecWithThreads(t *testing.T) {
 
 func runExecWithThreadsIteration(t *testing.T, self string) int {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), self, "--user", "--", "/usr/bin/sleep", "30") // #nosec G204 -- the test binary as the stand-in scope command.
+	// #nosec G204 -- the test binary as the stand-in scope command.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- the test binary runs itself with arguments the test chose
+	cmd := exec.CommandContext(t.Context(), self, "--user", "--", "/usr/bin/sleep", "30") // nosemgrep: go_subproc_rule-subproc -- the test binary runs itself with arguments the test chose
 	cmd.Env = append(os.Environ(), fakeScopeEnv+"=1")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Start(stand-in) = %v, want nil", err)
@@ -186,6 +189,7 @@ func pollProcessDuringExec(t *testing.T, pid int, status string) (int, bool) {
 		if gone || goneErr != nil {
 			t.Fatalf("processGone(child that only execs) = %v, %v on poll %d, want false: it never exited", gone, goneErr, i)
 		}
+		// nosemgrep: go_filesystem_rule-fileread -- the path is the proc status file of a process this test started
 		if body, readErr := os.ReadFile(status); readErr == nil && strings.HasPrefix(procStatusField(string(body), "State:"), "Z") { // #nosec G304 -- status is the test child process proc status file
 			sawZombie++
 		}

@@ -34,6 +34,7 @@ func TestGuardOrphanWithoutReadyReader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	// #nosec G204 -- the script is a constant; marker and ready are test paths
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- the script is a constant; marker and ready are test paths
 	cmd := exec.CommandContext(ctx, "/bin/bash", "-c", guardGrandchild, "grandchild", marker, "", ready)
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("grandchild without ready reader: %v (context: %v)", err, ctx.Err())
@@ -108,6 +109,7 @@ func checkScopeEndsWithShim(t *testing.T, network string, sig unix.Signal) {
 	})
 	ready := filepath.Join(job.Sandbox.Workspace, "ready")
 	if !waitUntil(func() bool { return fileSize(ready) > 0 }) {
+		// nosemgrep: go_filesystem_rule-fileread -- the path is the log of a job this test configured in a test folder
 		log, err := os.ReadFile(job.LogPath)
 		t.Fatalf("job did not start, log %q (%v)", log, err)
 	}

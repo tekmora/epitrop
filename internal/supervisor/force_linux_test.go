@@ -106,6 +106,7 @@ func guardKillFIFO(t *testing.T) string {
 	}
 	// Keep a reader open even if a regression kills the stand-in first.
 	// #nosec G304 -- path is the FIFO this helper made below a test folder
+	// nosemgrep: go_filesystem_rule-fileread -- the path is the FIFO this helper made for the test
 	reader, err := os.OpenFile(path, os.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -281,7 +282,8 @@ func TestForceMovedLeaderAfterSuccessfulGroupKill(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	// #nosec G204 G702 -- the test binary runs itself with constant arguments
-	leader := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestForceMovedLeaderAfterSuccessfulGroupKill$", "--", "move")
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- the test binary runs itself with arguments the test chose
+	leader := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestForceMovedLeaderAfterSuccessfulGroupKill$", "--", "move") // nosemgrep: go_subproc_rule-subproc -- the test binary runs itself with arguments the test chose
 	leader.SysProcAttr = &unix.SysProcAttr{Setpgid: true}
 	member := exec.CommandContext(ctx, "sleep", "15")
 	err := startScopedJob(leader, func() error {

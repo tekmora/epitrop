@@ -60,6 +60,7 @@ func TestSandboxedJobStopGraceReachesChild(t *testing.T) {
 		t.Fatalf("Stop() = %v, want nil", err)
 	}
 	if !fileHas(t, marker, "term") {
+		// nosemgrep: go_filesystem_rule-fileread -- the path is the log of a job this test configured in a test folder
 		body, err := os.ReadFile(job.LogPath)
 		if err != nil {
 			body = []byte(err.Error())
@@ -112,6 +113,7 @@ func TestSandboxedJobCgroupMemoryHigh(t *testing.T) {
 
 func cgroupValue(t *testing.T, cgroup string, file string) string {
 	t.Helper()
+	// nosemgrep: go_filesystem_rule-fileread -- the path is a control group file of the child under test
 	body, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", cgroup, file)) // #nosec G304 -- cgroup path comes from /proc for the child under test.
 	if err != nil {
 		t.Fatalf("ReadFile(%s of %s) = %v, want nil", file, cgroup, err)
@@ -192,7 +194,9 @@ func systemdUserScopeProbe(t *testing.T) (time.Duration, error) {
 	}
 	args := append(systemdRunArgs(runner, scope, config.SandboxConfig{MemoryMax: "64M", CPUWeight: 100, TasksMax: 16}), "/usr/bin/sleep", "30")
 	var out bytes.Buffer
-	cmd := exec.CommandContext(t.Context(), args[0], args[1:]...) // #nosec G204 -- fixed probe through the production scope arguments.
+	// #nosec G204 -- fixed probe through the production scope arguments.
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- a fixed sleep probe behind the production scope arguments
+	cmd := exec.CommandContext(t.Context(), args[0], args[1:]...) // nosemgrep: go_subproc_rule-subproc -- a fixed sleep probe behind the production scope arguments
 	cmd.Stdout, cmd.Stderr = &out, &out
 	began := time.Now()
 	if err = cmd.Start(); err != nil {
@@ -232,6 +236,7 @@ func jobCgroupMemoryMax(pid int) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
+	// nosemgrep: go_filesystem_rule-fileread -- the path is a control group file of the child under test
 	body, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", cgroup, "memory.max")) // #nosec G304 -- cgroup path comes from /proc for the child under test.
 	if err != nil {
 		return cgroup, "", err

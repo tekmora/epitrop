@@ -372,7 +372,8 @@ func runSandboxArgv(t *testing.T, built jobCommand) ([]byte, error) {
 	var err error
 	if built.Scope == "" {
 		// #nosec G204 -- the argv is the sandbox command the test built
-		cmd := exec.CommandContext(ctx, built.Argv[0], built.Argv[1:]...)
+		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- the arguments are the sandbox command this test built
+		cmd := exec.CommandContext(ctx, built.Argv[0], built.Argv[1:]...) // nosemgrep: go_subproc_rule-subproc -- the arguments are the sandbox command this test built
 		cmd.Env = built.Env
 		out, err = cmd.CombinedOutput()
 	} else {

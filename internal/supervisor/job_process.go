@@ -175,7 +175,8 @@ func (e noChild) Unwrap() error { return e.error }
 func startConfirmedJob(ctx context.Context, cfg shimConfig, command jobCommand, log *rotatingLog) (*jobOutput, *jobProcess, string, error) {
 	// #nosec G204 -- job command comes from validated operator config and is
 	// executed as argv without a shell.
-	cmd := exec.CommandContext(ctx, command.Argv[0], command.Argv[1:]...)
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- the command comes from the checked operator configuration and runs without a shell
+	cmd := exec.CommandContext(ctx, command.Argv[0], command.Argv[1:]...) // nosemgrep: go_subproc_rule-subproc -- the command comes from the checked operator configuration and runs without a shell
 	cmd.Env = command.Env
 	job := watchJob(ctx, cmd, cfg, command.Scope)
 	out, pipeW, err := startJobOutput(log)
