@@ -63,6 +63,33 @@ func TestHTTPClientKeepsCallerTransport(t *testing.T) {
 	if got := transport.requests.Load(); got != 1 {
 		t.Fatalf("caller transport saw %d requests, want 1", got)
 	}
+	post := ntfyPoster(t, ClientOptions{NtfyBase: server.URL, HTTPClient: &http.Client{Transport: &transport}})
+	if err = post(); err != nil {
+		t.Fatalf("ntfy post: %v", err)
+	}
+	if got := transport.requests.Load(); got != 2 {
+		t.Fatalf("caller transport saw %d requests after the ntfy post, want 2", got)
+	}
+}
+
+// ntfyPoster returns a function that sends one message to the topic private-topic.
+func ntfyPoster(t *testing.T, opts ClientOptions) func() error {
+	t.Helper()
+	opts.Stdout = io.Discard
+	c, err := NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := LoadState(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, postErr := deliverNtfy(ctx, c, state, "route", &config.NtfySink{Topic: "private-topic"}, ReleaseItem{ID: "id"})
+		return postErr
+	}
 }
 
 func watchGET(t *testing.T, base, path string, caller *http.Client) (int, error) {
@@ -245,21 +272,8 @@ func TestNtfyTopicStaysOutOfTelemetry(t *testing.T) {
 	propagateTraceContext(t)
 	var posts atomic.Int32
 	server := ntfyServer(t, &posts)
-	c, err := NewClient(ClientOptions{NtfyBase: server.URL, Stdout: io.Discard})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	state, err := LoadState(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	post := func() error {
-		_, postErr := deliverNtfy(ctx, c, state, "route", &config.NtfySink{Topic: "private-topic"}, ReleaseItem{ID: "id"})
-		return postErr
-	}
-	if err = post(); err != nil {
+	post := ntfyPoster(t, ClientOptions{NtfyBase: server.URL})
+	if err := post(); err != nil {
 		t.Fatalf("first post: %v", err)
 	}
 	refused := post()
