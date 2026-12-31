@@ -47,18 +47,15 @@ func TestSupervisorTelemetryCallSite(t *testing.T) {
 }
 
 func TestStartOnceBusyLockSpan(t *testing.T) {
-	sup := testSupervisor(t, testJob("busy", []string{"/bin/true"}))
-	lock, err := holdLock(sup.lockPath("busy"))
-	if err != nil {
+	sup := testSupervisor(t, testJob("busy", longJobCommand(t)))
+	if err := sup.Start(testContext(t), "busy"); err != nil {
 		t.Fatal(err)
 	}
-	defer closeTestHeldLock(t, lock)
-	appendHistory(t, sup, "job.started", "busy", map[string]any{"state": "running"})
 	rec := telemetrytest.Install(t)
-	if err = sup.Start(testContext(t), "busy"); err != nil {
+	if err := sup.Start(testContext(t), "busy"); err != nil {
 		t.Fatal(err)
 	}
-	if err = sup.StartOnce(testContext(t), "busy"); !errors.Is(err, ErrRunning) {
+	if err := sup.StartOnce(testContext(t), "busy"); !errors.Is(err, ErrRunning) {
 		t.Fatalf("StartOnce = %v, want ErrRunning", err)
 	}
 	if starts := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); starts != 1 {
@@ -75,5 +72,20 @@ func TestStartOnceBusyLockSpan(t *testing.T) {
 	}
 	if count != 2 {
 		t.Fatalf("start spans = %d, want 2", count)
+	}
+}
+
+func TestStartBusyWithoutShimSpan(t *testing.T) {
+	sup := supervisorWithBusyLock(t)
+	rec := telemetrytest.Install(t)
+	if err := sup.StartOnce(testContext(t), "daemon"); !errors.Is(err, ErrBusy) {
+		t.Errorf("StartOnce = %v, want ErrBusy", err)
+	}
+	spans := rec.Spans()
+	if len(spans) != 1 || spans[0].Name != "supervisor.job.start" || spans[0].Status.Code != codes.Error || len(spans[0].Events) == 0 {
+		t.Errorf("want one failed start span with a recorded error, got %v", spans)
+	}
+	if got := rec.Value(t, telemetry.MetricJobRunsTotal, "outcome", "failed"); got != 1 {
+		t.Errorf("failed starts = %d, want 1", got)
 	}
 }

@@ -43,12 +43,12 @@ func unresolvedAbsCases(t *testing.T) []unresolvedAbsCase {
 			{"drive_root_relative_on_windows", "\\a.log", filepath.VolumeName(wd) + "\\a.log"},
 		}
 	}
-	_, real, alias := newJobLogAliasDirs(t)
+	_, realDir, alias := newJobLogAliasDirs(t)
 	chdirJobLogAlias(t, alias)
 	absWithDotDot := alias + "/../a.log"
 	return []unresolvedAbsCase{
 		{"absolute_preserves_dot_dot", absWithDotDot, absWithDotDot},
-		{"relative_preserves_dot_dot", "x/../a.log", real + "/x/../a.log"},
+		{"relative_preserves_dot_dot", "x/../a.log", realDir + "/x/../a.log"},
 	}
 }
 

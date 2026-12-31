@@ -53,6 +53,7 @@ func TestShimLogPathExistingState(t *testing.T) {
 			body := fmt.Sprintf(`{"name":%q,"scope":""}`, strings.TrimSuffix(tc.file, ".json"))
 			plantScopeRecord(t, withShimRecord(cfg, state), body)
 			if tc.hardLink {
+				cfg.LogPath = filepath.Join(filepath.Dir(cfg.EventLogDir), "job.log")
 				if err := os.Link(state, cfg.LogPath); err != nil {
 					t.Fatal(err)
 				}
@@ -186,7 +187,7 @@ func TestShimLogPathExistingAfterMkdir(t *testing.T) {
 	for _, kind := range []string{"log", "record"} {
 		t.Run(kind, func(t *testing.T) {
 			cfg := validShimConfig(t, "job")
-			dir := t.TempDir()
+			dir := filepath.Dir(cfg.EventLogDir)
 			sub := filepath.Join(dir, "real", "sub")
 			if err := os.MkdirAll(sub, 0o700); err != nil {
 				t.Fatal(err)

@@ -55,10 +55,12 @@ var (
 	// ErrRefused marks a start the shim refused; the error text carries the job and the reason.
 	ErrRefused      = errors.New("supervisor: job refused")
 	ErrNotSupported = errors.New("supervisor: not-supported")
-	// ErrRunning marks a StartOnce of a job that runs already.
+	// ErrBusy means the job lock is held without a confirmed live shim.
+	ErrBusy = errors.New("supervisor: another start or stop of this job is in progress")
+	// ErrRunning means StartOnce found a live shim for this job.
 	ErrRunning = errors.New("supervisor: job is running")
-	// ErrStoppedBeforeStart marks an automatic start whose job record turned stopped before the
-	// shim started the job. Reconcile treats it as no error.
+	// ErrStoppedBeforeStart means a stop took effect before the shim started the job.
+	// Reconcile treats it as no error for automatic starts.
 	ErrStoppedBeforeStart = errors.New("supervisor: job stopped before start")
 	// ErrStopMarkersNotWritten marks a Supervise return whose stop markers could not all be
 	// written to the event log.
@@ -208,6 +210,9 @@ func (s *Supervisor) PublicKey() string {
 	return s.signer.PublicKey()
 }
 
+// Start leaves a job with a confirmed live shim alone. A held lock without
+// such a shim returns an error wrapping ErrBusy. An empty name starts jobs
+// in configuration order up to the first error.
 func (s *Supervisor) Start(ctx context.Context, name string) error {
 	if err := readyContext(ctx, "start"); err != nil {
 		return err
@@ -223,14 +228,12 @@ func (s *Supervisor) Start(ctx context.Context, name string) error {
 	return s.startJob(ctx, name, eventlog.Job{}, startManual)
 }
 
-// StartOnce starts one job like Start, with one difference: a job that runs already is an
-// error wrapping ErrRunning. Start leaves a running job alone and reports success, which is
-// what a daemon wants. A caller that needs a run of its own has to learn that it got none.
+// StartOnce starts one named job. A confirmed live shim returns an error
+// wrapping ErrRunning. Like Start, it returns ErrBusy wrapped with the job
+// name if the lock is held and the shim cannot be confirmed.
 //
-// Both methods accept a start recorded by this shim even if a stop follows.
-// Without a recorded start, a busy lock after the idle check means the shim
-// exited without starting the job. A change to stopped between the initial
-// and final replays then yields an error wrapping ErrStoppedBeforeStart.
+// Both methods accept a start recorded by their shim even if a stop follows.
+// A change to stopped without a recorded start yields ErrStoppedBeforeStart.
 func (s *Supervisor) StartOnce(ctx context.Context, name string) error {
 	if err := readyContext(ctx, "start"); err != nil {
 		return err
@@ -307,22 +310,35 @@ func (s *Supervisor) startJob(ctx context.Context, name string, before eventlog.
 		telemetry.Default().JobRun(ctx, "failed")
 		return err
 	}
-	running, err := checkStartLock(s.lockPath(job.Name))
+	busy, err := checkStartLock(s.lockPath(job.Name))
 	if err != nil {
 		telemetry.Default().JobRun(ctx, "failed")
 		return err
 	}
-	if running {
-		if mode == startOnce {
-			return fmt.Errorf("%w: %s", ErrRunning, name)
-		}
-		return nil
+	if busy {
+		return s.startWhileLocked(ctx, name, mode)
 	}
 	err = s.spawnAndAwait(ctx, job, before, mode == startAutomatic)
 	if !errors.Is(err, ErrStoppedBeforeStart) {
 		s.recordJobRun(ctx, err)
 	}
 	return err
+}
+
+func (s *Supervisor) startWhileLocked(ctx context.Context, name string, mode startMode) error {
+	// A stop holds the lock through cleanup. The next reconcile can decide
+	// whether an automatic start is still needed once the lock is free.
+	if mode == startAutomatic {
+		return nil
+	}
+	if _, _, err := s.liveJobRecord(name); err != nil {
+		telemetry.Default().JobRun(ctx, "failed")
+		return fmt.Errorf("%w: %s: %w", ErrBusy, name, err)
+	}
+	if mode == startOnce {
+		return fmt.Errorf("%w: %s", ErrRunning, name)
+	}
+	return nil
 }
 
 func (s *Supervisor) recordJobRun(ctx context.Context, err error) {
