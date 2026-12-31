@@ -61,7 +61,7 @@ var (
 	// ErrRunning means StartOnce found a live shim for this job.
 	ErrRunning = errors.New("supervisor: job is running")
 	// ErrStoppedBeforeStart means the job was stopped or started anew before the shim started it.
-	// Reconcile treats it as no error for automatic starts.
+	// Reconcile treats it as no error for automatic and triggered starts.
 	ErrStoppedBeforeStart = errors.New("supervisor: job stopped before start")
 	// ErrStopMarkersNotWritten marks a Supervise return whose stop markers could not all be
 	// written to the event log.
@@ -115,6 +115,7 @@ type spawnedShim struct {
 type shimStartResult struct {
 	done    chan struct{}
 	stopped bool
+	busy    bool
 }
 
 type collectedShim struct {
@@ -320,6 +321,9 @@ func (s *Supervisor) startJob(ctx context.Context, name string, before eventlog.
 		return s.startWhileLocked(ctx, name, mode)
 	}
 	err = s.spawnAndAwait(ctx, job, before, mode == startAutomatic)
+	if errors.Is(err, errShimBusy) {
+		return s.startWhileLocked(ctx, name, mode)
+	}
 	if !errors.Is(err, ErrStoppedBeforeStart) {
 		s.recordJobRun(ctx, err)
 	}
@@ -490,7 +494,9 @@ func (s *Supervisor) collectShimFor(cmd *exec.Cmd, name string, result *shimStar
 	}
 	if cmd.ProcessState != nil {
 		if result != nil {
-			result.stopped = cmd.ProcessState.ExitCode() == shimExitStopped
+			code := cmd.ProcessState.ExitCode()
+			result.stopped = code == shimExitStopped
+			result.busy = code == shimExitBusy
 		}
 		beforeRecordCollectedShim(name, cmd.ProcessState.Pid())
 	}

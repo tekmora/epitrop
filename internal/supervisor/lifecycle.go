@@ -442,16 +442,27 @@ func (s *Supervisor) startNotRecorded(ctx context.Context, name string, gone, au
 	if automatic && shimStoppedBeforeStart(ctx, result) {
 		return fmt.Errorf("%w: %s", ErrStoppedBeforeStart, name)
 	}
+	if shimBusyBeforeStart(ctx, result) {
+		return errShimBusy
+	}
 	return fmt.Errorf("supervisor: %s did not start: its shim exited without recording a start; the job log may contain a refusal reason", name)
 }
 
 func shimStoppedBeforeStart(ctx context.Context, result *shimStartResult) bool {
-	if result == nil {
+	return result.await(ctx) && result.stopped
+}
+
+func shimBusyBeforeStart(ctx context.Context, result *shimStartResult) bool {
+	return result.await(ctx) && result.busy
+}
+
+func (r *shimStartResult) await(ctx context.Context) bool {
+	if r == nil {
 		return false
 	}
 	select {
-	case <-result.done:
-		return result.stopped
+	case <-r.done:
+		return true
 	case <-ctx.Done():
 		return false
 	}

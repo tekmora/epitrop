@@ -272,8 +272,8 @@ func TestStartRefusesStatusLockAfterIdleCheck(t *testing.T) {
 			ctx, cancel := context.WithTimeout(testContext(t), 5*time.Second)
 			defer cancel()
 			err := tc.start(sup, ctx, "idle")
-			if err == nil || !strings.Contains(err.Error(), "shim exited without recording a start") {
-				t.Errorf("start = %v, want shim exit before the polling budget expires", err)
+			if !errors.Is(err, ErrBusy) {
+				t.Errorf("start = %v, want ErrBusy before the polling budget expires", err)
 			}
 			if starts := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); starts != 0 {
 				t.Errorf("job.started = %d, want 0", starts)

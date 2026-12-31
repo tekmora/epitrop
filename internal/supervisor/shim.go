@@ -51,10 +51,17 @@ type shimConfig struct {
 // job recorded stopped under the job lock and exited without starting it.
 const shimExitStopped = 3
 
+// shimExitBusy is the exit status of a shim that found the job lock held and exited without
+// starting the job.
+const shimExitBusy = 4
+
 const shimReplayTimeout = 30 * time.Second
 const shimExitAppendTimeout = 30 * time.Second
 
-var errShimStopped = errors.New("job-shim: job is stopped")
+var (
+	errShimStopped = errors.New("job-shim: job is stopped")
+	errShimBusy    = errors.New("job-shim: job lock is held")
+)
 
 func RunShim(args []string) int {
 	cfg, err := parseShimArgs(args)
@@ -65,6 +72,9 @@ func RunShim(args []string) int {
 	err = runShim(cfg)
 	if errors.Is(err, errShimStopped) {
 		return shimExitStopped
+	}
+	if errors.Is(err, errShimBusy) {
+		return shimExitBusy
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
@@ -192,6 +202,9 @@ func checkShimLogRotation(rot config.JobLogRotation) error {
 func runShim(cfg shimConfig) error {
 	lock, err := holdShimLock(cfg)
 	if err != nil {
+		if errors.Is(err, errLockBusy) {
+			return fmt.Errorf("%w: %w", errShimBusy, err)
+		}
 		return err
 	}
 	defer closeLockForShim(lock)
