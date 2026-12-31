@@ -94,31 +94,34 @@ func TestTriggeredStartDuringStopKeepsReconcileAlive(t *testing.T) {
 			return s.triggerEventJob(ctx, s.cfg.Jobs[0], 1)
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			sup := testSupervisor(t, testJob("daemon", []string{"/bin/true"}))
-			busy := false
-			// The stop takes the lock after the trigger found the job idle.
-			interceptAppendEvent(t, func(_ context.Context, ev eventlog.Event) error {
-				if ev.Type != "job.triggered" {
-					return nil
-				}
-				lock, err := holdLock(sup.lockPath("daemon"))
-				if err != nil {
-					return err
-				}
-				busy = true
-				t.Cleanup(func() { closeTestHeldLock(t, lock) })
-				return nil
-			})
-			if err := trigger(sup, testContext(t)); err != nil {
-				t.Errorf("trigger = %v, want nil", err)
-			}
-			if n := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); !busy || n != 0 {
-				t.Errorf("lock held = %t, starts = %d, want a held lock and no start", busy, n)
-			}
-			if n := countEvents(t, sup.cfg.EventLog.Dir, "job.triggered"); n != 1 {
-				t.Errorf("recorded triggers = %d, want 1", n)
-			}
-		})
+		t.Run(name, func(t *testing.T) { checkTriggerDuringStop(t, trigger) })
+	}
+}
+
+func checkTriggerDuringStop(t *testing.T, trigger func(*Supervisor, context.Context) error) {
+	t.Helper()
+	sup := testSupervisor(t, testJob("daemon", []string{"/bin/true"}))
+	busy := false
+	// The stop takes the lock after the trigger found the job idle.
+	interceptAppendEvent(t, func(_ context.Context, ev eventlog.Event) error {
+		if ev.Type != "job.triggered" {
+			return nil
+		}
+		lock, err := holdLock(sup.lockPath("daemon"))
+		if err != nil {
+			return err
+		}
+		busy = true
+		t.Cleanup(func() { closeTestHeldLock(t, lock) })
+		return nil
+	})
+	if err := trigger(sup, testContext(t)); err != nil {
+		t.Errorf("trigger = %v, want nil", err)
+	}
+	if n := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); !busy || n != 0 {
+		t.Errorf("lock held = %t, starts = %d, want a held lock and no start", busy, n)
+	}
+	if n := countEvents(t, sup.cfg.EventLog.Dir, "job.triggered"); n != 1 {
+		t.Errorf("recorded triggers = %d, want 1", n)
 	}
 }
