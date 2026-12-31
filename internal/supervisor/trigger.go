@@ -185,7 +185,7 @@ func (s *Supervisor) triggerEventJob(ctx context.Context, job config.JobConfig, 
 }
 
 // startTriggered gives up its start when another start or stop took the job after the trigger
-// found it idle. An error here would end Supervise, and with it every other job.
+// found it idle. An error here would end Supervise, and with it the reconciling of every job.
 func (s *Supervisor) startTriggered(ctx context.Context, name string) error {
 	if err := s.Start(ctx, name); err != nil && !errors.Is(err, ErrBusy) {
 		return err

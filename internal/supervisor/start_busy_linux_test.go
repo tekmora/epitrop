@@ -115,6 +115,9 @@ func TestTriggeredStartDuringStopKeepsReconcileAlive(t *testing.T) {
 			if n := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); !busy || n != 0 {
 				t.Errorf("lock held = %t, starts = %d, want a held lock and no start", busy, n)
 			}
+			if n := countEvents(t, sup.cfg.EventLog.Dir, "job.triggered"); n != 1 {
+				t.Errorf("recorded triggers = %d, want 1", n)
+			}
 		})
 	}
 }

@@ -55,11 +55,12 @@ var (
 	// ErrRefused marks a start the shim refused; the error text carries the job and the reason.
 	ErrRefused      = errors.New("supervisor: job refused")
 	ErrNotSupported = errors.New("supervisor: not-supported")
-	// ErrBusy means the job lock is held without a confirmed live shim.
-	ErrBusy = errors.New("supervisor: another start or stop of this job is in progress")
+	// ErrBusy means the job lock is held without a confirmed live shim: another start or stop
+	// holds it, or the record of a running shim cannot be read.
+	ErrBusy = errors.New("supervisor: job lock is held but no live shim is confirmed")
 	// ErrRunning means StartOnce found a live shim for this job.
 	ErrRunning = errors.New("supervisor: job is running")
-	// ErrStoppedBeforeStart means a stop took effect before the shim started the job.
+	// ErrStoppedBeforeStart means the job was stopped or started anew before the shim started it.
 	// Reconcile treats it as no error for automatic starts.
 	ErrStoppedBeforeStart = errors.New("supervisor: job stopped before start")
 	// ErrStopMarkersNotWritten marks a Supervise return whose stop markers could not all be
