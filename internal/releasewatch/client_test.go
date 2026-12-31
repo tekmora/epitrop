@@ -1,7 +1,9 @@
 package releasewatch
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -199,11 +201,11 @@ func TestHTTPClientRedactsSpanURL(t *testing.T) {
 }
 
 // propagateTraceContext lets a traced request carry a trace header, as an enabled export does.
+// The cleanup sets an empty propagator: the default one keeps forwarding to the first one set.
 func propagateTraceContext(t *testing.T) {
 	t.Helper()
-	old := otelapi.GetTextMapPropagator()
 	otelapi.SetTextMapPropagator(propagation.TraceContext{})
-	t.Cleanup(func() { otelapi.SetTextMapPropagator(old) })
+	t.Cleanup(func() { otelapi.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator()) })
 }
 
 // ntfyServer refuses its second post.
@@ -221,9 +223,24 @@ func ntfyServer(t *testing.T, posts *atomic.Int32) *httptest.Server {
 	return server
 }
 
-// TestNtfyTopicStaysOutOfSpans covers a delivered message, a refused one and one that never
+// requireMetricsWithout fails when no HTTP client metric was recorded or one of them holds secret.
+func requireMetricsWithout(t *testing.T, recorder *telemetrytest.Recorder, secret string) {
+	t.Helper()
+	metrics, err := json.Marshal(recorder.ResourceMetrics(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(metrics, []byte("http.client.request.duration")) {
+		t.Fatalf("no HTTP client metric in %s", metrics)
+	}
+	if bytes.Contains(metrics, []byte(secret)) {
+		t.Fatalf("%q reached the metrics %s", secret, metrics)
+	}
+}
+
+// TestNtfyTopicStaysOutOfTelemetry covers a delivered message, a refused one and one that never
 // reached the server.
-func TestNtfyTopicStaysOutOfSpans(t *testing.T) {
+func TestNtfyTopicStaysOutOfTelemetry(t *testing.T) {
 	recorder := telemetrytest.Install(t)
 	propagateTraceContext(t)
 	var posts atomic.Int32
@@ -256,4 +273,5 @@ func TestNtfyTopicStaysOutOfSpans(t *testing.T) {
 	if spans := recorder.Spans(); len(spans) != 0 {
 		t.Fatalf("ntfy posts left %d spans, want none", len(spans))
 	}
+	requireMetricsWithout(t, recorder, "private-topic")
 }
