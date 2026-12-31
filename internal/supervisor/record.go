@@ -112,21 +112,21 @@ func decodeJobRecord(body []byte) (jobRecord, error) {
 	return rec, nil
 }
 
-func (s *Supervisor) liveJobRecord(name string) (jobRecord, jobSignalTarget, error) {
-	rec, err := loadJobRecord(s.recordPath(name))
-	if err != nil {
-		return jobRecord{}, jobSignalTarget{}, err
+func (s *Supervisor) liveJobRecord(name string) (jobRecord, jobSignalTarget, bool) {
+	rec, ok := readJobRecord(s.recordPath(name))
+	if !ok {
+		return jobRecord{}, jobSignalTarget{}, false
 	}
 	target := s.recordTarget(name, rec)
-	return rec, target, validateSignalShim(target)
+	return rec, target, validateSignalShim(target) == nil
 }
 
 // A shim can publish its record between the first read and the lock check.
 // Until we identify that shim, only the exclusive lock tells us the job is busy.
 func (s *Supervisor) statusAndTarget(job config.JobConfig, replayed eventlog.Job) (JobStatus, jobSignalTarget) {
 	status := JobStatus{Name: job.Name, State: StateRunning, Restarts: replayed.Restarts, Sandbox: "unknown"}
-	rec, target, err := s.liveJobRecord(job.Name)
-	if err != nil {
+	rec, target, live := s.liveJobRecord(job.Name)
+	if !live {
 		held, err := s.isRunning(job)
 		if err != nil || !held {
 			status.State, status.Sandbox = StateDead, sandboxStatus(job.Sandbox)
@@ -135,8 +135,8 @@ func (s *Supervisor) statusAndTarget(job config.JobConfig, replayed eventlog.Job
 			}
 			return status, jobSignalTarget{}
 		}
-		rec, target, err = s.liveJobRecord(job.Name)
-		if err != nil {
+		rec, target, live = s.liveJobRecord(job.Name)
+		if !live {
 			return status, jobSignalTarget{}
 		}
 	}

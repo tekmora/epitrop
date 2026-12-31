@@ -55,9 +55,9 @@ var (
 	// ErrRefused marks a start the shim refused; the error text carries the job and the reason.
 	ErrRefused      = errors.New("supervisor: job refused")
 	ErrNotSupported = errors.New("supervisor: not-supported")
-	// ErrBusy means the job lock is held without a confirmed live shim: another start or stop
+	// ErrBusy means the start found the job lock held without a confirmed live shim: another start or stop
 	// holds it, or the record of a running shim cannot be read.
-	ErrBusy = errors.New("supervisor: job lock is held but no live shim is confirmed")
+	ErrBusy = errors.New("supervisor: job lock was held but no live shim is confirmed")
 	// ErrRunning means StartOnce found a live shim for this job.
 	ErrRunning = errors.New("supervisor: job is running")
 	// ErrStoppedBeforeStart means the job was stopped or started anew before the shim started it.
@@ -332,9 +332,15 @@ func (s *Supervisor) startWhileLocked(ctx context.Context, name string, mode sta
 	if mode == startAutomatic {
 		return nil
 	}
-	if _, _, err := s.liveJobRecord(name); err != nil {
+	rec, err := loadJobRecord(s.recordPath(name))
+	if err != nil {
 		telemetry.Default().JobRun(ctx, "failed")
 		return fmt.Errorf("%w: %s: %w", ErrBusy, name, err)
+	}
+	// The check speaks of signals and of a lock that may be free by now, so its text stays out.
+	if validateSignalShim(s.recordTarget(name, rec)) != nil {
+		telemetry.Default().JobRun(ctx, "failed")
+		return fmt.Errorf("%w: %s", ErrBusy, name)
 	}
 	if mode == startOnce {
 		return fmt.Errorf("%w: %s", ErrRunning, name)

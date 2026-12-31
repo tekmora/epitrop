@@ -67,8 +67,9 @@ func TestStartBusyWithDeadShim(t *testing.T) {
 func TestStartBusyWithUnrelatedProcess(t *testing.T) {
 	sup := supervisorWithBusyLock(t)
 	writeStaleRecord(t, sup, "daemon", exitedShimPID(t), os.Getpid())
-	if err := sup.Start(testContext(t), "daemon"); !errors.Is(err, ErrBusy) {
-		t.Errorf("Start with unrelated shim PID = %v, want ErrBusy", err)
+	err := sup.Start(testContext(t), "daemon")
+	if want := ErrBusy.Error() + ": daemon"; !errors.Is(err, ErrBusy) || err.Error() != want {
+		t.Errorf("Start with unrelated shim PID = %v, want %q", err, want)
 	}
 }
 
