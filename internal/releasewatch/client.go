@@ -13,6 +13,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/golusoris/golusoris/httpx/client"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
+
 	"github.com/tekmora/epitrop/internal/sources/httpfetch"
 )
 
@@ -34,6 +38,7 @@ type Client struct {
 	rateLimitFloor     int
 	stdout             io.Writer
 	httpClient         *http.Client
+	ntfyHTTPClient     *http.Client
 
 	mu               sync.Mutex
 	throttled        bool
@@ -51,13 +56,18 @@ func parseBaseURL(raw string, defaultURL string, name string) (*url.URL, error) 
 	return u, nil
 }
 
-func setupHTTPClient(opts ClientOptions, ghURL *url.URL) *http.Client {
+// setupHTTPClient records spans with tp, or with the global provider when tp is nil.
+func setupHTTPClient(opts ClientOptions, ghURL *url.URL, tp trace.TracerProvider) *http.Client {
 	var baseClient *http.Client
 	if opts.HTTPClient != nil {
 		c := *opts.HTTPClient
 		baseClient = &c
 	} else {
-		baseClient = &http.Client{Timeout: 30 * time.Second}
+		baseClient = client.New(client.Options{
+			Name:           "epitrop.releasewatch",
+			Timeout:        30 * time.Second,
+			TracerProvider: tp,
+		})
 	}
 	origCheckRedirect := baseClient.CheckRedirect
 	baseClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -109,7 +119,10 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		lookupEnv:          lookupEnv,
 		rateLimitFloor:     floor,
 		stdout:             stdout,
-		httpClient:         setupHTTPClient(opts, ghURL),
+		httpClient:         setupHTTPClient(opts, ghURL, nil),
+		// A span holds the request path, and an ntfy topic alone lets a reader read its
+		// notifications, so ntfy requests leave no span.
+		ntfyHTTPClient: setupHTTPClient(opts, ghURL, noop.NewTracerProvider()),
 	}, nil
 }
 
@@ -145,6 +158,10 @@ func (c *Client) isGitHubBase(target *url.URL) bool {
 }
 
 func (c *Client) DoRequest(ctx context.Context, req *http.Request, timeout time.Duration, maxBytes int) (int, http.Header, []byte, error) {
+	return c.do(ctx, c.httpClient, req, timeout, maxBytes)
+}
+
+func (c *Client) do(ctx context.Context, httpClient *http.Client, req *http.Request, timeout time.Duration, maxBytes int) (int, http.Header, []byte, error) {
 	c.mu.Lock()
 	if c.throttled && c.isGitHubBase(req.URL) {
 		c.mu.Unlock()
@@ -161,7 +178,7 @@ func (c *Client) DoRequest(ctx context.Context, req *http.Request, timeout time.
 		req.Header.Del("Authorization")
 	}
 
-	status, header, body, err := httpfetch.Do(ctx, c.httpClient, req, timeout, maxBytes)
+	status, header, body, err := httpfetch.Do(ctx, httpClient, req, timeout, maxBytes)
 	if err != nil {
 		return status, header, body, err
 	}
