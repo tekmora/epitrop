@@ -56,7 +56,8 @@ func parseBaseURL(raw string, defaultURL string, name string) (*url.URL, error) 
 	return u, nil
 }
 
-// setupHTTPClient records spans with tp, or with the global provider when tp is nil.
+// setupHTTPClient records spans with tp, or with the global provider when tp is nil. A client
+// from opts keeps its own transport and tracing; tp does not apply to it.
 func setupHTTPClient(opts ClientOptions, ghURL *url.URL, tp trace.TracerProvider) *http.Client {
 	var baseClient *http.Client
 	if opts.HTTPClient != nil {
@@ -121,7 +122,8 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		stdout:             stdout,
 		httpClient:         setupHTTPClient(opts, ghURL, nil),
 		// A span holds the request path, and an ntfy topic alone lets a reader read its
-		// notifications, so ntfy requests leave no span.
+		// notifications, so ntfy requests leave no span. This holds for the default client;
+		// a caller's client brings its own tracing.
 		ntfyHTTPClient: setupHTTPClient(opts, ghURL, noop.NewTracerProvider()),
 	}, nil
 }

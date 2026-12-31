@@ -1,2 +1,2 @@
 type: changed
-title: 'The release watch uses the shared golusoris HTTP client; with tracing enabled, its GitHub and Hugging Face requests now appear as spans, while ntfy requests leave none because the topic alone gives access to its notifications (#362)'
+title: 'The release watch uses the shared golusoris HTTP client; with tracing enabled, its GitHub and Hugging Face requests now appear as spans and carry a trace header, while ntfy requests leave none because the topic alone gives access to its notifications; HTTP client metrics are exported for all three (#362)'

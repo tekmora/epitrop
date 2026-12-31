@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	otelapi "go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+
 	"github.com/tekmora/epitrop/internal/config"
 	"github.com/tekmora/epitrop/internal/telemetry/telemetrytest"
 )
@@ -34,6 +37,29 @@ func TestHTTPClientTimeout(t *testing.T) {
 				t.Fatalf("Timeout = %v, want %v", got.Timeout, tc.want)
 			}
 		})
+	}
+}
+
+type countingTransport struct{ requests atomic.Int32 }
+
+func (c *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.requests.Add(1)
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+func TestHTTPClientKeepsCallerTransport(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	var transport countingTransport
+
+	status, err := watchGET(t, server.URL, "/", &http.Client{Transport: &transport})
+	if err != nil || status != http.StatusNoContent {
+		t.Fatalf("status = %d, err = %v, want 204 and nil", status, err)
+	}
+	if got := transport.requests.Load(); got != 1 {
+		t.Fatalf("caller transport saw %d requests, want 1", got)
 	}
 }
 
@@ -172,6 +198,14 @@ func TestHTTPClientRedactsSpanURL(t *testing.T) {
 	}
 }
 
+// propagateTraceContext lets a traced request carry a trace header, as an enabled export does.
+func propagateTraceContext(t *testing.T) {
+	t.Helper()
+	old := otelapi.GetTextMapPropagator()
+	otelapi.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() { otelapi.SetTextMapPropagator(old) })
+}
+
 // ntfyServer refuses its second post.
 func ntfyServer(t *testing.T, posts *atomic.Int32) *httptest.Server {
 	t.Helper()
@@ -191,6 +225,7 @@ func ntfyServer(t *testing.T, posts *atomic.Int32) *httptest.Server {
 // reached the server.
 func TestNtfyTopicStaysOutOfSpans(t *testing.T) {
 	recorder := telemetrytest.Install(t)
+	propagateTraceContext(t)
 	var posts atomic.Int32
 	server := ntfyServer(t, &posts)
 	c, err := NewClient(ClientOptions{NtfyBase: server.URL, Stdout: io.Discard})
