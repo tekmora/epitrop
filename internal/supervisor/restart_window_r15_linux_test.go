@@ -103,7 +103,7 @@ func TestR15MarkedStaleRecordNotAdopted(t *testing.T) {
 	appendHistory(t, sup, "job.started", "daemon", map[string]any{"state": "running", "pid": pid + 1, "shim_pid": pid, "since": since})
 	appendHistory(t, sup, eventSupervisorStopped, "daemon", map[string]any{"supervisor_pid": 1, "since": since})
 	lock := holdRunningRecordForShim(t, sup, "daemon", pid, since)
-	record := fmt.Sprintf(`{"pid":%d,"shim_pid":%d,"started_at":%q}`, pid+1, pid, since)
+	record := fmt.Sprintf(`{"name":"daemon","pid":%d,"shim_pid":%d,"started_at":%q}`, pid+1, pid, since)
 	if err := os.WriteFile(sup.recordPath("daemon"), []byte(record), 0o600); err != nil {
 		closeLockForShim(lock)
 		t.Fatal(err)

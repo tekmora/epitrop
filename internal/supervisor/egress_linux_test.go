@@ -47,6 +47,7 @@ func proxyTestArgv(t *testing.T, sandbox config.SandboxConfig, proxy sandboxProx
 	if err != nil {
 		t.Fatalf("buildSandboxCommand(network=%s) = %v, want nil", sandbox.Network, err)
 	}
+	assertGuardArgv(t, built)
 	return strings.Join(built.Argv, " ")
 }
 

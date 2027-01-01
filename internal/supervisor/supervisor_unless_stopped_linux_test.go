@@ -306,6 +306,20 @@ func appendShimTestEvent(t *testing.T, cfg shimConfig, typ string, payload strin
 	}
 }
 
+func assertManualShimBusy(t *testing.T, cfg shimConfig) {
+	t.Helper()
+	pause := shimLockPause
+	defer func() { shimLockPause = pause }()
+	shimLockPause = func(time.Duration) { t.Fatal("manual shim paused for a busy lock") }
+	got, err := holdShimLock(cfg)
+	if got != nil {
+		closeTestHeldLock(t, got)
+	}
+	if got != nil || !errors.Is(err, errLockBusy) {
+		t.Fatalf("manual shim lock = %v, %v, want nil and errLockBusy", got, err)
+	}
+}
+
 func assertHoldShimLockCases(t *testing.T) {
 	t.Helper()
 	cfg := validShimConfig(t, "lock-job")
@@ -319,10 +333,10 @@ func assertHoldShimLockCases(t *testing.T) {
 			closeTestHeldLock(t, held)
 		}
 	})
-	start := time.Now()
-	if got, lockErr := holdShimLock(cfg); got != nil || !errors.Is(lockErr, errLockBusy) || time.Since(start) >= 200*time.Millisecond {
-		t.Fatalf("holdShimLock(flag absent, busy) = %v, %v in %s, want immediate errLockBusy", got, lockErr, time.Since(start))
-	}
+	assertManualShimBusy(t, cfg)
+	oldPause := shimLockPause
+	t.Cleanup(func() { shimLockPause = oldPause })
+	shimLockPause = func(time.Duration) {}
 	cfg.UnlessStopped = true
 	oldBusy := afterShimLockBusy
 	t.Cleanup(func() { afterShimLockBusy = oldBusy })

@@ -15,6 +15,12 @@ import (
 	"github.com/tekmora/epitrop/internal/config"
 )
 
+// Rotation fixtures keep the log and any state files in the same directory.
+func openRotatingLog(path string, rot config.JobLogRotation) (*rotatingLog, error) {
+	dir, _ := splitLogPath(path)
+	return openJobLog(path, dir, rot)
+}
+
 func TestLogRotationConcurrentJobAndEpitropLinesNeverInterleave(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "concurrent.log")

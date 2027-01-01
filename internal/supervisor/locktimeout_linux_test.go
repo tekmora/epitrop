@@ -3,12 +3,49 @@
 package supervisor
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jonboulle/clockwork"
+
+	"github.com/tekmora/epitrop/internal/eventlog"
 )
+
+func TestStatusNeverStartedLeavesLockAbsent(t *testing.T) {
+	sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
+	if st := statusOne(t, sup, "idle"); st.State != StateDead {
+		t.Errorf("never started: %+v, want dead", st)
+	}
+	path := sup.lockPath("idle")
+	assertPathMissing(t, filepath.Dir(path))
+	assertPathMissing(t, path)
+}
+
+func TestLockHeldLeavesMissingPathsAbsent(t *testing.T) {
+	for _, name := range []string{"file", "parent"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if name == "parent" {
+				dir = filepath.Join(dir, "missing")
+			}
+			path := filepath.Join(dir, "job.lock")
+			if held, err := lockHeld(path); err != nil || held {
+				t.Fatalf("lockHeld(%s) = %v, %v, want false nil", path, held, err)
+			}
+			if name == "parent" {
+				assertPathMissing(t, dir)
+			}
+			assertPathMissing(t, path)
+		})
+	}
+}
 
 // The supervisor reads and writes the event log under the configured lock timeout. Zero is
 // passed on as zero, which the log reads as its own default.
@@ -112,5 +149,171 @@ func TestShimLockTimeoutDefaultAndRefusal(t *testing.T) {
 	_, err = shimWriter(shimConfig{EventLogDir: rt.EventLogDir, SigningKey: rt.KeyPath, EventLogLockTimeoutSeconds: -1})
 	if err == nil || !strings.Contains(err.Error(), "lock timeout must be non-negative") {
 		t.Fatalf("shimWriter(lock timeout -1) = %v, want the log's refusal of a negative lock timeout", err)
+	}
+}
+
+func TestStartUnwritableLockDir(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("uid 0 can write to a read-only directory")
+	}
+	sup, _, starts := countingShimSupervisor(t, "idle")
+	dir := filepath.Dir(sup.lockPath("idle"))
+	if err := os.Mkdir(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(testContext(t), "idle"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Start = %v, want permission error for %s", err, dir)
+	}
+	assertPathMissing(t, starts)
+}
+
+func TestStopLastPause(t *testing.T) {
+	for _, change := range []string{"grace-replacement", "post-kill-replacement", "unlock", "cancel"} {
+		t.Run(change, func(t *testing.T) { checkLastPause(t, change) })
+	}
+}
+
+func checkLastPause(t *testing.T, change string) {
+	t.Helper()
+	job := testJob("daemon", []string{"/bin/true"})
+	sup := testSupervisor(t, job)
+	lock := holdRunningRecordForShim(t, sup, job.Name, os.Getpid(), "old")
+	release := sync.OnceFunc(func() { closeTestHeldLock(t, lock) })
+	t.Cleanup(release)
+	target, err := sup.signalTarget(job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, last := sup.waitStopped, job.Stop.GraceSeconds*100+1
+	if change == "post-kill-replacement" {
+		wait, last = sup.waitUnlocked, barePostKillPolls
+	}
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	pause := stopPollPause
+	t.Cleanup(func() { stopPollPause = pause })
+	pauses := 0
+	stopPollPause = func(context.Context, time.Duration) bool {
+		pauses++
+		if pauses == last {
+			switch change {
+			case "cancel":
+				cancel()
+				release()
+			case "unlock":
+				release()
+			default:
+				replaceRunRecord(t, jobRecord{Name: job.Name, StartedAt: "new"})
+			}
+		}
+		return true
+	}
+	if got := wait(ctx, job, target); got != (change != "cancel") || pauses != last {
+		t.Fatalf("wait = %t after %d pauses, want %t after %d", got, pauses, change != "cancel", last)
+	}
+}
+
+func holdStatusLock(t *testing.T, path string) func() {
+	t.Helper()
+	lock, err := createJobLock(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := sync.OnceFunc(func() { closeTestHeldLock(t, lock) })
+	t.Cleanup(release)
+	return release
+}
+
+// The first replay comes after the idle check and before the shim starts.
+func onFirstStartReplay(t *testing.T, sup *Supervisor, action func()) {
+	t.Helper()
+	plantStopped(t, sup, "idle")
+	once := sync.OnceFunc(action)
+	reduce := jobReducers["job.stopped"]
+	t.Cleanup(func() { jobReducers["job.stopped"] = reduce })
+	jobReducers["job.stopped"] = func(st eventlog.State, rec eventlog.Record) (eventlog.State, error) {
+		once()
+		return reduce(st, rec)
+	}
+}
+
+func TestStartDuringStatusLock(t *testing.T) {
+	for _, once := range []bool{false, true} {
+		t.Run(fmt.Sprintf("once=%t", once), func(t *testing.T) {
+			sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
+			release := holdStatusLock(t, sup.lockPath("idle"))
+			onFirstStartReplay(t, sup, release)
+			start := sup.Start
+			if once {
+				start = sup.StartOnce
+			}
+			if err := start(testContext(t), "idle"); err != nil {
+				t.Fatal(err)
+			}
+			if starts := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); starts != 1 {
+				t.Fatalf("job.started = %d, want 1", starts)
+			}
+		})
+	}
+}
+
+func TestStartRefusesStatusLockAfterIdleCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start func(*Supervisor, context.Context, string) error
+	}{
+		{"Start", (*Supervisor).Start},
+		{"StartOnce", (*Supervisor).StartOnce},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sup := testSupervisor(t, testJob("idle", []string{"/bin/true"}))
+			// Hold the shared lock through shim exit and the final replay.
+			onFirstStartReplay(t, sup, func() { holdStatusLock(t, sup.lockPath("idle")) })
+			ctx, cancel := context.WithTimeout(testContext(t), 5*time.Second)
+			defer cancel()
+			err := tc.start(sup, ctx, "idle")
+			if !errors.Is(err, ErrBusy) {
+				t.Errorf("start = %v, want ErrBusy before the polling budget expires", err)
+			}
+			if starts := countEvents(t, sup.cfg.EventLog.Dir, "job.started"); starts != 0 {
+				t.Errorf("job.started = %d, want 0", starts)
+			}
+		})
+	}
+}
+
+func TestManualShimDuringStatusLock(t *testing.T) {
+	cfg := validShimConfig(t, "idle")
+	holdStatusLock(t, cfg.LockPath)
+	assertManualShimBusy(t, cfg)
+}
+
+func TestOverlappingStatusLocks(t *testing.T) {
+	sup := testSupervisor(t, testJob("ended", []string{"/bin/true"}))
+	plantScopeRecord(t, shimConfig{RecordPath: sup.recordPath("ended")}, `{"name":"ended","scope":""}`)
+	holdStatusLock(t, sup.lockPath("ended"))
+	if got := statusOne(t, sup, "ended"); got.State != StateDead {
+		t.Fatalf("status = %s, want dead during another check", got.State)
+	}
+}
+
+func TestStatusRecordPublishedDuringLockCheck(t *testing.T) {
+	sup := testSupervisor(t, testJob("daemon", longJobCommand(t)))
+	if err := sup.Start(testContext(t), "daemon"); err != nil {
+		t.Fatal(err)
+	}
+	read := jobRecordReadFile
+	t.Cleanup(func() { jobRecordReadFile = read })
+	reads := 0
+	jobRecordReadFile = func(path string) ([]byte, error) {
+		reads++
+		if reads == 1 {
+			return nil, os.ErrNotExist
+		}
+		return read(path)
+	}
+	got := statusOne(t, sup, "daemon")
+	if reads != 2 || got.State != StateRunning || got.ShimPID <= 1 || got.PID <= 1 {
+		t.Fatalf("status = %+v after %d reads, want live shim on second read", got, reads)
 	}
 }

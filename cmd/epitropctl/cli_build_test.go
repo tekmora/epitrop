@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tekmora/epitrop/internal/supervisor"
 )
 
 // cliBuildTimeout bounds one build of the command. It is separate from the deadline a test
@@ -33,6 +35,10 @@ var cliBuild struct {
 }
 
 func TestMain(m *testing.M) {
+	// withTestShim makes this binary the shim, which starts itself as the scope guard.
+	if len(os.Args) > 1 && os.Args[1] == supervisor.GuardCommand {
+		os.Exit(supervisor.RunJobGuard(os.Args[2:]))
+	}
 	code := m.Run()
 	if cliBuild.dir != "" {
 		if err := os.RemoveAll(cliBuild.dir); err != nil {

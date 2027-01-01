@@ -15,12 +15,19 @@ import (
 )
 
 func TestR21StartWaitBounds(t *testing.T) {
-	want := maxStatusPolls*startPollInterval + shimReplayTimeout + maxStartPolls*startPollInterval
-	if got := time.Duration(startWaitPolls(true)) * startPollInterval; got < want {
-		t.Fatalf("automatic wait = %v, want at least %v", got, want)
-	}
-	if got := startWaitPolls(false); got != maxStartPolls {
-		t.Fatalf("manual polls = %d, want %d", got, maxStartPolls)
+	cleanup := scopeCleanupTimeout + scopeCommandWaitDelay
+	manual := maxStartPolls*startPollInterval + cleanup + guardStartTimeout
+	for seconds, wait := range map[int]time.Duration{0: eventlog.DefaultLockTimeout, 42: 42 * time.Second, 300: 300 * time.Second} {
+		lock := maxStatusPolls*startPollInterval + cleanup + wait
+		if got := time.Duration(shimLockPolls(seconds)) * startPollInterval; got != lock {
+			t.Errorf("lock timeout=%d wait = %v, want %v", seconds, got, lock)
+		}
+		automatic := manual + lock + shimReplayTimeout
+		for auto, want := range map[bool]time.Duration{false: manual, true: automatic} {
+			if got := time.Duration(startWaitPolls(auto, seconds)) * startPollInterval; got != want {
+				t.Errorf("automatic=%t wait = %v, want %v", auto, got, want)
+			}
+		}
 	}
 }
 
@@ -28,10 +35,15 @@ func TestR21StartWaitUsesPollLimit(t *testing.T) {
 	for _, automatic := range []bool{true, false} {
 		t.Run(map[bool]string{true: "automatic", false: "manual"}[automatic], func(t *testing.T) {
 			old := startWaitPollLimit
-			var calls []bool
-			startWaitPollLimit = func(got bool) int { calls = append(calls, got); return 3 }
+			var gotAutomatic bool
+			var gotSeconds int
+			startWaitPollLimit = func(got bool, seconds int) int {
+				gotAutomatic, gotSeconds = got, seconds
+				return 3
+			}
 			t.Cleanup(func() { startWaitPollLimit = old })
 			sup := testSupervisor(t)
+			sup.cfg.EventLog.LockTimeoutSeconds = 42
 			pid := startSleep(t, true).Process.Pid
 			ctx, cancel := context.WithTimeout(testContext(t), 2*time.Second)
 			defer cancel()
@@ -44,8 +56,8 @@ func TestR21StartWaitUsesPollLimit(t *testing.T) {
 			if ctx.Err() != nil || elapsed >= time.Second {
 				t.Errorf("wait took %v, context error = %v", elapsed, ctx.Err())
 			}
-			if len(calls) == 0 || calls[0] != automatic {
-				t.Errorf("poll limit arguments = %v, want %v", calls, automatic)
+			if gotSeconds != 42 || gotAutomatic != automatic {
+				t.Errorf("poll limit arguments = %t, %d, want %t, 42", gotAutomatic, gotSeconds, automatic)
 			}
 		})
 	}

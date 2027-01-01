@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -144,7 +145,7 @@ func (s *Supervisor) triggerCronJob(ctx context.Context, job config.JobConfig, s
 	if err := s.appendJobEvent(ctx, "job.triggered", job.Name, payload); err != nil {
 		return err
 	}
-	return s.Start(ctx, job.Name)
+	return s.startTriggered(ctx, job.Name)
 }
 
 func (s *Supervisor) reconcileEventJob(ctx context.Context, job config.JobConfig, st eventlog.Job, matches []uint64) error {
@@ -180,5 +181,14 @@ func (s *Supervisor) triggerEventJob(ctx context.Context, job config.JobConfig, 
 	if err := s.appendJobEvent(ctx, "job.triggered", job.Name, payload); err != nil {
 		return err
 	}
-	return s.Start(ctx, job.Name)
+	return s.startTriggered(ctx, job.Name)
+}
+
+// startTriggered gives up its start when another start or stop took the job after the trigger
+// found it idle. An error here would end Supervise, and with it the reconciling of every job.
+func (s *Supervisor) startTriggered(ctx context.Context, name string) error {
+	if err := s.Start(ctx, name); err != nil && !errors.Is(err, ErrBusy) && !errors.Is(err, ErrStoppedBeforeStart) {
+		return err
+	}
+	return nil
 }

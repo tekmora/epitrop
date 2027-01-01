@@ -13,15 +13,15 @@ func platformSupported() error {
 	return fmt.Errorf("%w: missing linux parent-death signal, flock and process-group signals", ErrNotSupported)
 }
 
-func holdLock(path string) (*heldLock, error) {
+func createJobLock(path string, shared bool) (*heldLock, error) {
 	return nil, fmt.Errorf("%w: missing flock for %s", ErrNotSupported, path)
 }
 
 func lockHeld(path string) (bool, error) {
-	return false, fmt.Errorf("%w: missing flock for %s", ErrNotSupported, path)
+	return lockBusy(holdLock(path))
 }
 
-func prepareProcess(cmd *exec.Cmd) {
+func prepareProcess(cmd *exec.Cmd, scoped bool) {
 }
 
 func signalProcessGroup(target jobSignalTarget, sig string) error {
@@ -31,6 +31,12 @@ func signalProcessGroup(target jobSignalTarget, sig string) error {
 func validateSignalTarget(target jobSignalTarget) error {
 	return fmt.Errorf("%w: missing process-group signalling for pid %d", ErrNotSupported, target.PID)
 }
+
+func validateSignalShim(jobSignalTarget) error { return platformSupported() }
+
+func validateSignalParent(jobSignalTarget) error { return platformSupported() }
+
+func shimStartTicks(int) (string, error) { return "", nil }
 
 func recordShimStale(jobSignalTarget) bool { return false }
 

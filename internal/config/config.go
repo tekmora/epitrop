@@ -253,10 +253,10 @@ type JobLogRotation struct {
 	KeepFiles int `koanf:"keep_files" json:"keep_files"`
 }
 
-// JobHeartbeat says how old a running job's last sign of life may be. A write to the job's
-// log is a beat, and so is its start. A job silent for longer than MaxAgeSeconds is hung:
-// the supervisor records job.stale and ends it the way `jobs stop` would, and the restart
-// policy decides what follows. 0 turns the check off.
+// JobHeartbeat counts the shim's recorded start, its job.started event and each
+// log write as beats. After more than MaxAgeSeconds of silence, the supervisor records
+// job.stale and ends the job as `jobs stop` would. The restart policy decides
+// what follows. 0 turns the check off.
 type JobHeartbeat struct {
 	MaxAgeSeconds int `koanf:"max_age_seconds" json:"max_age_seconds"`
 }
@@ -669,7 +669,7 @@ func insertPath(root map[string]any, parts []string, value any) error {
 }
 
 func validateNames(cfg Config) error {
-	if err := validateJobNamesAndLogPaths(cfg.Jobs); err != nil {
+	if err := validateJobNamesAndLogPaths(cfg.Jobs, cfg.EventLog); err != nil {
 		return err
 	}
 	return validateWatchNames(cfg.Watches)

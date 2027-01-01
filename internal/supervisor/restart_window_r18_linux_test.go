@@ -36,7 +36,7 @@ func r18StaleRecord(t *testing.T, shim int) (*Supervisor, *heldLock) {
 	sup, _ := stopSupervisor(t, stopJob("always", 1, 0, longJobCommand(t)))
 	lock := holdRunningRecordForShim(t, sup, "daemon", shim, "2026-11-18T08:00:00Z")
 	pid := exitedShimPID(t)
-	record := fmt.Sprintf(`{"pid":%d,"shim_pid":%d,"started_at":"2026-11-18T08:00:00Z"}`, pid, shim)
+	record := fmt.Sprintf(`{"name":"daemon","pid":%d,"shim_pid":%d,"started_at":"2026-11-18T08:00:00Z"}`, pid, shim)
 	if err := os.WriteFile(sup.recordPath("daemon"), []byte(record), 0o600); err != nil {
 		closeLockForShim(lock)
 		t.Fatal(err)

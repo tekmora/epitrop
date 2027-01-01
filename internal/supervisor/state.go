@@ -26,16 +26,6 @@ const (
 	eventInterrupted = "job.interrupted"
 )
 
-type jobRecord struct {
-	Name      string `json:"name"`
-	PID       int    `json:"pid"`
-	ShimPID   int    `json:"shim_pid"`
-	StartedAt string `json:"started_at"`
-	LogPath   string `json:"log_path"`
-}
-
-var jobRecordReadFile = os.ReadFile
-
 func (s *Supervisor) replayState(ctx context.Context) (eventlog.State, error) {
 	return s.replayStateWithReducer(ctx, JobReducer)
 }
@@ -124,6 +114,12 @@ func reduceJobStarted(st eventlog.State, rec eventlog.Record) (eventlog.State, e
 		return eventlog.State{}, fmt.Errorf("job payload: %w", err)
 	}
 	job := st.Jobs[rec.TaskID]
+	if rec.Type == "job.started" {
+		job.StartRecordedAt = rec.Time
+	} else if job.ShimPID != payload.ShimPID || job.Since != payload.Since {
+		// An adoption without its matching start cannot inherit another run's beat.
+		job.StartRecordedAt = ""
+	}
 	job.Name, job.State, job.PID = rec.TaskID, payload.State, payload.PID
 	job.ShimPID, job.Since, job.LastEvent = payload.ShimPID, payload.Since, rec.Type
 	job.Sandbox = payload.Sandbox
@@ -278,37 +274,27 @@ func reduceJobTriggered(st eventlog.State, rec eventlog.Record) (eventlog.State,
 }
 
 func (s *Supervisor) statusFor(job config.JobConfig, replayed eventlog.Job) JobStatus {
-	rec, hasRecord := readJobRecord(s.recordPath(job.Name))
-	running := false
-	if hasRecord {
-		held, err := lockHeld(s.lockPath(job.Name))
-		running = err == nil && held
-	}
-	if running {
-		status := JobStatus{Name: job.Name, State: StateRunning, PID: rec.PID, ShimPID: rec.ShimPID, Since: rec.StartedAt, Restarts: replayed.Restarts, Sandbox: runningSandbox(rec, replayed)}
-		s.checkHeartbeat(job, rec, &status)
-		return status
-	}
-	if replayed.State == string(StateStopped) {
-		return JobStatus{Name: job.Name, State: StateStopped, Restarts: replayed.Restarts, Sandbox: sandboxStatus(job.Sandbox)}
-	}
-	return JobStatus{Name: job.Name, State: StateDead, Restarts: replayed.Restarts, Sandbox: sandboxStatus(job.Sandbox)}
+	status, _ := s.statusAndTarget(job, replayed)
+	return status
 }
 
-// checkHeartbeat sets LastBeat and Stale of a running job that has a heartbeat. The last
-// beat is the newer of the job's start and the last write to its log. Liveness stays the
-// held lock; the beat only tells a hung job from a working one. A record whose start cannot
-// be read counts the log alone, and a job with neither has its last beat at the zero time,
-// so it is stale.
-func (s *Supervisor) checkHeartbeat(job config.JobConfig, rec jobRecord, status *JobStatus) {
+// checkHeartbeat uses the latest of the shim's recorded start, the matching
+// job.started event and the last log write. Missing or invalid times do not
+// count. With no usable time the beat is zero and the job is stale.
+func (s *Supervisor) checkHeartbeat(job config.JobConfig, logPath string, replayed eventlog.Job, status *JobStatus) {
 	if job.Heartbeat.MaxAgeSeconds == 0 {
 		return
 	}
-	beat, err := time.Parse(time.RFC3339Nano, rec.StartedAt)
+	beat, err := time.Parse(time.RFC3339Nano, status.Since)
 	if err != nil {
 		beat = time.Time{}
 	}
-	if info, statErr := os.Stat(rec.LogPath); statErr == nil && info.ModTime().After(beat) {
+	if sameShimStart(replayed, *status) {
+		if at, err := time.Parse(time.RFC3339Nano, replayed.StartRecordedAt); err == nil && at.After(beat) {
+			beat = at
+		}
+	}
+	if info, statErr := os.Stat(logPath); statErr == nil && info.ModTime().After(beat) {
 		beat = info.ModTime()
 	}
 	status.LastBeat = beat.UTC().Format(time.RFC3339Nano)
@@ -323,18 +309,6 @@ func runningSandbox(rec jobRecord, replayed eventlog.Job) string {
 		return "unknown"
 	}
 	return replayed.Sandbox
-}
-
-func readJobRecord(path string) (jobRecord, bool) {
-	body, err := jobRecordReadFile(path) // #nosec G304 -- path is derived from configured state dir plus checked job name.
-	if err != nil {
-		return jobRecord{}, false
-	}
-	var rec jobRecord
-	if err = json.Unmarshal(body, &rec); err != nil {
-		return jobRecord{}, false
-	}
-	return rec, true
 }
 
 // errSkipJobEvent stops an AppendChecked call without writing a record when the replayed
@@ -442,9 +416,7 @@ func (s *Supervisor) reconcileMarkedJob(ctx context.Context, job config.JobConfi
 }
 
 // recordInterruptedIfUnlocked records the interruption of a marked job that statusFor did
-// not find running. statusFor needs a readable record before it probes the lock, so a held
-// lock behind an unreadable record reads as dead; the lock alone decides here, and a held
-// lock defers the interruption to a later pass.
+// not find running. Recheck the lock before committing the interruption.
 func (s *Supervisor) recordInterruptedIfUnlocked(ctx context.Context, job config.JobConfig, st eventlog.Job) error {
 	held, err := lockHeld(s.lockPath(job.Name))
 	if err != nil {
@@ -481,26 +453,31 @@ func (s *Supervisor) adoptIfFreshStart(ctx context.Context, job config.JobConfig
 	// pid namespace): its adoption clears the marker, so a later end is not read as a
 	// supervisor stop.
 	markedRunning := st.State == string(StateRunning) && st.SupervisorStopped
-	if markedRunning && !s.markedShimMatches(st, status) {
-		return nil
-	}
-	if st.LastEvent != "job.started" && !markedRunning {
+	if markedRunning {
+		if !s.markedShimMatches(st, status) {
+			return nil
+		}
+	} else if st.LastEvent != "job.started" || !sameShimStart(st, status) {
 		return nil
 	}
 	payload := map[string]any{"state": string(StateRunning), "pid": status.PID, "shim_pid": status.ShimPID, "since": status.Since, "sandbox": status.Sandbox}
 	_, err := s.appendJobEventIf(ctx, "job.adopted", job.Name, payload, func(curr eventlog.Job) bool {
-		return curr.LastEvent == st.LastEvent && curr.State == st.State && curr.Since == st.Since && curr.SupervisorStopped == st.SupervisorStopped
+		return curr.LastEvent == st.LastEvent && curr.State == st.State && sameShimStart(curr, status) && curr.SupervisorStopped == st.SupervisorStopped &&
+			s.sameLiveStart(status, validateSignalShim)
 	})
 	return err
 }
 
+// A published record can precede the guard acknowledgment and job.started.
+func sameShimStart(st eventlog.Job, status JobStatus) bool {
+	return status.ShimPID > 1 && status.Since == st.Since && status.ShimPID == st.ShimPID
+}
+
 func (s *Supervisor) markedShimMatches(st eventlog.Job, status JobStatus) bool {
-	if status.Since != st.Since || status.ShimPID != st.ShimPID {
+	if !sameShimStart(st, status) {
 		return false
 	}
-	target := jobSignalTarget{Name: status.Name, PID: status.PID, ShimPID: status.ShimPID,
-		RecordPath: s.recordPath(status.Name), LockPath: s.lockPath(status.Name)}
-	return validateSignalTarget(target) == nil
+	return s.sameLiveStart(status, validateSignalTarget)
 }
 
 // recordInterrupted records the end of a job that was recorded running, holds no lock, and

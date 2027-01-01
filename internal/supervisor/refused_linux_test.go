@@ -47,6 +47,39 @@ func TestRefusedStartIsAnEvent(t *testing.T) {
 	})
 }
 
+func TestShimRefusesBeforeBareStartWithoutStat(t *testing.T) {
+	cfg := validShimConfig(t, "no-stat")
+	read := procStatReadFile
+	t.Cleanup(func() { procStatReadFile = read })
+	procStatReadFile = func(string) ([]byte, error) { return nil, os.ErrPermission }
+
+	// The process handle survives collection even if the command exits immediately.
+	log, err := openRotatingLog(cfg.LogPath, cfg.LogRotation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLogForShim(log)
+	out, cmd, _, err := startConfirmedJob(testContext(t), cfg, jobCommand{Argv: cfg.Command}, log)
+	out.abort()
+	if !errors.Is(err, os.ErrPermission) || cmd.Process != nil {
+		t.Errorf("bare command started = %t, error = %v", cmd.Process != nil, err)
+	}
+	if err = runShim(cfg); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("runShim = %v, want stat failure", err)
+	}
+	if !fileHas(t, cfg.LogPath, "epitrop: job-shim: no-stat refused: see the job.refused event\n") {
+		t.Error("shim start time failure should point to the refusal event")
+	}
+	state, err := eventlog.Replay(testContext(t), cfg.EventLogDir, shimPublicKey(t, cfg), eventlog.Limits{Clock: clockwork.NewRealClock()}, JobReducer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := state.Jobs[cfg.Name]
+	if got.LastEvent != "job.refused" || !strings.Contains(got.LastReason, "read shim start time") {
+		t.Fatalf("last event = %s, reason = %q", got.LastEvent, got.LastReason)
+	}
+}
+
 func assertRefusedStart(t *testing.T, sup *Supervisor, name string, logPath string, wantReason string) {
 	t.Helper()
 	err := sup.Start(testContext(t), name)
@@ -55,11 +88,11 @@ func assertRefusedStart(t *testing.T, sup *Supervisor, name string, logPath stri
 	}
 	job := eventlogJob(t, sup, name)
 	checkRefusedJobEventLog(t, job, wantReason)
+	waitForUnlock(t, sup, mustJob(t, sup, name))
 	log, err := os.ReadFile(logPath) // #nosec G304 -- logPath is the refused test job log
 	if err != nil || !strings.Contains(string(log), "epitrop: job-shim: "+name+" refused: "+wantReason) {
 		t.Fatalf("job log = %q, %v, want the refusal line", log, err)
 	}
-	waitForUnlock(t, sup, mustJob(t, sup, name))
 }
 
 func checkRefusedJobEventLog(t *testing.T, job eventlog.Job, wantReason string) {
@@ -174,7 +207,7 @@ func TestRefuseJobReportsWhatItCouldNotRecord(t *testing.T) {
 	cfg := validShimConfig(t, "probe")
 	cause := errors.New("job-shim: sandbox probe: " + strings.Repeat("x", 3*maxRefusalReasonBytes))
 	var log bytes.Buffer
-	err := refuseJob(cfg, &log, cause)
+	err := refuseJob(cfg, &log, cause, "")
 	if err == nil || !errors.Is(err, cause) || strings.Contains(err.Error(), "record refusal") {
 		t.Fatalf("refuseJob() = %.120v, want the cause and no recording error", err)
 	}
@@ -193,6 +226,24 @@ func TestRefuseJobReportsWhatItCouldNotRecord(t *testing.T) {
 	checkRefuseJobJobLogUnwritable(t, cause)
 }
 
+func TestGuardRefusalLogAfterCleanupAndAppendFail(t *testing.T) {
+	cfg := validShimConfig(t, "refusal")
+	if err := os.MkdirAll(filepath.Join(cfg.EventLogDir, "events", "HEAD.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cleanup := errors.New("cleanup failed\r\n" + strings.Repeat("x", maxRefusalReasonBytes))
+	var log bytes.Buffer
+	err := refuseLaunch(cfg, &log, nil, noChild{errGuardRefused}, cleanup, "")
+	if !errors.Is(err, errGuardRefused) || !errors.Is(err, cleanup) || !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("want refusal, cleanup and append errors, got %.160v", err)
+	}
+	reason := errGuardRefused.Error() + "; cleanup failed ; "
+	want := "epitrop: job-shim: refusal refused: " + reason + strings.Repeat("x", maxRefusalReasonBytes-len(reason)) + "\n"
+	if log.String() != want {
+		t.Fatalf("want one bounded refusal line with cleanup, got %.180q (%d bytes)", log.String(), log.Len())
+	}
+}
+
 func checkRefuseJobEventLogUnwritable(t *testing.T, cause error) {
 	t.Helper()
 	broken := validShimConfig(t, "broken")
@@ -200,7 +251,7 @@ func checkRefuseJobEventLogUnwritable(t *testing.T, cause error) {
 		t.Fatalf("WriteFile(events file) = %v, want nil", err)
 	}
 	var log bytes.Buffer
-	err := refuseJob(broken, &log, cause)
+	err := refuseJob(broken, &log, cause, "")
 	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "job-shim: record refusal: ") {
 		t.Fatalf("refuseJob(event log unwritable) = %.200v, want the cause joined with the recording error", err)
 	}
@@ -212,7 +263,7 @@ func checkRefuseJobEventLogUnwritable(t *testing.T, cause error) {
 func checkRefuseJobJobLogUnwritable(t *testing.T, cause error) {
 	t.Helper()
 	deaf := validShimConfig(t, "deaf")
-	err := refuseJob(deaf, failingWriter{}, cause)
+	err := refuseJob(deaf, failingWriter{}, cause, "")
 	if !errors.Is(err, cause) || !strings.Contains(err.Error(), "job-shim: write refusal to the job log: ") {
 		t.Fatalf("refuseJob(job log unwritable) = %.200v, want the cause joined with the write error", err)
 	}
@@ -235,14 +286,14 @@ func TestRefusedJobThatHadStartedIsKilled(t *testing.T) {
 	cfg := validShimConfig(t, "norecord")
 	marker := filepath.Join(t.TempDir(), "refused-job-marker")
 	cfg.Command = []string{"/bin/sh", "-c", `/bin/sh -c "sleep 30; :" "$0" & wait`, marker}
-	blocker := filepath.Join(t.TempDir(), "state-file")
-	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
-		t.Fatalf("WriteFile(state-file) = %v, want nil", err)
-	}
-	cfg.RecordPath = filepath.Join(blocker, "norecord.json")
+	// Fail the write after Start. A bad directory now fails the earlier record read.
+	oldSync := recordSync
+	t.Cleanup(func() { recordSync = oldSync })
+	syncErr := errors.New("record sync failed")
+	recordSync = func(*os.File) error { return syncErr }
 	before := zombieChildren(t)
 	err := errorWithoutPanic(t, "runShim", func() error { return runShim(cfg) })
-	if err == nil || !strings.Contains(err.Error(), "norecord refused: ") || !strings.Contains(err.Error(), "mkdir state dir") {
+	if err == nil || !strings.Contains(err.Error(), "norecord refused: ") || !errors.Is(err, syncErr) {
 		t.Fatalf("runShim(record unwritable) = %v, want the refusal naming the record error", err)
 	}
 	var alive []int

@@ -279,6 +279,7 @@ func TestSupervisedStartSaysWhenNothingWasStarted(t *testing.T) {
 	}{
 		{"a refused start", fakeSupervisor{startErr: fmt.Errorf("%w: slot-1: no scope", supervisor.ErrRefused), running: []bool{true}}, true},
 		{"a job that runs already", fakeSupervisor{startErr: fmt.Errorf("%w: slot-1", supervisor.ErrRunning), running: []bool{true}}, true},
+		{"another start or stop", fakeSupervisor{startErr: fmt.Errorf("%w: slot-1", supervisor.ErrBusy), running: []bool{true}}, true},
 		{"a failed start and no job running", fakeSupervisor{startErr: planted, running: []bool{false}}, true},
 		{"a failed start and a job running", fakeSupervisor{startErr: planted, running: []bool{true}}, false},
 		{"a failed start and no answer about the job", fakeSupervisor{startErr: planted, statusErr: errors.New("planted: no replay")}, false},

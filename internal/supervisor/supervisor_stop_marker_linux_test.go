@@ -290,6 +290,14 @@ func assertCheckedAdoptedSkipsAfterExit(t *testing.T) {
 	t.Helper()
 	job := stopJob("on-failure", 1, 0, []string{"/bin/true"})
 	sup, _ := stopSupervisor(t, job)
+	lock, err := holdLock(sup.lockPath(job.Name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestHeldLock(t, lock)
+	withShimProbe(t, nil)
+	withProcCmdline(t, []string{"__job-shim", "--name", job.Name, "--record", sup.recordPath(job.Name), "--lock", sup.lockPath(job.Name)})
+	replaceRunRecord(t, jobRecord{Name: job.Name, PID: 4, ShimPID: 3, StartedAt: "t1"})
 	appendHistory(t, sup, "job.started", "daemon", map[string]any{"state": "running", "pid": 4, "shim_pid": 3, "since": "t1"})
 	snap := eventlogJob(t, sup, "daemon")
 	status := JobStatus{Name: "daemon", State: StateRunning, PID: 4, ShimPID: 3, Since: "t1"}
@@ -302,6 +310,7 @@ func assertCheckedAdoptedSkipsAfterExit(t *testing.T) {
 	appendHistory(t, sup, "job.started", "daemon", map[string]any{"state": "running", "pid": 5, "shim_pid": 4, "since": "t2"})
 	stale := eventlogJob(t, sup, "daemon")
 	appendHistory(t, sup, "job.exited", "daemon", map[string]any{"state": "dead", "code": 0})
+	replaceRunRecord(t, jobRecord{Name: job.Name, PID: 5, ShimPID: 4, StartedAt: "t2"})
 	if err := sup.adoptIfFreshStart(testContext(t), job, stale, JobStatus{Name: "daemon", State: StateRunning, PID: 5, ShimPID: 4, Since: "t2"}); err != nil {
 		t.Fatalf("adoptIfFreshStart(after job.exited) = %v, want nil", err)
 	}
@@ -311,6 +320,7 @@ func assertCheckedAdoptedSkipsAfterExit(t *testing.T) {
 	appendHistory(t, sup, "job.started", "daemon", map[string]any{"state": "running", "pid": 6, "shim_pid": 5, "since": "t3"})
 	staleUnmarked := eventlogJob(t, sup, "daemon")
 	appendHistory(t, sup, eventSupervisorStopped, "daemon", map[string]any{"supervisor_pid": 1, "since": "t3"})
+	replaceRunRecord(t, jobRecord{Name: job.Name, PID: 6, ShimPID: 5, StartedAt: "t3"})
 	if err := sup.adoptIfFreshStart(testContext(t), job, staleUnmarked, JobStatus{Name: "daemon", State: StateRunning, PID: 6, ShimPID: 5, Since: "t3"}); err != nil {
 		t.Fatalf("adoptIfFreshStart(stale SupervisorStopped) = %v, want nil", err)
 	}

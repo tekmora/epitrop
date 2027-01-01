@@ -20,6 +20,8 @@ jobs:
     command:
       - /usr/local/bin/epitropctl
       - sync
+    # Keep the log and its rotated files separate from every job's record and lock
+    # at <event_log.dir>/jobs/<name>.json and <event_log.dir>/jobs/<name>.lock.
     log_path: /var/log/epitrop/daily-catalog-sync.log
     schedule: "0 2 * * *"
     router_alias: cordana/auto

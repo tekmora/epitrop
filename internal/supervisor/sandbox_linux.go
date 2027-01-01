@@ -4,6 +4,7 @@ package supervisor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 )
 
 const (
+	sandboxPath       = "/usr/bin:/bin"
 	legacyTIOCSTIPath = "/proc/sys/dev/tty/legacy_tiocsti"
 	resolvedConfPath  = "/run/systemd/resolve/resolv.conf"
 
@@ -36,7 +38,7 @@ const (
 	sandboxRelayPath   = "/run/epitrop/relay"
 	sandboxProxyListen = "127.0.0.1:3128"
 	sandboxProxyURL    = "http://" + sandboxProxyListen
-	// relayProcsEnv tells the Go runtime of the relay its number of processors before it
+	// relayProcsEnv tells the Go runtime of the guard or relay its number of processors before it
 	// starts a thread. The job's command starts without it.
 	relayProcsEnv = "GOMAXPROCS"
 )
@@ -86,7 +88,7 @@ func buildSandboxCommand(command []string, sandbox config.SandboxConfig, opts sa
 	if sandbox.Network == "egress" {
 		inner = append(pastaArgs(tools.Pasta), inner...)
 	}
-	// Stop sends SIGTERM to the whole process group, which includes bwrap and pasta. Both
+	// Stop sends SIGTERM to the whole process group, which can include bwrap and pasta. Both
 	// would die on it, and bwrap's --die-with-parent would then SIGKILL the job before its
 	// own TERM handling ran. They start with TERM ignored (inherited across exec), and the
 	// job gets TERM back at its default just before it starts. SIGKILL, used for escalation
@@ -100,7 +102,13 @@ func buildSandboxCommand(command []string, sandbox config.SandboxConfig, opts sa
 	if err != nil {
 		return jobCommand{}, err
 	}
-	return jobCommand{Argv: append(systemdRunArgs(tools.SystemdRun, scope, sandbox), inner...), Env: env, Scope: scope}, nil
+	self, err := sandboxProgram()
+	if err != nil {
+		return jobCommand{}, fmt.Errorf("sandbox: %w", err)
+	}
+	args := systemdRunArgs(tools.SystemdRun, scope, sandbox)
+	args = append(args, self, GuardCommand, "--scope", scope, "--parent", strconv.Itoa(os.Getpid()), "--")
+	return jobCommand{Argv: append(args, inner...), Env: guardEnv(env), Scope: scope}, nil
 }
 
 // sandboxPreflight looks for the tools a sandboxed start needs, as the shim will.
@@ -116,6 +124,9 @@ func sandboxToolchain(sandbox config.SandboxConfig, tools sandboxTools) (sandbox
 	var err error
 	tools.Systemd = true
 	if tools.SystemdRun, err = resolveScopeRunner(); err != nil {
+		return sandboxTools{}, err
+	}
+	if err = requireScopeTools(); err != nil {
 		return sandboxTools{}, err
 	}
 	tools.Bwrap, err = resolveExecutable("bwrap")
@@ -138,6 +149,29 @@ func sandboxToolchain(sandbox config.SandboxConfig, tools sandboxTools) (sandbox
 		return sandboxTools{}, err
 	}
 	return tools, nil
+}
+
+// The shim uses systemctl for cleanup and the guard uses kill for signal exits.
+func requireScopeTools() error {
+	if _, err := resolveExecutable("systemctl"); err != nil {
+		return fmt.Errorf("sandbox: systemctl: %w", err)
+	}
+	if _, err := resolveGuardKill(); err != nil {
+		return fmt.Errorf("sandbox: kill: %w", err)
+	}
+	return nil
+}
+
+func resolveGuardKill() (string, error) {
+	var failures error
+	for _, dir := range filepath.SplitList(sandboxPath) {
+		path, err := resolveExecutable(filepath.Join(dir, "kill"))
+		if err == nil {
+			return path, nil
+		}
+		failures = errors.Join(failures, err)
+	}
+	return "", fmt.Errorf("no executable kill in %s: %w", sandboxPath, failures)
 }
 
 // resolveSignalEnv finds an env that supports --ignore-signal and --default-signal (GNU
@@ -370,7 +404,7 @@ func bwrapArgs(commandPath string, command []string, sandbox config.SandboxConfi
 	args = appendInputBinds(args, sandbox.Inputs)
 	args = appendHomeArgs(args, sandbox)
 	args = append(args, "--ro-bind", commandPath, commandPath, "--chdir", sandbox.Workspace)
-	args = append(args, "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "HOME", jobHome(sandbox), "--setenv", "TMPDIR", "/tmp")
+	args = append(args, "--setenv", "PATH", sandboxPath, "--setenv", "HOME", jobHome(sandbox), "--setenv", "TMPDIR", "/tmp")
 	for i := 0; i < len(busEnvNames); i++ {
 		args = append(args, "--unsetenv", busEnvNames[i])
 	}
@@ -480,7 +514,7 @@ func sandboxEnv(sandbox config.SandboxConfig, lookup func(string) (string, bool)
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
-	env := []string{"PATH=/usr/bin:/bin", "HOME=" + sandbox.Workspace, "TMPDIR=/tmp"}
+	env := []string{"PATH=" + sandboxPath, "HOME=" + sandbox.Workspace, "TMPDIR=/tmp"}
 	for i := 0; i < len(sandbox.EnvAllow); i++ {
 		if value, ok := lookup(sandbox.EnvAllow[i]); ok {
 			env = append(env, sandbox.EnvAllow[i]+"="+value)
