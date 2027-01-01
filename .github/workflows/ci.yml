@@ -20,7 +20,7 @@ env:
   # The Praetor engine this repository runs: the Git hooks install exactly this commit, and
   # tools/go/go.mod pins the same commit for the gates below. Move both together, with a
   # re-adopt (praetorctl adopt).
-  PRAETOR_REF: 97cf81dde141483d7e572281ad605b8f2e756293
+  PRAETOR_REF: 4b5584203ca553e5d34c02a3a3bac451648bc13b
 
 jobs:
   # The required check. Its tools are pinned in tools/go/go.mod, and osv-scanner in

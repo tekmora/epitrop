@@ -14,6 +14,12 @@ from typing import NamedTuple
 
 from common_tools import HookError, missing_tool_line
 
+try:
+    import ctypes
+except ModuleNotFoundError:
+    # Minimal Python lacks ctypes. Only Windows holds a child in a job object through it.
+    ctypes = None
+
 
 class ProcessResult(NamedTuple):
     """Exit status and both bounded streams of a finished child (``capture_result``)."""
@@ -53,9 +59,10 @@ def _kill_bounded(process, sig=signal.SIGTERM, grace=None):
 
     Windows has no process group to signal, and ``Popen.kill`` terminates the direct child
     alone, so a grandchild outlived its bound (#135). ``_kill_process_tree`` runs
-    ``SystemRoot\\System32\\taskkill.exe /F /T`` (never ``PATH``), always kills the direct
-    child, and raises ``HookError`` if the system tree killer is missing or fails. ``grace``
-    bounds the wait in place of ``STOP_GRACE`` and ``KILL_TREE_TIMEOUT``.
+    ``SystemRoot\\System32\\taskkill.exe /F /T`` (never ``PATH``), ends the job object the child
+    is in, always kills the direct child, and raises ``HookError`` if the system tree killer is
+    missing or fails. ``grace`` bounds the wait in place of ``STOP_GRACE`` and
+    ``KILL_TREE_TIMEOUT``.
     """
     try:
         if hasattr(os, "killpg"):
@@ -144,6 +151,52 @@ def _start(args, **options):
     )
 
 
+def _kernel32():
+    """Load kernel32 with the job calls declared, so no 64-bit handle is cut to 32 bits."""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    return kernel32
+
+
+def _join_job(process, held):
+    """Put ``process`` in a job object, which every process it starts from now on inherits.
+
+    The job, or the Windows error that left the child without one, is kept on ``process`` for
+    ``_end_job``; ``held`` closes its handle. Closing ends nothing: a daemon a finished command
+    left behind runs on.
+    """
+    if os.name != "nt" or ctypes is None:
+        if os.name == "nt":
+            process.job = OSError("this Python lacks ctypes")
+        return
+    kernel32 = _kernel32()
+    job = process.job = kernel32.CreateJobObjectW(None, None)
+    if job:
+        held.callback(kernel32.CloseHandle, job)
+    if not job or not kernel32.AssignProcessToJobObject(job, int(process._handle)):
+        process.job = ctypes.WinError(ctypes.get_last_error())
+
+
+def _end_job(process, primary=None):
+    """End all in the job of the child, orphans too; report a failure beside ``primary``."""
+    job = vars(process).get("job")
+    if job is None:
+        return
+    if not isinstance(job, OSError):
+        if _kernel32().TerminateJobObject(job, 1):
+            return
+        job = ctypes.WinError(ctypes.get_last_error())
+    failure = HookError(
+        f"job object of PID {process.pid} failed ({job}); "
+        "a process it started may still run"
+    )
+    _report_stop_failure(primary, failure)
+
+
 def _system_taskkill():
     """Return SystemRoot\\System32\\taskkill.exe, refusing an unset or unsafe SystemRoot."""
     root = os.environ.get("SystemRoot", "")
@@ -204,17 +257,26 @@ def _run_tree_killer(killer, pid, timeout, *, poll=None):
 
 
 def _kill_process_tree(process, timeout=KILL_TREE_TIMEOUT):
-    """Stop a child and descendants via SystemRoot\\System32\\taskkill.exe."""
+    """Stop a child and descendants via SystemRoot\\System32\\taskkill.exe, then end its job.
+
+    taskkill follows parent process IDs. Git Bash starts a command through a helper that exits at
+    once, so that command has no living parent and only the job still names it (#2388).
+    """
     pid = process.pid
     if not _valid_tree_pid(pid):
         raise HookError(
             f"invalid target PID {pid!r}; child process tree could not be stopped"
         )
-    try:
-        _run_tree_killer(_system_taskkill(), pid, timeout, poll=process.poll)
-    finally:
+
+    def finish(_kind, primary, _trace):
+        """Kill the child and end its job after taskkill, beside whatever error taskkill raised."""
         with contextlib.suppress(OSError):
             process.kill()
+        _end_job(process, primary)
+
+    with contextlib.ExitStack() as cleanup:
+        cleanup.push(finish)
+        _run_tree_killer(_system_taskkill(), pid, timeout, poll=process.poll)
 
 
 def _note_stop_failure(primary, failure):
@@ -309,10 +371,13 @@ def _close_pipes(process):
 def _managed_child(process, grace=None):
     """Collectors reap on success. Close pipes without Popen.__exit__'s untimed wait."""
     try:
-        yield process
-    except BaseException:
-        _stop_bounded(process, grace)
-        raise
+        with contextlib.ExitStack() as held:
+            try:
+                _join_job(process, held)
+                yield process
+            except BaseException:
+                _stop_bounded(process, grace)
+                raise
     finally:
         _close_pipes(process)
 

@@ -153,6 +153,8 @@ func checkExpiryCap(expires string, date, base time.Time, reference string) stri
 }
 
 // CategoryExpiryProblem reports why a category/entered/expires combination is invalid, or returns "".
+// The expiry cap counts from entered, so an entered date after today would move it: one day ahead is allowed, since
+// the writer's time zone can be ahead of the runner's, and a later date is refused.
 func CategoryExpiryProblem(category, entered, expires string, today time.Time) string {
 	base, reference := Day(today), "today"
 	if entered != "" {
@@ -160,6 +162,9 @@ func CategoryExpiryProblem(category, entered, expires string, today time.Time) s
 		base, err = time.Parse(DateLayout, entered)
 		if err != nil {
 			return fmt.Sprintf("entered %q must be a YYYY-MM-DD date", entered)
+		}
+		if base.After(Day(today).AddDate(0, 0, 1)) {
+			return fmt.Sprintf("entered %s lies after today, %s; the expiry cap counts from it", entered, Day(today).Format(DateLayout))
 		}
 		reference = "entered " + entered
 	}
