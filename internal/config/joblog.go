@@ -1,13 +1,15 @@
 package config
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // MaxLogBackupIndex is the highest rotated index the job shim creates or prunes.
@@ -17,12 +19,6 @@ const (
 	maxLogPathResolveSteps = 4096
 	maxLogPathLinkHops     = 40
 )
-
-type foldedLogPath struct {
-	prefix os.FileInfo
-	root   string
-	tail   []string
-}
 
 type rotatedLogVia struct {
 	walked   string
@@ -40,17 +36,18 @@ type jobLogRecord struct {
 	openInfo     os.FileInfo
 	openFold     foldedLogPath
 	entryFold    foldedLogPath
+	dirs         []foldedLogPath
 	rotBases     []foldedLogPath
 	rotVia       []rotatedLogVia
 	rotatedFiles []existingLogFile
 }
 
-// validateJobNamesAndLogPaths refuses a repeated job name, then a repeated log file.
-func validateJobNamesAndLogPaths(jobs []JobConfig) error {
+// validateJobNamesAndLogPaths checks job names and reserves records and locks before launch.
+func validateJobNamesAndLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
 	if err := validateJobNames(jobs); err != nil {
 		return err
 	}
-	return validateJobLogPaths(jobs)
+	return validateJobLogPaths(jobs, eventLog)
 }
 
 // validateJobLogPaths resolves each job's log_path through symlinks in order,
@@ -58,8 +55,8 @@ func validateJobNamesAndLogPaths(jobs []JobConfig) error {
 // open does (on Windows .. is already gone after normalization). A symlink
 // whose target does not exist yet is followed to its target, because the shim's
 // O_CREATE open creates that target; at most 40 links are followed, the Linux
-// limit for one path, and from the first component that cannot resolve the rest
-// joins on lexically. Two paths name one file when (A) os.Stat succeeds on both
+// limit for one path. A missing component is kept so a later .. can return
+// to an existing directory. Two paths name one file when (A) os.Stat succeeds on both
 // and os.SameFile reports one file (hard links, and existing case aliases on a
 // case-folding volume), or (B) walking up from filepath.Dir reaches deepest
 // existing prefixes that satisfy os.SameFile (or, when neither path has an
@@ -74,10 +71,15 @@ func validateJobNamesAndLogPaths(jobs []JobConfig) error {
 // entry, or walked via paths matches any job's entry under (B), or when its
 // existing open target matches an existing entry.1 to entry.101 of any job
 // under (A).
-func validateJobLogPaths(jobs []JobConfig) error {
+func validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
+	return newLogFoldTable(statExisting).validateJobLogPaths(jobs, eventLog)
+}
+
+func (folds *logFoldTable) validateJobLogPaths(jobs []JobConfig, eventLog EventLogConfig) error {
+	states, stateErr := folds.buildJobStateRecords(jobs, eventLog)
 	records := make([]jobLogRecord, 0, len(jobs))
 	for i := 0; i < len(jobs); i++ {
-		rec, err := buildJobLogRecord(jobs[i].LogPath)
+		rec, err := folds.buildJobLogRecord(jobs[i].LogPath, len(states) != 0)
 		if err != nil {
 			return fmt.Errorf("config: jobs/%d/log_path: %w", i, err)
 		}
@@ -86,18 +88,41 @@ func validateJobLogPaths(jobs []JobConfig) error {
 		}
 		records = append(records, rec)
 	}
+	for _, state := range states {
+		if j, ok := conflictingJobLog(state.record, records); ok {
+			return fmt.Errorf("config: jobs/%d/log_path: job %q log %q or its rotations conflict with job %q %s %q", j, jobs[j].Name, jobs[j].LogPath, state.name, state.kind, state.path)
+		}
+	}
+	// Log errors and conflicts with earlier state files take precedence.
+	if stateErr != nil {
+		return stateErr
+	}
+	if len(states) != 0 {
+		if err := validateReservedLogNames(jobs, records, states[0].record.entryFold.dir); err != nil {
+			return err
+		}
+	}
 	return validateJobLogRotatedNames(jobs, records)
 }
 
-func buildJobLogRecord(path string) (jobLogRecord, error) {
-	open, entry, via, err := jobLogKeys(path)
+func (folds *logFoldTable) buildJobLogRecord(path string, collectDirs bool) (jobLogRecord, error) {
+	open, entry, via, err := folds.jobLogKeys(path)
 	if err != nil {
 		return jobLogRecord{}, err
 	}
-	openFold := foldLogPath(open)
+	rec := folds.logRecord(open, entry, via)
+	rec.rotBases = folds.foldRotatedCandidates(open, entry)
+	if collectDirs {
+		rec.dirs, err = folds.jobLogDirs(path, via)
+	}
+	return rec, err
+}
+
+func (folds *logFoldTable) logRecord(open, entry string, via []string) jobLogRecord {
+	openFold := folds.foldLogPath(open)
 	entryFold := openFold
 	if entry != open {
-		entryFold = foldLogPath(entry)
+		entryFold = folds.foldLogPath(entry)
 	}
 	return jobLogRecord{
 		open:      open,
@@ -105,32 +130,33 @@ func buildJobLogRecord(path string) (jobLogRecord, error) {
 		openInfo:  statExisting(open),
 		openFold:  openFold,
 		entryFold: entryFold,
-		rotBases:  foldRotatedCandidates(open, entry),
-		rotVia:    foldRotatedVia(via),
-	}, nil
+		rotVia:    folds.foldRotatedVia(via),
+	}
 }
 
-func foldRotatedCandidates(open, entry string) []foldedLogPath {
-	var out []foldedLogPath
-	if base, ok := rotatedLogBase(open); ok {
-		out = append(out, foldLogPath(base))
+// A link before .. can send the open outside the cleaned directory.
+func (folds *logFoldTable) jobLogDirs(path string, via []string) ([]foldedLogPath, error) {
+	dir, err := unresolvedAbs(filepath.Dir(path))
+	if err != nil {
+		return nil, err
 	}
-	if entry != open {
-		if base, ok := rotatedLogBase(entry); ok {
-			out = append(out, foldLogPath(base))
+	mkdir := walkAbsoluteLogPath(dir, folds.step)
+	if err := mkdir.limitError(); err != nil {
+		return nil, err
+	}
+	openDirs := via[:max(0, len(via)-1)]
+	seen := make(map[string]bool)
+	var dirs []foldedLogPath
+	for _, walk := range [...][]string{openDirs, mkdir.walked} {
+		for _, name := range walk {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			dirs = append(dirs, folds.foldLogPath(name))
 		}
 	}
-	return out
-}
-
-func foldRotatedVia(via []string) []rotatedLogVia {
-	var out []rotatedLogVia
-	for i := 0; i < len(via); i++ {
-		if base, ok := rotatedLogBase(via[i]); ok {
-			out = append(out, rotatedLogVia{walked: via[i], baseFold: foldLogPath(base)})
-		}
-	}
-	return out
+	return dirs, nil
 }
 
 func duplicateJobLogOpen(rec jobLogRecord, earlier []jobLogRecord) (int, bool) {
@@ -252,70 +278,21 @@ func sameExistingFile(first, second os.FileInfo) bool {
 	return first != nil && second != nil && os.SameFile(first, second)
 }
 
-// foldLogPath walks up from filepath.Dir(key) to the deepest existing prefix,
-// or to the volume root when no ancestor exists, and records the remaining
-// missing-directory and base-name components for (B).
-func foldLogPath(key string) foldedLogPath {
-	cur := filepath.Clean(key)
-	if filepath.Dir(cur) == cur {
-		return foldedLogPath{prefix: statExisting(cur), root: cur}
-	}
-	bound := len(splitLogPathComponents(cur[len(filepath.VolumeName(cur)):]))
-	rev := make([]string, 0, bound)
-	for step := 0; step < bound; step++ {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		rev = append(rev, filepath.Base(cur))
-		cur = parent
-		if info := statExisting(cur); info != nil {
-			slices.Reverse(rev)
-			return foldedLogPath{prefix: info, tail: rev}
-		}
-	}
-	slices.Reverse(rev)
-	return foldedLogPath{root: cur, tail: rev}
-}
-
-// sameFoldedLogPrefix compares existing ancestor directories under os.SameFile,
-// or volume roots under strings.EqualFold when neither path has an existing ancestor.
-func sameFoldedLogPrefix(first, second foldedLogPath) bool {
-	if first.prefix == nil && second.prefix == nil {
-		return strings.EqualFold(first.root, second.root)
-	}
-	return sameExistingFile(first.prefix, second.prefix)
-}
-
-// sameFoldedLogPath checks rule (B): matching existing prefixes (or volume
-// roots under strings.EqualFold when no ancestor exists) and case-equal tail
-// components.
-func sameFoldedLogPath(first, second foldedLogPath) bool {
-	if !sameFoldedLogPrefix(first, second) || len(first.tail) != len(second.tail) {
-		return false
-	}
-	for i := 0; i < len(first.tail); i++ {
-		if !strings.EqualFold(first.tail[i], second.tail[i]) {
-			return false
-		}
-	}
-	return true
-}
-
 // jobLogKeys returns open, the file the shim's open writes, entry, the
 // directory entry its rotation renames, so a log_path that is itself a symlink
 // keeps its own name as entry, and via, the paths the open walk steps through.
 // A base of "", "." or ".." needs no special case, because the join cleans it
 // to the key the open resolves.
-func jobLogKeys(path string) (string, string, []string, error) {
+func (folds *logFoldTable) jobLogKeys(path string) (string, string, []string, error) {
 	abs, err := unresolvedAbs(path)
 	if err != nil {
 		return "", "", nil, err
 	}
-	open, via := walkLogPath(abs)
 	dir, base := filepath.Split(abs)
-	entry := filepath.Join(resolveExistingAncestor(dir), base)
-	return open, entry, via, nil
+	parent := walkAbsoluteLogPath(dir, folds.step)
+	entry := filepath.Join(parent.key, base)
+	open := parent.walk(splitLogPathComponents(base), folds.step)
+	return open.key, entry, open.walked, open.limitError()
 }
 
 // rotatedLogBase strips a canonical decimal suffix in 1..MaxLogBackupIndex.
@@ -332,11 +309,10 @@ func rotatedLogBase(key string) (string, bool) {
 	return key[:dot], true
 }
 
-// unresolvedAbs on Unix returns path unchanged when absolute and otherwise
-// prepends the working directory without cleaning .., because the open follows
-// a symlink before a later ..; on Windows it returns filepath.Abs, because
-// Windows normalizes the path (drive-relative forms, .. lexically) before the
-// open.
+// On Unix a relative open starts in the working directory. Resolve that
+// directory separately so links in PWD cost no hops and an inaccessible
+// ancestor cannot force the walk into lexical mode. Preserve .. in the path
+// for the walk. Windows normalizes the whole path before opening it.
 func unresolvedAbs(path string) (string, error) {
 	if runtime.GOOS == "windows" {
 		abs, err := filepath.Abs(path)
@@ -352,7 +328,11 @@ func unresolvedAbs(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("config: abs %s: %w", path, err)
 	}
-	return wd + string(filepath.Separator) + path, nil
+	resolved, err := filepath.EvalSymlinks(wd)
+	if err != nil {
+		return "", fmt.Errorf("config: cannot resolve working directory %q for %q: %w", wd, path, err)
+	}
+	return resolved + string(filepath.Separator) + path, nil
 }
 
 // protectedPathForms returns the resolved forms of path that the sandbox guard
@@ -382,65 +362,116 @@ func protectedPathForms(path string) ([]string, error) {
 // the shim's O_CREATE open creates that target; at most 40 such symlinks are
 // followed, the Linux limit for one path. Every link of the walk counts toward
 // the 40-link cap, existing or dangling, as the Linux open counts them. From
-// the first component that still cannot resolve (missing, permission denied,
-// not a directory, unreadable symlink, or past the 40-symlink cap) the rest
-// joins on lexically; a symlink created after load is not seen.
+// the first error other than a missing component, or past the link or step
+// limit, the rest joins on lexically. Links created after load are not seen.
 func resolveExistingAncestor(abs string) string {
 	key, _ := walkLogPath(abs)
 	return key
 }
 
 // walkLogPath resolves abs component by component and records every symlink,
-// existing entry, and missing trailing path the walk steps through.
+// existing entry, and missing component the walk steps through.
 func walkLogPath(abs string) (string, []string) {
-	vol := filepath.VolumeName(abs)
-	resolved := vol + string(filepath.Separator)
-	pending := splitLogPathComponents(abs[len(vol):])
-	walked := make([]string, 0, len(pending))
-	hops := 0
-	for step := 0; step < maxLogPathResolveSteps && len(pending) > 0; step++ {
-		candidate := filepath.Join(resolved, pending[0])
-		if target, ok := readLogPathSymlink(candidate); ok {
-			if hops >= maxLogPathLinkHops {
-				break
-			}
-			hops++
-			walked = append(walked, candidate)
-			resolved, pending = spliceLogPathTarget(resolved, target, pending[1:])
-			continue
+	w := walkAbsoluteLogPath(abs, resolveLogPathStep)
+	return w.key, w.walked
+}
+
+type logPathStep struct {
+	target, next string
+	err          error
+}
+
+func resolveLogPathStep(candidate string) logPathStep {
+	info, err := os.Lstat(candidate)
+	if err != nil {
+		return logPathStep{err: err}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		if target, err := os.Readlink(candidate); err == nil && target != "" {
+			return logPathStep{target: target}
 		}
-		next, err := filepath.EvalSymlinks(candidate)
-		if err != nil {
+	} else if runtime.GOOS != "windows" {
+		// The walk resolves each parent, including components spliced from links.
+		return logPathStep{next: candidate}
+	}
+	// Preserve Windows case and long names, and retry unreadable or empty links.
+	next, err := filepath.EvalSymlinks(candidate)
+	return logPathStep{next: next, err: err}
+}
+
+type logWalk struct {
+	key                string
+	walked             []string
+	steps, hops        int
+	lexical, overLimit bool
+	tooLong            bool
+}
+
+func (w logWalk) limitError() error {
+	if w.tooLong {
+		return errors.New("path is too long to resolve")
+	}
+	if w.overLimit {
+		return fmt.Errorf("path takes more than %d steps to resolve", maxLogPathResolveSteps)
+	}
+	return nil
+}
+
+func walkAbsoluteLogPath(abs string, resolve func(string) logPathStep) logWalk {
+	vol := filepath.VolumeName(abs)
+	pending := splitLogPathComponents(abs[len(vol):])
+	w := logWalk{key: vol + string(filepath.Separator), walked: make([]string, 0, len(pending))}
+	return w.walk(pending, resolve)
+}
+
+// A file continues its directory's walk, including any earlier switch to
+// lexical joining. Protected paths keep the lexical tail even at the step cap.
+func (w logWalk) walk(pending []string, resolve func(string) logPathStep) logWalk {
+	for ; w.steps < maxLogPathResolveSteps && len(pending) > 0; w.steps++ {
+		if w.lexical {
 			break
 		}
-		resolved = next
-		walked = append(walked, next)
-		pending = pending[1:]
+		candidate := filepath.Join(w.key, pending[0])
+		pending = w.advance(candidate, resolve(candidate), pending)
 	}
-	key := filepath.Clean(resolved)
+	if !w.lexical && len(pending) > 0 {
+		w.overLimit = true
+	}
+	w.key = filepath.Clean(w.key)
 	for i := 0; i < len(pending); i++ {
-		key = filepath.Join(key, pending[i])
-		walked = append(walked, key)
+		w.key = filepath.Join(w.key, pending[i])
+		w.walked = append(w.walked, w.key)
 	}
-	return key, walked
+	return w
+}
+
+func (w *logWalk) advance(candidate string, step logPathStep, pending []string) []string {
+	switch {
+	case step.target != "" && w.hops >= maxLogPathLinkHops:
+		w.lexical = true
+		return pending
+	case step.target != "":
+		w.hops++
+		w.walked = append(w.walked, candidate)
+		w.key, pending = spliceLogPathTarget(w.key, step.target, pending[1:])
+		return pending
+	case errors.Is(step.err, fs.ErrNotExist):
+		w.key = candidate
+	case step.err != nil:
+		// A shorter relative open can still follow links in the lexical tail.
+		w.tooLong = errors.Is(step.err, syscall.ENAMETOOLONG)
+		w.lexical = true
+		return pending
+	default:
+		w.key = step.next
+	}
+	w.walked = append(w.walked, w.key)
+	return pending[1:]
 }
 
 // splitLogPathComponents splits path on forward slashes and the host path separator.
 func splitLogPathComponents(path string) []string {
 	return strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == filepath.Separator })
-}
-
-// readLogPathSymlink returns path's link target when path is a symbolic link.
-func readLogPathSymlink(path string) (string, bool) {
-	info, err := os.Lstat(path)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return "", false
-	}
-	target, err := os.Readlink(path)
-	if err != nil || target == "" {
-		return "", false
-	}
-	return target, true
 }
 
 // spliceLogPathTarget prepends target's components before rest, restarting at

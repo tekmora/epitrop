@@ -52,13 +52,39 @@ func (s *Supervisor) shimCmdFor(ctx context.Context, job config.JobConfig, unles
 	return cmd
 }
 
-const maxStopTargetPolls = int((shimReplayTimeout + 2*time.Second) / startPollInterval)
+// Scope cleanup holds the job lock. The last systemctl call can spend its
+// WaitDelay closing pipes after the cleanup context expires.
+const (
+	scopeCleanupTimeout   = 4 * time.Second
+	scopeCommandWaitDelay = 250 * time.Millisecond
+	scopeCleanupPolls     = int((scopeCleanupTimeout + scopeCommandWaitDelay + startPollInterval - 1) / startPollInterval)
+	maxStopTargetPolls    = int((shimReplayTimeout+2*time.Second)/startPollInterval) + scopeCleanupPolls
+)
+
+const barePostKillPolls = maxStatusPolls + scopeCleanupPolls
+
+// A stop can hold the job lock through scope cleanup and the event-log lock wait.
+func shimLockPolls(seconds int) int {
+	wait := time.Duration(seconds) * time.Second
+	if seconds == 0 {
+		wait = eventlog.DefaultLockTimeout
+	}
+	return maxStatusPolls + scopeCleanupPolls + int(wait/startPollInterval)
+}
+
+// Keep the existing lock margin for synchronous hosts removal and file
+// closes. The shim drains output and appends the exit before proxy shutdown.
+func scopedPostKillPolls(job config.JobConfig) int {
+	tail := shimDrainTimeout(job.Stop.GraceSeconds) + shimExitAppendTimeout + proxyStopTimeout
+	return maxStatusPolls + scopeCleanupPolls + int((tail+startPollInterval-1)/startPollInterval)
+}
 
 // waitStopTarget retries the lock while a starting shim publishes its record.
 func (s *Supervisor) waitStopTarget(ctx context.Context, job config.JobConfig) (*heldLock, jobSignalTarget, error) {
 	last := errors.New("job lock is held without a record")
 	refused := 0
-	for i := 0; i < maxStopTargetPolls; i++ {
+	limit := maxStopTargetPolls
+	for i := 0; i < limit; i++ {
 		lock, err := holdLock(s.lockPath(job.Name))
 		if err == nil {
 			return lock, jobSignalTarget{}, nil
@@ -75,7 +101,9 @@ func (s *Supervisor) waitStopTarget(ctx context.Context, job config.JobConfig) (
 		} else if errors.Is(err, errSignalRefused) {
 			last = err
 			refused = stopTargetRefusals(target, refused)
-			if refused >= maxStatusPolls {
+			refusalLimit := stopRefusalLimit(target, job)
+			limit = max(limit, refusalLimit)
+			if refused >= refusalLimit {
 				return nil, jobSignalTarget{}, last
 			}
 		} else {
@@ -95,6 +123,14 @@ func stopTargetIfContextActive(ctx context.Context, target jobSignalTarget, last
 	return nil, target, nil
 }
 
+// Even a live shim can have a dead target while it clears the scope.
+func stopRefusalLimit(target jobSignalTarget, job config.JobConfig) int {
+	if target.Scope != "" {
+		return scopedPostKillPolls(job)
+	}
+	return maxStatusPolls
+}
+
 func stopTargetRefusals(target jobSignalTarget, refused int) int {
 	if recordShimStale(target) {
 		return 0
@@ -106,34 +142,44 @@ func (s *Supervisor) isRunning(job config.JobConfig) (bool, error) {
 	return lockHeld(s.lockPath(job.Name))
 }
 
-func (s *Supervisor) waitStopped(ctx context.Context, job config.JobConfig) bool {
-	grace := job.Stop.GraceSeconds
-	if grace < 0 {
-		grace = 0
+// A successful check must release the lock before the shim can take it.
+func lockBusy(lock *heldLock, err error) (bool, error) {
+	if errors.Is(err, errLockBusy) {
+		return true, nil
 	}
-	limit := grace*100 + 1
-	for i := 0; i < limit; i++ {
-		running, err := s.isRunning(job)
-		if err == nil && !running {
-			return true
-		}
-		if grace <= 0 {
-			return false
-		}
-		if !sleepContext(ctx, 10*time.Millisecond) {
-			return false
-		}
+	if err != nil {
+		return false, err
 	}
-	return false
+	return false, lock.Close()
 }
 
-func (s *Supervisor) waitUnlocked(ctx context.Context, job config.JobConfig, limit int) bool {
-	for i := 0; i < limit; i++ {
+var stopPollPause = sleepContext
+
+func (s *Supervisor) waitStopped(ctx context.Context, job config.JobConfig, target jobSignalTarget) bool {
+	grace := max(job.Stop.GraceSeconds, 0)
+	return s.waitForTarget(ctx, job, target, grace*100+1)
+}
+
+func (s *Supervisor) waitUnlocked(ctx context.Context, job config.JobConfig, target jobSignalTarget) bool {
+	limit := barePostKillPolls
+	if target.Scope != "" {
+		limit = scopedPostKillPolls(job)
+	}
+	return s.waitForTarget(ctx, job, target, limit)
+}
+
+// A successor can hold the same lock. Only a readable replacement record
+// ends the wait early. With zero grace, check once without sleeping.
+func (s *Supervisor) waitForTarget(ctx context.Context, job config.JobConfig, target jobSignalTarget, limit int) bool {
+	for i := 0; i <= limit; i++ {
 		running, err := s.isRunning(job)
-		if err == nil && !running {
+		if (err == nil && !running) || target.replaced() {
 			return true
 		}
-		if !sleepContext(ctx, 10*time.Millisecond) {
+		if limit == 1 || i == limit {
+			break
+		}
+		if !stopPollPause(ctx, startPollInterval) || ctx.Err() != nil {
 			return false
 		}
 	}

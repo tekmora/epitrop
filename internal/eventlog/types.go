@@ -18,7 +18,9 @@ const (
 	CheckpointCommand = "epitrop event-log checkpoint"
 	MaxRecordBytes    = 64 * 1024
 
-	defaultLockTimeout = 5 * time.Second
+	// DefaultLockTimeout applies when Limits.LockTimeout is zero.
+	DefaultLockTimeout = 5 * time.Second
+	defaultLockTimeout = DefaultLockTimeout
 	defaultReplayCap   = 100000
 	zeroHash           = "0000000000000000000000000000000000000000000000000000000000000000"
 )
@@ -101,6 +103,8 @@ type Job struct {
 	ShimPID  int    `json:"shim_pid,omitempty"`
 	Since    string `json:"since,omitempty"`
 	Restarts int    `json:"restarts"`
+	// StartRecordedAt is the time of job.started for this shim, unchanged by adoption.
+	StartRecordedAt string `json:"start_recorded_at,omitempty"`
 	// RestartTimes are record times (RFC 3339, the record's own `time`) of the newest restarts,
 	// oldest first, at most config.MaxJobRestarts kept (the cap can never exceed that, so older
 	// ones never decide).

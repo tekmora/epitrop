@@ -58,7 +58,7 @@ func newScopeName() (string, error) {
 // would run without its memory, CPU and task limits. While it is still systemd-run the shim
 // waits, up to scopeConfirmPolls. It also waits while the process still shows the shim's
 // own program: right after the start the kernel may name the parent's program for a moment
-// before the new one (#228).
+// before the new one (#228). The guard uses that same image but has its own argv.
 func confirmJobScope(pid int, scope string, runner string) error {
 	if scope == "" {
 		return nil
@@ -71,6 +71,7 @@ func confirmJobScope(pid int, scope string, runner string) error {
 			return fmt.Errorf("sandbox: scope %s: %w", scope, err)
 		}
 		image := processImage(pid)
+		guard := runningGuard(pid, image, starter)
 		if cgroup, err = processCgroup(pid); err != nil {
 			return fmt.Errorf("sandbox: scope %s: %w", scope, err)
 		}
@@ -80,7 +81,7 @@ func confirmJobScope(pid int, scope string, runner string) error {
 		if gone {
 			return fmt.Errorf("sandbox: job exited in cgroup %s before it entered scope %s", cgroup, scope)
 		}
-		if thirdProgram(image, runner, starter) {
+		if thirdProgram(image, runner, starter) || guard {
 			return fmt.Errorf("sandbox: job runs as %s in cgroup %s, outside scope %s", image, cgroup, scope)
 		}
 		scopeConfirmSleep(scopeConfirmInterval)
@@ -102,6 +103,21 @@ func ownImage() string {
 // shim and the runner. An unreadable image is none.
 func thirdProgram(image string, runner string, starter string) bool {
 	return image != "" && image != runner && image != starter
+}
+
+// A stale image after fork has the shim or runner arguments. Only the guard
+// has this subcommand in argv[1]. Read it before the cgroup to avoid racing
+// the move into the scope.
+func runningGuard(pid int, image, starter string) bool {
+	if image == "" || image != starter {
+		return false
+	}
+	body, err := procCmdlineReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err != nil {
+		return false
+	}
+	args := strings.SplitN(string(body), "\x00", 3)
+	return len(args) >= 2 && args[1] == GuardCommand
 }
 
 // cgroupInScope reports whether a cgroup path ends in the scope unit. The kernel appends

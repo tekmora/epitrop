@@ -3,7 +3,6 @@ package supervisor
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"time"
 
 	"github.com/tekmora/epitrop/internal/config"
@@ -135,14 +134,10 @@ func sleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (s *Supervisor) jobsDir() string {
-	return filepath.Join(s.cfg.EventLog.Dir, "jobs")
-}
-
 func (s *Supervisor) lockPath(name string) string {
-	return filepath.Join(s.jobsDir(), name+".lock")
+	return s.cfg.EventLog.JobLockPath(name)
 }
 
 func (s *Supervisor) recordPath(name string) string {
-	return filepath.Join(s.jobsDir(), name+".json")
+	return s.cfg.EventLog.JobRecordPath(name)
 }

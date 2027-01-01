@@ -1,8 +1,7 @@
 // Command epitrop-server serves the run record over the Model Context Protocol, on stdio
 // or over HTTP on a loopback address. It serves the read-only tools, and with
 // server.allow_mutations the tools that start and stop jobs and record unit status; see
-// internal/mcp. Like epitropctl it answers to the job shim and the egress relay, which the
-// supervisor runs as this executable.
+// internal/mcp. Like epitropctl it answers to the job shim, scope guard and egress relay.
 package main
 
 import (
@@ -66,8 +65,7 @@ func main() {
 	}
 }
 
-// helper runs the job shim or the egress relay when args name one, and reports whether
-// they did. The supervisor starts both as this executable.
+// helper dispatches the private commands that re-execute this binary.
 func helper(args []string) (int, bool) {
 	if len(args) == 0 {
 		return 0, false
@@ -75,6 +73,8 @@ func helper(args []string) (int, bool) {
 	switch args[0] {
 	case jobShimCommand:
 		return supervisor.RunShim(args), true
+	case supervisor.GuardCommand:
+		return supervisor.RunJobGuard(args[1:]), true
 	case egressproxy.RelayCommand:
 		return egressproxy.RunRelay(args, os.Stderr), true
 	}

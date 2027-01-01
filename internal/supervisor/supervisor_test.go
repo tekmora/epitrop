@@ -580,8 +580,8 @@ func TestSupervisorLockHeldReportsErrorsAndHeldState(t *testing.T) {
 		t.Fatal("lockHeld(free) = true, want false")
 	}
 	sup.cfg.EventLog.Dir = filePath
-	if _, err = lockHeld(sup.lockPath("bad")); err == nil || !strings.Contains(err.Error(), "mkdir lock dir") {
-		t.Fatalf("lockHeld(error path) = %v, want mkdir lock dir", err)
+	if _, err = lockHeld(sup.lockPath("bad")); err == nil || !strings.Contains(err.Error(), "open lock") {
+		t.Fatalf("lockHeld(error path) = %v, want open lock", err)
 	}
 }
 
@@ -589,7 +589,7 @@ func TestWaitStoppedBoundaries(t *testing.T) {
 	sup := &Supervisor{cfg: config.Config{EventLog: config.EventLogConfig{Dir: t.TempDir()}}}
 	job := testJob("free", []string{"/bin/true"})
 	job.Stop.GraceSeconds = -1
-	if !sup.waitStopped(testContext(t), job) {
+	if !sup.waitStopped(testContext(t), job, jobSignalTarget{}) {
 		t.Fatal("waitStopped(free negative grace) = false, want true")
 	}
 	lock, err := holdLock(sup.lockPath("held"))
@@ -603,10 +603,10 @@ func TestWaitStoppedBoundaries(t *testing.T) {
 	}()
 	job.Name = "held"
 	job.Stop.GraceSeconds = 0
-	if sup.waitStopped(testContext(t), job) {
+	if sup.waitStopped(testContext(t), job, jobSignalTarget{}) {
 		t.Fatal("waitStopped(held grace zero) = true, want false")
 	}
-	if sup.waitStopped(canceledContext(t), job) {
+	if sup.waitStopped(canceledContext(t), job, jobSignalTarget{}) {
 		t.Fatal("waitStopped(canceled) = true, want false")
 	}
 }
@@ -625,7 +625,7 @@ func TestWaitStoppedZeroGraceReturnsWithoutSleep(t *testing.T) {
 	}()
 	job.Stop.GraceSeconds = 0
 	started := time.Now()
-	if sup.waitStopped(testContext(t), job) {
+	if sup.waitStopped(testContext(t), job, jobSignalTarget{}) {
 		t.Fatal("waitStopped(held zero grace) = true, want false")
 	}
 	if elapsed := time.Since(started); elapsed >= 8*time.Millisecond {
@@ -718,7 +718,7 @@ func TestRunShimRejectsLockLogStartAndRecordErrors(t *testing.T) {
 		{name: "lock", cfg: withShimLock(cfg, filepath.Join(fileParent, "daemon.lock")), want: "mkdir lock dir"},
 		{name: "log", cfg: withShimLog(cfg, filepath.Join(fileParent, "daemon.log")), want: "mkdir log dir"},
 		{name: "start", cfg: withShimCommand(cfg, []string{filepath.Join(t.TempDir(), "missing-command")}), want: "start"},
-		{name: "record", cfg: withShimRecord(cfg, filepath.Join(fileParent, "daemon.json")), want: "mkdir state dir"},
+		{name: "record", cfg: withShimRecord(cfg, filepath.Join(fileParent, "daemon.json")), want: "read previous job record"},
 	}
 	for i := 0; i < len(cases); i++ {
 		t.Run(cases[i].name, func(t *testing.T) {
@@ -736,14 +736,14 @@ func TestRunShimRejectsLockLogStartAndRecordErrors(t *testing.T) {
 func TestShimEventAppendAndCleanupErrors(t *testing.T) {
 	cfg := validShimConfig(t, "daemon")
 	writer := appendFailingWriter(t)
-	if err := appendStarted(writer, cfg, 1234, time.Now().UTC().Format(time.RFC3339Nano)); err == nil {
+	if err := appendStarted(writer, cfg, 1234, time.Now().UTC().Format(time.RFC3339Nano), ""); err == nil {
 		t.Fatal("appendStarted(failing writer) = nil, want append error")
 	}
 	cmd := exec.CommandContext(testContext(t), "true")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("Start(true) = %v, want nil", err)
 	}
-	err := waitAndRecordExit(testContext(t), writer, cfg, cmd, nil)
+	err := waitAndRecordExit(writer, cfg, newJobProcess(cmd, ""), nil)
 	if err == nil {
 		t.Fatal("waitAndRecordExit(failing writer) = nil, want append error")
 	}
@@ -2120,6 +2120,7 @@ func processExists(pid int) bool {
 }
 
 func processParent(pid int) (int, error) {
+	// #nosec G703 -- the path is /proc plus a numeric pid
 	body, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
 	if err != nil {
 		return 0, err

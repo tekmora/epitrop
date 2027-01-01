@@ -172,7 +172,7 @@ func deliverNtfy(ctx context.Context, client *Client, state *State, routeName st
 	}
 	req.Header.Set("Priority", strconv.Itoa(priority))
 
-	status, _, _, err := client.DoRequest(ctx, req, 30*time.Second, maxSourceResponseBytes)
+	status, _, _, err := client.do(ctx, client.ntfyHTTPClient, req, 30*time.Second, maxSourceResponseBytes)
 	if err != nil {
 		return false, fmt.Errorf("ntfy post to %s: %w", sink.Topic, err)
 	}

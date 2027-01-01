@@ -8,6 +8,9 @@ import (
 	"github.com/tekmora/epitrop/internal/config"
 )
 
+// GuardCommand selects the scope guard before the CLI starts telemetry.
+const GuardCommand = "__job-guard"
+
 type sandboxPaths struct {
 	EventLogDir string
 	SigningKey  string

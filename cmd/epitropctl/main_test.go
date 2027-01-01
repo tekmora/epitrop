@@ -70,15 +70,29 @@ func TestRelayCommandIsDispatched(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the relay runs inside the sandbox, which is Linux only")
 	}
+	bin := buildCLI(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	socket := filepath.Join(t.TempDir(), "none.sock")
-	output, err := exec.CommandContext(ctx, "go", "run", ".", "__egress-relay", "--socket", socket, "--listen", "127.0.0.1:0", "--", "/usr/bin/printf", "relayed").CombinedOutput() // #nosec G204 -- fixed go run uses a socket path under t.TempDir
+	output, err := newCLICommand(ctx, bin, "__egress-relay", "--socket", socket, "--listen", "127.0.0.1:0", "--", "/usr/bin/printf", "relayed").CombinedOutput()
 	if err != nil {
 		t.Fatalf("epitropctl __egress-relay: %v\n%s", err, output)
 	}
 	if want := []byte("relayed"); !bytes.Equal(output, want) {
 		t.Fatalf("epitropctl __egress-relay = %q, want the command's output %q", output, want)
+	}
+}
+
+func TestGuardCommandIsDispatched(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the guard needs Linux parent-death signals")
+	}
+	bin := buildCLI(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	output, err := newCLICommand(ctx, bin, "__job-guard", "--scope", "other.scope", "--parent", "2", "--", "/usr/bin/true").CombinedOutput()
+	if err == nil || !bytes.Contains(output, []byte("invalid job scope")) || bytes.Contains(output, []byte("Usage:")) {
+		t.Fatalf("guard = %q, %v, want invalid scope refusal", output, err)
 	}
 }

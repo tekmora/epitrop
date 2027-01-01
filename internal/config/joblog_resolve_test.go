@@ -17,11 +17,7 @@ type unresolvedAbsCase struct {
 }
 
 func TestUnresolvedAbs(t *testing.T) {
-	wd, wdErr := os.Getwd()
-	if wdErr != nil {
-		t.Fatalf("Getwd() = %v, want nil", wdErr)
-	}
-	cases := unresolvedAbsCases(wd)
+	cases := unresolvedAbsCases(t)
 	for i := 0; i < len(cases); i++ {
 		tc := cases[i]
 		t.Run(tc.name, func(t *testing.T) {
@@ -33,8 +29,13 @@ func TestUnresolvedAbs(t *testing.T) {
 	}
 }
 
-func unresolvedAbsCases(wd string) []unresolvedAbsCase {
+func unresolvedAbsCases(t *testing.T) []unresolvedAbsCase {
+	t.Helper()
 	if runtime.GOOS == "windows" {
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("Getwd() = %v, want nil", err)
+		}
 		absWithDotDot := strings.Join([]string{wd, "..", "a.log"}, "\\")
 		return []unresolvedAbsCase{
 			{"absolute_cleaned_on_windows", absWithDotDot, filepath.Join(filepath.Dir(wd), "a.log")},
@@ -42,11 +43,12 @@ func unresolvedAbsCases(wd string) []unresolvedAbsCase {
 			{"drive_root_relative_on_windows", "\\a.log", filepath.VolumeName(wd) + "\\a.log"},
 		}
 	}
-	sep := string(filepath.Separator)
-	absWithDotDot := strings.Join([]string{wd, "..", "a.log"}, sep)
+	_, realDir, alias := newJobLogAliasDirs(t)
+	chdirJobLogAlias(t, alias)
+	absWithDotDot := alias + "/../a.log"
 	return []unresolvedAbsCase{
 		{"absolute_preserves_dot_dot", absWithDotDot, absWithDotDot},
-		{"relative_prepends_getwd_uncleaned", "x/../a.log", wd + sep + "x/../a.log"},
+		{"relative_preserves_dot_dot", "x/../a.log", realDir + "/x/../a.log"},
 	}
 }
 
@@ -271,6 +273,25 @@ func newExistingLinkChain(t *testing.T, linkCount int) string {
 	return root
 }
 
+func TestWalkLogPathBoundsAfterMissingDirectory(t *testing.T) {
+	root := newExistingLinkChain(t, maxLogPathLinkHops+1)
+	prefix := root + "/missing/../"
+	last := filepath.Join(root, fmt.Sprintf("l%d", maxLogPathLinkHops+1))
+	assertWalkLogPathTail(t, prefix+"l1", last, []string{last})
+	// Leave exactly one step for the last link, then consume that step too.
+	padding := strings.Repeat("./", maxLogPathResolveSteps-len(splitLogPathComponents(prefix))-1)
+	target := filepath.Join(root, "real.log")
+	assertWalkLogPathTail(t, prefix+padding+filepath.Base(last), target, []string{last, target})
+	assertWalkLogPathTail(t, prefix+padding+"./"+filepath.Base(last), last, []string{last})
+}
+
+func TestWalkLogPathStopsAtNonDirectory(t *testing.T) {
+	file, link := newLinkedJobLogFile(t)
+	// After ENOTDIR the rest is joined lexically, even when .. reaches a link.
+	in := file + "/child/../../../" + filepath.Base(link)
+	assertWalkLogPathTail(t, in, link, []string{link})
+}
+
 func TestWalkLogPathRecordsWalkedEntries(t *testing.T) {
 	t.Run("chained_links_and_missing_target", func(t *testing.T) {
 		root := newResolvedTempDir(t)
@@ -306,5 +327,89 @@ func assertWalkLogPathTail(t *testing.T, in, wantKey string, wantTail []string) 
 	}
 	if len(gotWalked) < len(wantTail) || !slices.Equal(gotWalked[len(gotWalked)-len(wantTail):], wantTail) {
 		t.Fatalf("walkLogPath(%q) walked = %q, want tail %q", in, gotWalked, wantTail)
+	}
+}
+
+func TestLogPathSplitWalk(t *testing.T) {
+	root := newResolvedTempDir(t)
+	var prefix []string
+	for dir, n := root, len(root); n > 0 && dir != "/"; n-- {
+		prefix = append(prefix, dir)
+		dir = filepath.Dir(dir)
+	}
+	slices.Reverse(prefix)
+	file, link := root+"/file", root+"/link"
+	mustWriteAliasLogFile(t, file)
+	mustSymlink(t, "file", link)
+	mustSymlink(t, ".", root+"/p")
+	mustSymlink(t, "missing", root+"/dangling")
+	for _, hops := range []int{40, 39} {
+		t.Run(fmt.Sprintf("%d_directory_links", hops), func(t *testing.T) {
+			path := root + "/" + strings.Repeat("p/", hops) + "link"
+			walk := slices.Concat(prefix, slices.Repeat([]string{root + "/p", root}, hops), []string{link})
+			if hops == 40 {
+				assertJobLogKeys(t, path, link, link, walk, "")
+			} else {
+				assertJobLogKeys(t, path, file, link, append(walk, file), "")
+			}
+		})
+	}
+	for _, left := range []int{0, 1} {
+		t.Run(fmt.Sprintf("%d_steps_left", left), func(t *testing.T) {
+			dots := 4096 - len(prefix) - left
+			path := root + "/" + strings.Repeat("./", dots) + "file"
+			walk := slices.Concat(prefix, slices.Repeat([]string{root}, dots), []string{file})
+			wantErr := ""
+			if left == 0 {
+				wantErr = "path takes more than 4096 steps to resolve"
+			}
+			assertJobLogKeys(t, path, file, file, walk, wantErr)
+		})
+	}
+	t.Run("dangling_leaf", func(t *testing.T) {
+		leaf, target := root+"/dangling", root+"/missing"
+		assertJobLogKeys(t, leaf, target, leaf, append(prefix, leaf, target), "")
+	})
+	t.Run("non_directory", func(t *testing.T) {
+		path := file + "/child/../../link"
+		assertJobLogKeys(t, path, link, link, append(prefix, file, file+"/child", file, root, link), "")
+	})
+}
+
+func assertJobLogKeys(t *testing.T, path, wantOpen, wantEntry string, wantWalk []string, wantErr string) {
+	t.Helper()
+	open, entry, walked, err := newLogFoldTable(statExisting).jobLogKeys(path)
+	checkLoadWant(t, "jobLogKeys", err, wantErr)
+	if open != wantOpen || entry != wantEntry {
+		t.Fatalf("open, entry = %q, %q, want %q, %q", open, entry, wantOpen, wantEntry)
+	}
+	if !slices.Equal(walked, wantWalk) {
+		t.Fatalf("walk differs from expected sequence (got %d entries, want %d)", len(walked), len(wantWalk))
+	}
+}
+
+func TestLogPathCachedWalkMatchesPlainWalk(t *testing.T) {
+	folds := newLogFoldTable(statExisting)
+	for _, tc := range []struct {
+		name  string
+		paths func(*testing.T) (string, string)
+	}{
+		{"link", ancestorExistingFileThroughLink},
+		{"link_then_parent", ancestorDotDotAfterSymlinkClimbs},
+		{"dangling", ancestorDanglingFileLink},
+		{"past_link_limit", ancestorExistingLinkChainPastHopCap},
+		{"part_missing", ancestorTwoMissingBelowAlias},
+		{"missing_then_parent", ancestorDotDotBelowMissing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, _ := tc.paths(t)
+			key, walked := walkLogPath(path)
+			for pass := 0; pass < 2; pass++ {
+				got := walkAbsoluteLogPath(path, folds.step)
+				if got.key != key || !slices.Equal(got.walked, walked) {
+					t.Fatalf("pass %d: got (%q, %q), want (%q, %q)", pass, got.key, got.walked, key, walked)
+				}
+			}
+		})
 	}
 }

@@ -223,8 +223,8 @@ func (j *Supervised) running(ctx context.Context) (bool, error) {
 	return len(status) == 1 && status[0].State == supervisor.StateRunning, nil
 }
 
-// Start starts the job. A start that the supervisor refused, a job that runs already and a
-// failed start after which no job of the slot runs all wrap ErrNotStarted.
+// Start wraps ErrNotStarted when the supervisor refused the start, another
+// run or operation owns the job, or no job runs after a failed start.
 func (j *Supervised) Start(ctx context.Context) error {
 	err := j.sup.StartOnce(ctx, j.name)
 	if err == nil {
@@ -235,7 +235,7 @@ func (j *Supervised) Start(ctx context.Context) error {
 		j.since = rec.Since
 		return nil
 	}
-	if errors.Is(err, supervisor.ErrRefused) || errors.Is(err, supervisor.ErrRunning) {
+	if errors.Is(err, supervisor.ErrRefused) || errors.Is(err, supervisor.ErrRunning) || errors.Is(err, supervisor.ErrBusy) {
 		return fmt.Errorf("%w: %w", ErrNotStarted, err)
 	}
 	if running, statusErr := j.running(ctx); statusErr == nil && !running {
