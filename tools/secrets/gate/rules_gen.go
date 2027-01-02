@@ -105,6 +105,25 @@ func CategoryDays(category string) (int, bool) {
 	}
 }
 
+// ResolveCategory returns an exception's expiry category: category when set, otherwise the category a reason opens
+// with as "category X" (case-insensitive word, trailing ",:;." trimmed) when X is A, B, C or D, otherwise "". It is
+// the one prefix parser praetorctl audit, the adoption renderer and the emitted CI gate share (order
+// engine-secrets-category-prefix-shared-20261130).
+func ResolveCategory(category, reason string) string {
+	if category != "" {
+		return category
+	}
+	words := strings.Fields(reason)
+	if len(words) < 2 || !strings.EqualFold(words[0], "category") {
+		return ""
+	}
+	prefixed := strings.ToUpper(strings.TrimRight(words[1], ",:;."))
+	if _, valid := CategoryDays(prefixed); valid {
+		return prefixed
+	}
+	return ""
+}
+
 // Day returns midnight UTC for the calendar day of t.
 func Day(t time.Time) time.Time {
 	year, month, day := t.Date()
@@ -134,6 +153,8 @@ func checkExpiryCap(expires string, date, base time.Time, reference string) stri
 }
 
 // CategoryExpiryProblem reports why a category/entered/expires combination is invalid, or returns "".
+// The expiry cap counts from entered, so an entered date after today would move it: one day ahead is allowed, since
+// the writer's time zone can be ahead of the runner's, and a later date is refused.
 func CategoryExpiryProblem(category, entered, expires string, today time.Time) string {
 	base, reference := Day(today), "today"
 	if entered != "" {
@@ -141,6 +162,9 @@ func CategoryExpiryProblem(category, entered, expires string, today time.Time) s
 		base, err = time.Parse(DateLayout, entered)
 		if err != nil {
 			return fmt.Sprintf("entered %q must be a YYYY-MM-DD date", entered)
+		}
+		if base.After(Day(today).AddDate(0, 0, 1)) {
+			return fmt.Sprintf("entered %s lies after today, %s; the expiry cap counts from it", entered, Day(today).Format(DateLayout))
 		}
 		reference = "entered " + entered
 	}

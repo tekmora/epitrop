@@ -77,11 +77,22 @@ terminal does. Breaking change carries `!` in subject, `Migration:` footer
 (HISS-14). Only body written in this register: why first, then what, wrapped at
 72 columns.
 
-**Changelog.** Never edit `CHANGELOG.md` directly. Write one fragment
-`<date>-<slug>.yaml` in the changelog fragment directory with `type` from
-`added | changed | deprecated | removed | fixed | security`, one-sentence
-imperative `title`, optional `issue`, `breaking: true` when applicable. Register
-shapes title only.
+**Changelog.** Own tool or format of a repository first (release-please,
+changesets, towncrier, hand-kept file): follow that one, add no Praetor
+fragment.
+
+Repository with Praetor's changelog fragments, one YAML file per change: never
+edit `CHANGELOG.md` by hand. Commands run from repository root:
+
+- Change: one fragment in same pull request, written by
+  `praetorctl changelog new --type=fixed --title="<sentence>"`. Tool picks file
+  name; no name invented, no date in front. `--issue=<number>` and `--breaking`
+  where applicable. Type = `added | changed | deprecated | removed | fixed |
+  security`. Title = one imperative sentence; register shapes title only.
+- Check: `praetorctl changelog verify`.
+- Release: `praetorctl changelog render --version=<x.y.z>` moves fragments into
+  `CHANGELOG.md`, deletes files. Release pull request without fragments beside
+  rendered text = correct; no review asks for both.
 
 **Issue.** Title = defect in one sentence. Body: observed, expected,
 reproduction commands, evidence pointers. Search open issues, pull requests

@@ -8,7 +8,9 @@ name: Praetor API Compatibility
     branches: ['main']
   merge_group:
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.number || github.run_id }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number ||
+    github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -18,7 +20,7 @@ jobs:
   api-compatibility:
     name: Go API Compatibility
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - name: Stop on a draft pull request
         if: github.event.pull_request.draft == true
@@ -67,7 +69,17 @@ jobs:
       # yamllint enable rule:line-length
       - name: Compare the API of every Go module
         if: github.event.pull_request.draft != true
+        shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE: ${{ github.event.merge_group.base_sha }}
           GOTOOLCHAIN: auto
-        run: go run tools/apicompat/gate/main.go -base="$BASE"
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          base="${BASE:-$MERGE_GROUP_BASE}"
+          if [ -z "$base" ] && [ "$GITHUB_EVENT_NAME" != push ]; then
+            echo "::error::The $GITHUB_EVENT_NAME event names no base" \
+              "revision; the API was not compared."
+            exit 1
+          fi
+          go run tools/apicompat/gate/main.go -base="$base"

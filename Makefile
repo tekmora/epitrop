@@ -82,8 +82,11 @@ ci-parity: commit-messages gofmt-check vet tidy-check schemas-test golangci-lint
 GOTOOL := go tool -modfile=tools/go/go.mod
 
 gofmt-check:
-	@out=$$(gofmt -l .) && if [ -n "$$out" ]; then echo "gofmt would reformat these files:" >&2; \
-		echo "$$out" >&2; exit 1; fi
+	@f=$$(mktemp) || exit 1; trap 'rm -f "$$f"' EXIT; \
+	git ls-files -z --cached --others --exclude-standard -- '*.go' > "$$f" || exit 1; \
+	out=$$(xargs -0 sh -c 'for p do [ -f "$$p" ] && set -- "$$@" "$$p"; shift; done; [ "$$#" -eq 0 ] || exec gofmt -l -- "$$@"' sh < "$$f") || exit 1; \
+	if [ -n "$$out" ]; then echo "gofmt would reformat these files:" >&2; \
+		printf '%s\n' "$$out" >&2; exit 1; fi
 
 vet:
 	@go vet ./...

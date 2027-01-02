@@ -56,7 +56,7 @@ jobs:
           mkdir -p "$MNT"
           sudo mount "$DEV" "$MNT"
           sudo chown "$(id -u):$(id -g)" "$MNT"
-          echo "TMPDIR=$MNT" >> "$GITHUB_ENV"
+          echo "TMPDIR=$RUNNER_TEMP/btrfs" >> "$GITHUB_ENV"
           findmnt -T "$MNT"
           FSTYPE=$(findmnt -n -o FSTYPE -T "$MNT")
           if [ "$FSTYPE" != "btrfs" ]; then
@@ -95,7 +95,7 @@ jobs:
         run: |
           set -o pipefail
           BENCH_LOG="$RUNNER_TEMP/bench.log"
-          go test -run '^$' -bench BenchmarkQueuedAppenders -benchtime=10x ./internal/eventlog/ 2>&1 | tee "$BENCH_LOG"
+          GOFLAGS=-benchtime=10x go test -run '^$' -bench BenchmarkQueuedAppenders ./internal/eventlog/ 2>&1 | tee "$BENCH_LOG"
           NS_LINE=$(grep "ns/append" "$BENCH_LOG")
           LOAD_AVG=$(uptime)
           echo "$NS_LINE ($LOAD_AVG)" >> "$GITHUB_STEP_SUMMARY"

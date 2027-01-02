@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -28,8 +29,10 @@ const (
 	defaultConfig = ".gitleaks.toml"
 	// logOpts reads full history and merge commits (#1237). Order
 	// engine-secretscan-foreign-remote-refs-20261025: read only the repository's
-	// own refs (branches, tags, origin); --all walked refs of other remotes.
-	logOpts = "--full-history --branches --tags --remotes=origin -m"
+	// own refs (branches, tags, origin); --all walked refs of other remotes. Each run adds the
+	// commit of HEAD and "--" (logOptions). --ignore-missing skips a ref whose object is missing:
+	// without it git fails there, and gitleaks still exits 0 with nothing read.
+	logOpts = "--ignore-missing --full-history --branches --tags --remotes=origin -m"
 
 	exitPass       = 0
 	exitIncomplete = 2
@@ -78,6 +81,8 @@ func runGate(args []string, stdout, stderr io.Writer) int {
 	return reportGateResult(result, stdout, stderr)
 }
 
+// loadEnvironmentExceptions reads SECRETS_EXCEPTIONS and refuses any entry with an invalid target or with an expiry
+// its category (the field, or a reason prefix through ResolveCategory) does not allow on today.
 func loadEnvironmentExceptions(today time.Time) ([]Entry, error) {
 	raw := os.Getenv("SECRETS_EXCEPTIONS")
 	if strings.TrimSpace(raw) == "" {
@@ -97,13 +102,15 @@ func loadEnvironmentExceptions(today time.Time) ([]Entry, error) {
 		if prob := ValidateHISS12Target(e.Path, e.RuleID, e.Fingerprint, ""); prob != "" {
 			return nil, fmt.Errorf("entry[%d]: %s", i, prob)
 		}
-		if prob := CategoryExpiryProblem(e.Category, e.Entered, e.Expires, today); prob != "" {
+		if prob := CategoryExpiryProblem(ResolveCategory(e.Category, e.Reason), e.Entered, e.Expires, today); prob != "" {
 			return nil, fmt.Errorf("entry[%d]: %s", i, prob)
 		}
 	}
 	return entries, nil
 }
 
+// executeGitleaks scans the history of dir from its branches, tags, origin refs and HEAD, and returns
+// the findings of the report gitleaks writes.
 func executeGitleaks(ctx context.Context, dir, cfg string) (findings []Finding, err error) {
 	if _, err := exec.LookPath("gitleaks"); err != nil {
 		return nil, fmt.Errorf("gitleaks not found on PATH: %w", err)
@@ -118,15 +125,17 @@ func executeGitleaks(ctx context.Context, dir, cfg string) (findings []Finding, 
 	}
 	defer func() { err = errors.Join(err, os.Remove(reportPath)) }()
 
+	head, err := headCommit(ctx, dir)
+	if err != nil {
+		return nil, fmt.Errorf("history not scanned, HEAD unresolved: %w", err)
+	}
 	cmdArgs := []string{
 		"detect", "--no-banner", "--redact", "--config", cfg,
-		"--log-opts=" + logOpts, "--report-format", "json", "--report-path", reportPath,
+		"--log-opts=" + logOptions(head), "--report-format", "json", "--report-path", reportPath,
 	}
-	cmd := exec.CommandContext(ctx, "gitleaks", cmdArgs...) // #nosec G204 -- fixed gitleaks executable receives config and report as argv
-	cmd.Dir = dir
-	out, runErr := cmd.CombinedOutput()
+	out, runErr := command(ctx, dir, "gitleaks", cmdArgs...).CombinedOutput()
 
-	data, readErr := os.ReadFile(reportPath) // #nosec G304 -- reportPath is the temporary file created immediately above
+	data, readErr := os.ReadFile(reportPath) // #nosec G304 -- reportPath is the temporary file created in this function
 	if readErr != nil {
 		if runErr != nil {
 			return nil, fmt.Errorf("gitleaks execution failed: %w: %s", runErr, out)
@@ -134,6 +143,60 @@ func executeGitleaks(ctx context.Context, dir, cfg string) (findings []Finding, 
 		return nil, fmt.Errorf("read gitleaks report: %w", readErr)
 	}
 	return parseGateReport(data, runErr, out)
+}
+
+// command is the gate's one way to start a program: name runs in dir and ends with ctx.
+func command(ctx context.Context, dir, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...) // #nosec G204 -- every caller passes the literal name gitleaks or git; args are argv, no shell
+	cmd.Dir = dir
+	return cmd
+}
+
+// headCommit returns the commit id of HEAD in dir, or "" when HEAD names a branch without a commit.
+// HEAD adds what only a detached checkout reaches (#1749). The log options take the id, never the
+// name: with a file, folder, tag or branch called HEAD git fails or warns there, and gitleaks then
+// exits 0 without reading on. It mirrors secretscan.headCommit.
+func headCommit(ctx context.Context, dir string) (string, error) {
+	ref, symbolic, err := askGit(ctx, dir, "symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	if !symbolic {
+		ref = "HEAD" // detached: $GIT_DIR/HEAD holds the id and outranks any ref of that name
+	} else if _, born, err := askGit(ctx, dir, "show-ref", "--verify", "--quiet", ref); err != nil || !born {
+		return "", err
+	}
+	id, _, err := askGit(ctx, dir, "rev-parse", "--verify", ref+"^{commit}")
+	if _, hexErr := hex.DecodeString(id); err == nil && (hexErr != nil || (len(id) != 40 && len(id) != 64)) {
+		err = fmt.Errorf("git names no commit for %s: %q", ref, id)
+	}
+	return id, err
+}
+
+// askGit runs one git read in dir. yes is false when git answers with status 1, the "no" of
+// symbolic-ref and show-ref; every other failure is an error.
+func askGit(ctx context.Context, dir string, args ...string) (answer string, yes bool, err error) {
+	out, err := command(ctx, dir, "git", args...).Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if exit.ExitCode() == 1 {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, exit.Stderr)
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+	}
+	return strings.TrimSpace(string(out)), true, nil
+}
+
+// logOptions returns the --log-opts of one run: logOpts, the commit of HEAD when it has one, and the
+// "--" that keeps a file or folder name from competing with a revision. gitleaks splits it on spaces.
+func logOptions(head string) string {
+	if head == "" {
+		return logOpts + " --"
+	}
+	return logOpts + " " + head + " --"
 }
 
 func parseGateReport(data []byte, runErr error, out []byte) ([]Finding, error) {

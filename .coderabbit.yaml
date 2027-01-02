@@ -1,7 +1,20 @@
-# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 ---
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 reviews:
   auto_review:
     drafts: true
     base_branches:
       - .*
+  high_level_summary_in_walkthrough: true
+  path_instructions:
+    - path: "**"
+      instructions: |-
+        The checks on the pull request head are the CI evidence. If a step
+        under .github/workflows runs `make verify-all`, a green run of its
+        job satisfies a request to run that target only when that step
+        ran and passed; a run in which the step was skipped is no evidence.
+        A check covers what its own steps ran. A part of `make verify-all`
+        that no step runs has no CI result: name it when asking for one.
+        AGENTS.md and CLAUDE.md
+        turn-end rules bind coding agents working in this repository,
+        not the CodeRabbit reviewer.
